@@ -7,6 +7,8 @@
 </p>
 
 <p align="center">
+  <a href="https://pypi.org/project/V-MaxFX/"><img src="https://img.shields.io/pypi/v/V-MaxFX" alt="PyPI" /></a>
+  <img src="https://img.shields.io/badge/python-3.12+-important" alt="Python version" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="MIT License" /></a>
   <a href="https://arxiv.org/abs/2503.08388"><img src="https://img.shields.io/badge/arXiv-2503.08388-b31b1b.svg" alt="V-Max Paper" /></a>
 </p>
