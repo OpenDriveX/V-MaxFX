@@ -1,7 +1,14 @@
 # Build
 *.pyc
 *.egg-info
+build/
+dist/
+.ruff_cache/
 
 # Local data
 mini_datasets/
 
+.venv/
+.pytest_cache/
+__pycache__/
+*.egg-info/

@@ -32,6 +32,18 @@ vmax/simulator/overrides/datatypes/observation.py:
 vmax/simulator/overrides/datatypes/route.py:
  - Added filter_sdc_paths function to filter route paths based on reference points
 
+V-MaxFX / OpenDriveX Modifications (2026, Wenlian Liu):
+ - Added dual-mode precision architecture (algo_exact / math_exact), JAX 0.12+ /
+   Python 3.12-3.13 modernization, fused metrics and observation pipelines,
+   pure-Matplotlib/PyAV visualization, and Trackio local logging while retaining
+   upstream Waymax and Valeo V-Max license obligations.
+
+Waymax Derivative IP Notice (Waymax License Section 2.c(i)):
+ This software (V-MaxFX) was made using the Waymax Licensed Materials, provided
+ by Waymo LLC under the Waymax License Agreement for Non-Commercial Use,
+ available at https://github.com/waymo-research/waymax/blob/main/LICENSE, and
+ your access and use of the Waymax Licensed Materials are governed by the terms
+ and conditions contained therein.
 
 Acknowledgments
 ---------------

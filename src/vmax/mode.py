@@ -1,0 +1,219 @@
+# Copyright 2026 V-MaxFX Contributors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+
+"""Unified dual-mode precision & opt-in compute dtype control for V-MaxFX.
+
+Precision modes (``algo_exact`` vs ``math_exact``) synchronize directly with
+``waymax.mode`` via ``register_fallback_env_var("VMAX_PRECISION_MODE")`` so
+environment variables, context managers, and runtime setters always stay aligned
+across both libraries without coupling V-Max logic into waymaxFX.
+
+Compute dtype (``float32`` default, ``bfloat16`` opt-in) is strictly orthogonal
+to ``precision_mode`` so BF16 training acceleration never pollutes ``algo_exact``
+evaluation. ``mode_aware_jit`` and ``mode_aware_pmap`` isolate compiled XLA
+executables across ``(precision_mode, compute_dtype)`` and support both free
+functions and bound class methods.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import contextvars
+import functools
+import os
+import weakref
+from collections.abc import Callable, Iterator
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+from waymax.mode import (
+    PrecisionMode,
+    get_precision_mode,
+    is_math_exact,
+    normalize_precision_mode,
+    precision_mode,
+    register_fallback_env_var,
+    set_precision_mode,
+)
+
+
+# Register VMAX_PRECISION_MODE cleanly into waymax without coupling waymaxFX to V-Max.
+register_fallback_env_var("VMAX_PRECISION_MODE")
+
+_DTYPE_ENV_VAR = "VMAX_COMPUTE_DTYPE"
+
+_DTYPE_CTX: contextvars.ContextVar[jnp.dtype | None] = contextvars.ContextVar(
+    "vmax_compute_dtype",
+    default=None,
+)
+_EXPLICIT_DEFAULT_DTYPE: jnp.dtype | None = None
+
+
+def _parse_dtype(dtype: Any) -> jnp.dtype:
+    if isinstance(dtype, str):
+        key = dtype.strip().lower()
+        if key in ("fp32", "float32", "f32"):
+            return jnp.dtype(jnp.float32)
+        if key in ("bf16", "bfloat16"):
+            return jnp.dtype(jnp.bfloat16)
+        raise ValueError(f"Unsupported compute dtype {dtype!r}; expected 'float32' or 'bfloat16'.")
+    dt = jnp.dtype(dtype)
+    if dt not in (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16)):
+        raise ValueError(f"Unsupported compute dtype {dt}; expected float32 or bfloat16.")
+    return dt
+
+
+def get_compute_dtype() -> jnp.dtype:
+    """Returns active neural-network compute dtype (default ``jnp.float32``)."""
+    ctx_dt = _DTYPE_CTX.get()
+    if ctx_dt is not None:
+        return ctx_dt
+    if _EXPLICIT_DEFAULT_DTYPE is not None:
+        return _EXPLICIT_DEFAULT_DTYPE
+    env_val = os.environ.get(_DTYPE_ENV_VAR)
+    if env_val:
+        return _parse_dtype(env_val)
+    return jnp.dtype(jnp.float32)
+
+
+def set_compute_dtype(dtype: str | Any | None) -> jnp.dtype:
+    """Sets process-level default opt-in compute dtype (``float32`` or ``bfloat16``)."""
+    global _EXPLICIT_DEFAULT_DTYPE
+    _EXPLICIT_DEFAULT_DTYPE = None if dtype is None else _parse_dtype(dtype)
+    return get_compute_dtype()
+
+
+@contextlib.contextmanager
+def compute_dtype(dtype: str | Any) -> Iterator[jnp.dtype]:
+    """Context manager temporarily switching opt-in neural compute dtype."""
+    parsed = _parse_dtype(dtype)
+    token = _DTYPE_CTX.set(parsed)
+    try:
+        yield parsed
+    finally:
+        _DTYPE_CTX.reset(token)
+
+
+def _cache_key() -> tuple[PrecisionMode, jnp.dtype]:
+    return (get_precision_mode(), get_compute_dtype())
+
+
+class _ModeDtypeIsolatedCompiled:
+    """Dispatcher isolating compiled JAX executables by ``(precision_mode, compute_dtype)``."""
+
+    def __init__(
+        self,
+        fun: Callable[..., Any],
+        compiler: Callable[..., Any],
+        compiler_kwargs: dict[str, Any],
+    ) -> None:
+        self._fun = fun
+        self._compiler = compiler
+        self._compiler_kwargs = dict(compiler_kwargs)
+        self._compiled_by_key: dict[tuple[PrecisionMode, jnp.dtype], Any] = {}
+        self._bound_cache: weakref.WeakKeyDictionary[Any, _ModeDtypeIsolatedCompiled] = weakref.WeakKeyDictionary()
+        functools.update_wrapper(self, fun)
+
+    def __get__(self, instance: Any, owner: Any = None) -> Any:
+        """Descriptor protocol so ``@vmax.jit`` works on class methods."""
+        if instance is None:
+            return self
+        try:
+            bound = self._bound_cache.get(instance)
+        except TypeError:
+            bound = None
+        if bound is None:
+            bound_fn = self._fun.__get__(instance, owner)
+            kwargs = dict(self._compiler_kwargs)
+            if "static_argnames" in kwargs:
+                sa = kwargs["static_argnames"]
+                if isinstance(sa, str):
+                    sa = (sa,)
+                filtered = tuple(name for name in sa if name != "self")
+                if filtered:
+                    kwargs["static_argnames"] = filtered
+                else:
+                    kwargs.pop("static_argnames", None)
+            bound = _ModeDtypeIsolatedCompiled(bound_fn, self._compiler, kwargs)
+            with contextlib.suppress(TypeError):
+                self._bound_cache[instance] = bound
+        return bound
+
+    def _get_compiled(self) -> Any:
+        key = _cache_key()
+        compiled = self._compiled_by_key.get(key)
+        if compiled is None:
+            pm, dt = key
+
+            def _bound(*args: Any, **kwargs: Any) -> Any:
+                with precision_mode(pm), compute_dtype(dt):
+                    return self._fun(*args, **kwargs)
+
+            functools.update_wrapper(_bound, self._fun)
+            _bound.__name__ = f"{getattr(self._fun, '__name__', 'fn')}__{pm.value}__{dt.name}"
+            compiled = self._compiler(_bound, **self._compiler_kwargs)
+            self._compiled_by_key[key] = compiled
+        return compiled
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._get_compiled()(*args, **kwargs)
+
+    def lower(self, *args: Any, **kwargs: Any) -> Any:
+        return self._get_compiled().lower(*args, **kwargs)
+
+    def clear_cache(self) -> None:
+        for fn in self._compiled_by_key.values():
+            if hasattr(fn, "clear_cache"):
+                fn.clear_cache()
+        self._compiled_by_key.clear()
+
+    @property
+    def cached_keys(self) -> tuple[tuple[PrecisionMode, jnp.dtype], ...]:
+        return tuple(self._compiled_by_key.keys())
+
+
+def mode_aware_jit(fun: Callable[..., Any] | None = None, **jit_kwargs: Any):
+    """Drop-in ``jax.jit`` isolating XLA caches per ``(precision_mode, compute_dtype)``."""
+    if fun is None:
+        return lambda f: _ModeDtypeIsolatedCompiled(f, jax.jit, jit_kwargs)
+    return _ModeDtypeIsolatedCompiled(fun, jax.jit, jit_kwargs)
+
+
+def mode_aware_pmap(fun: Callable[..., Any] | None = None, **pmap_kwargs: Any):
+    """Drop-in ``jax.pmap`` isolating XLA caches per ``(precision_mode, compute_dtype)``."""
+    if fun is None:
+        return lambda f: _ModeDtypeIsolatedCompiled(f, jax.pmap, pmap_kwargs)
+    return _ModeDtypeIsolatedCompiled(fun, jax.pmap, pmap_kwargs)
+
+
+def resolve_env_precision_mode(env: Any) -> str | PrecisionMode | None:
+    """Walk wrapper chain to extract explicit ``EnvironmentConfig.precision_mode`` if any."""
+    cur = env
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        cfg = getattr(cur, "config", None)
+        pm = getattr(cfg, "precision_mode", None)
+        if pm is not None:
+            return pm
+        cur = getattr(cur, "env", None) or getattr(cur, "_stateless_env", None)
+    return None
+
+
+__all__ = [
+    "PrecisionMode",
+    "compute_dtype",
+    "get_compute_dtype",
+    "get_precision_mode",
+    "is_math_exact",
+    "mode_aware_jit",
+    "mode_aware_pmap",
+    "normalize_precision_mode",
+    "precision_mode",
+    "resolve_env_precision_mode",
+    "set_compute_dtype",
+    "set_precision_mode",
+]

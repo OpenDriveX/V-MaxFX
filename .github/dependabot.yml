@@ -1,0 +1,37 @@
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    groups:
+      python-dependencies:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+    ignore:
+      # hydra-core 1.3.x pins omegaconf < 2.4 and antlr4-python3-runtime 4.9.*
+      - dependency-name: "omegaconf"
+        versions: [">=2.4.0"]
+      - dependency-name: "antlr4-python3-runtime"
+        versions: [">=4.10.0"]
+      # Keep CUDA 13.2 series compatibility with driver 580.x
+      - dependency-name: "nvidia-cuda-runtime"
+        versions: [">=13.3.0"]
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"
