@@ -144,15 +144,39 @@ def _run_batched_modality_attentions(
     head_features: int,
     dtype: jnp.dtype,
 ) -> jax.Array:
-    """Batch the identical-shape latent FF/self-attention blocks across all 5 modalities."""
+    """Batch latent Q, cross-attn output projections, and FF/self-attn blocks across all 5 modalities."""
     bs = encs[0].shape[0]
-    latents_list = [p["latents"].astype(dtype) for p in mod_params]
-    cross_outs = [
-        _cross_attn_unbatched_q(lat, enc.reshape(bs, enc.shape[1], -1), m, p["attn_0"], heads, head_features, dtype)
-        for lat, enc, m, p in zip(latents_list, encs, masks, mod_params, strict=True)
-    ]
-    lat_stack = jnp.stack(latents_list, axis=0)  # [5, L, D]
-    cross_stack = jnp.stack(cross_outs, axis=0)  # [5, B, L, D]
+    dim = heads * head_features
+    scale = jnp.asarray(head_features**-0.5, dtype)
+
+    lat_stack = jnp.stack([p["latents"].astype(dtype) for p in mod_params], axis=0)  # [5, L, D]
+    num_latents = lat_stack.shape[1]
+
+    # Single batched Q projection across all 5 modalities (5 GEMMs -> 1).
+    wq_stack = jnp.stack([p["attn_0"]["Dense_0"]["kernel"].astype(dtype) for p in mod_params], axis=0)  # [5, D, dim]
+    q_proj = jnp.einsum("m l d, m d k -> m l k", lat_stack, wq_stack)
+    q_stack = q_proj.reshape(len(mod_params), num_latents, heads, head_features) * scale
+
+    attn_raw_outs = []
+    for m_idx, (enc, m, p) in enumerate(zip(encs, masks, mod_params, strict=True)):
+        ctx = enc.reshape(bs, enc.shape[1], -1).astype(dtype)
+        n_k = ctx.shape[1]
+        a0 = p["attn_0"]
+        w_kv = jnp.concatenate([a0["Dense_1"]["kernel"], a0["Dense_2"]["kernel"]], axis=-1).astype(dtype)
+        kv = jnp.dot(ctx, w_kv).reshape(bs, n_k, 2, heads, head_features)
+        sim = jnp.einsum("i h d, b j h d -> b h i j", q_stack[m_idx], kv[:, :, 0]).astype(jnp.float32)
+        if m is not None:
+            sim = jnp.where(m[:, None, None, :], sim, jnp.finfo(jnp.float32).min)
+        attn = nn.softmax(sim, axis=-1).astype(dtype)
+        attn_raw_outs.append(
+            jnp.einsum("b h i j, b j h d -> b i h d", attn, kv[:, :, 1]).reshape(bs, num_latents, dim),
+        )
+
+    # Single batched Dense_3 output projection across all 5 modalities (5 GEMMs -> 1).
+    attn_raw_stack = jnp.stack(attn_raw_outs, axis=0)  # [5, B, L, dim]
+    out_proj_params = _stack_param_trees([p["attn_0"]["Dense_3"] for p in mod_params])
+    cross_stack = jax.vmap(lambda z, p: _dense_apply(z, p, dtype))(attn_raw_stack, out_proj_params)
+
     rz0 = jnp.stack([p["rezero_0"]["scale"].astype(dtype) for p in mod_params], axis=0)  # [5, 1]
     lat_b = lat_stack[:, None, :, :] + rz0[:, None, None, :] * cross_stack  # [5, B, L, D]
 
