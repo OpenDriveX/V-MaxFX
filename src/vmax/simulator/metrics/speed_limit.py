@@ -26,12 +26,30 @@ class SpeedLimitViolationMetric(abstract_metric.AbstractMetric):
         vx = simulator_state.sim_trajectory.vel_x[sdc_index, t]
         vy = simulator_state.sim_trajectory.vel_y[sdc_index, t]
         ego_speed = jnp.hypot(vx, vy)
+        return self._from_speed_and_limit(ego_speed, speed_limit)
 
+    def _from_speed_and_limit(self, ego_speed, speed_limit) -> abstract_metric.MetricResult:
         value = ego_speed - speed_limit
         value = jnp.where(value > 0, value, 0)
         valid = jnp.ones_like(value, dtype=jnp.bool_)
-
         return abstract_metric.MetricResult.create_and_validate(jnp.float32(value), valid)
+
+    def _compute_with_lane_idx(
+        self,
+        simulator_state: datatypes.SimulatorState,
+        ego_speed,
+        nearest_lane_center_idx,
+    ) -> abstract_metric.MetricResult:
+        lane_type = simulator_state.roadgraph_points.types[nearest_lane_center_idx]
+        speed_limit_mph = jnp.where(lane_type == 1, SPEED_LIMITS_PER_LANE_TYPE[1], SPEED_LIMITS_PER_LANE_TYPE[2])
+        speed_limit_roadgraph = speed_limit_mph / 2.237
+        speed_limit_expert = infer_speed_limit_from_log_trajectory(simulator_state)
+        speed_limit = jnp.where(
+            lane_type == 1,
+            jnp.maximum(speed_limit_roadgraph, speed_limit_expert),
+            jnp.minimum(speed_limit_roadgraph, speed_limit_expert),
+        )
+        return self._from_speed_and_limit(ego_speed, speed_limit)
 
 
 def infer_speed_limit_from_simulator_state(state: datatypes.SimulatorState):

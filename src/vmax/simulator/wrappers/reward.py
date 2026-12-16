@@ -37,6 +37,7 @@ class RewardLinearWrapper(Wrapper):
         state: datatypes.SimulatorState,
         action: datatypes.Action,
         raw_metrics: dict | None = None,
+        metric_extras: dict | None = None,
     ) -> jax.Array:
         """Compute linear reward, reusing precomputed ``raw_metrics`` when available."""
         del action
@@ -44,6 +45,9 @@ class RewardLinearWrapper(Wrapper):
             reward = 0.0
 
             for reward_name, reward_weight in self._reward_config.items():
+                if metric_extras is not None and reward_name == "comfort" and "comfort_reward" in metric_extras:
+                    reward += metric_extras["comfort_reward"] * reward_weight
+                    continue
                 if raw_metrics is not None:
                     val = _reward_term_from_metrics(reward_name, state, raw_metrics)
                     if val is not None:

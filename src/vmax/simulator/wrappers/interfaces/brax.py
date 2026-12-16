@@ -15,6 +15,7 @@ from waymax.env import typedefs as types
 from waymax.utils import checks as _wm_checks
 
 from vmax import mode as _mode
+from vmax.simulator import metrics as _vmax_metrics
 from vmax.simulator.wrappers.base import Wrapper
 
 
@@ -111,7 +112,8 @@ class BraxWrapper(Wrapper):
             reward = jnp.zeros(state.shape + self.discount_spec().shape, dtype=jnp.float32)
             flag = jnp.ones(state.shape + self.discount_spec().shape, dtype=jnp.bool_)
             done = jnp.zeros(state.shape + self.discount_spec().shape, dtype=jnp.bool_)
-            metric_dict = self.metrics(state)
+            raw_metrics, _ = _vmax_metrics.compute_shared_metrics(self.env, state)
+            metric_dict = self.metrics(state, raw_metrics=raw_metrics)
 
         info = {
             "steps": jnp.zeros(state.shape, dtype=jnp.int32),
@@ -147,10 +149,21 @@ class BraxWrapper(Wrapper):
             next_state = self.env.step(env_transition.state, action)
 
             obs = self.observe(next_state)
-            # Compute all environment metrics ONCE and share across reward, termination, and logging.
-            raw_metrics = self.env.metrics(next_state)
+            # Compute all environment metrics ONCE (sharing lane lookup & SavGol
+            # kinematics) and reuse across reward, termination, and logging.
+            need_comfort_reward = hasattr(self.env, "_reward_config") and "comfort" in self.env._reward_config
+            raw_metrics, metric_extras = _vmax_metrics.compute_shared_metrics(
+                self.env,
+                next_state,
+                need_comfort_reward=need_comfort_reward,
+            )
             if hasattr(self.env, "reward_from_metrics"):
-                reward = self.env.reward_from_metrics(next_state, action, raw_metrics)
+                reward = self.env.reward_from_metrics(
+                    next_state,
+                    action,
+                    raw_metrics,
+                    metric_extras=metric_extras,
+                )
             else:
                 reward = self.reward(next_state, action)
 
@@ -250,12 +263,18 @@ class AutoResetWrapper(Wrapper):
 
         scenario_id = self._increment_scenario_id(next_env_transition, self._total_scenarios)
 
-        updated_env_transition = jax.tree.map(where_done, self._pull_next_scenario(scenario_id), next_env_transition)
+        next_buf_state, next_buf_obs = operations.dynamic_index(
+            (self._scenario_buffer.state, self._scenario_buffer.observation),
+            scenario_id,
+            keepdims=False,
+        )
+        updated_state = jax.tree.map(where_done, next_buf_state, next_env_transition.state)
+        updated_obs = jax.tree.map(where_done, next_buf_obs, next_env_transition.observation)
         next_env_transition.info["scenario_id"] = scenario_id
 
         return next_env_transition.replace(
-            state=updated_env_transition.state,
-            observation=updated_env_transition.observation,
+            state=updated_state,
+            observation=updated_obs,
         )
 
     def init_and_reset(self, scenario_buffer, rng: jax.Array | None = None):

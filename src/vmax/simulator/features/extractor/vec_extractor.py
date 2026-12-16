@@ -9,7 +9,9 @@ import jax.numpy as jnp
 import matplotlib as mpl
 import matplotlib.axes
 from waymax import datatypes
+from waymax.utils import geometry as _wm_geometry
 
+from vmax import mode as _mode
 from vmax.simulator import features, operations, overrides
 from vmax.simulator.features import extractor
 from vmax.simulator.features.extractor.vec_schema import FEATURE_MAP, TYPE_MAP
@@ -189,25 +191,37 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
               - Path target features.
 
         """
-        # When no element-type filter, striding, or stochastic observation noise
-        # is active on plain VecFeaturesExtractor, prefiltering to roadgraph_top_k
-        # avoids oversized top_k/sort/transform work while remaining bit-exact.
+        # Fast path for plain VecFeaturesExtractor without stochastic noise:
+        # 1) When no element-type filter or striding is active, prefilter to
+        #    roadgraph_top_k (bit-exact with upstream).
+        # 2) Compute the 10 path target points directly from state.sdc_paths without
+        #    gathering and transforming all (num_paths, 299) path points.
+        is_plain_deterministic = type(self) is VecFeaturesExtractor and key is None
         direct_rg_top_k = (
             min(self._roadgraph_top_k, self._roadgraph_top_k_prefilter)
             if (
-                type(self) is VecFeaturesExtractor
-                and key is None
+                is_plain_deterministic
                 and self._roadgraph_element_types is None
                 and self._roadgraph_interval == 1
             )
             else None
         )
-        sdc_observation = self._get_sdc_observation(state, key, roadgraph_top_k=direct_rg_top_k)
+
+        direct_target_fast = is_plain_deterministic and state.sdc_paths is not None
+        obs_state = state.replace(sdc_paths=None) if direct_target_fast else state
+        sdc_observation = self._get_sdc_observation(
+            obs_state,
+            key,
+            roadgraph_top_k=direct_rg_top_k,
+        )
 
         objects_features = self._build_objects_features(sdc_observation)
         roadgraphs_features = self._build_roadgraph_features(sdc_observation)
         traffic_lights_features = self._build_traffic_lights_features(sdc_observation)
-        path_target_features = self._build_target_features(sdc_observation)
+        if direct_target_fast:
+            path_target_features = self._build_target_features_direct(state, sdc_observation.pose2d)
+        else:
+            path_target_features = self._build_target_features(sdc_observation)
 
         # (num_agents + 1, obs_past_num_steps, num_trajectories_features)
         stack_object_features = objects_features.stack_fields()
@@ -485,6 +499,80 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
 
         path_target = extractor.normalize_path(path_target, self._max_meters)
 
+        return features.PathTargetFeatures(xy=path_target)
+
+    def _build_target_features_direct(
+        self,
+        state: datatypes.SimulatorState,
+        pose2d: datatypes.ObjectPose2D,
+    ) -> features.PathTargetFeatures:
+        """Direct 10-point target extraction avoiding full (num_paths, 299) gather & transform."""
+        if not self._path_target_features_key:
+            return features.PathTargetFeatures()
+
+        sdc_paths = state.sdc_paths
+        num_points_per_path = sdc_paths.num_points_per_path
+        num_points_filter = 299
+        if num_points_filter > num_points_per_path:
+            raise NotImplementedError("Not enough points in roadgraph.")
+
+        _, sdc_idx_arr = jax.lax.top_k(state.object_metadata.is_sdc, k=1)
+        sdc_i = sdc_idx_arr[0]
+        t = state.timestep
+        sdc_x = state.sim_trajectory.x[sdc_i, t]
+        sdc_y = state.sim_trajectory.y[sdc_i, t]
+
+        if num_points_filter < num_points_per_path:
+            dx = sdc_x - sdc_paths.x
+            dy = sdc_y - sdc_paths.y
+            nearest_idx = jnp.argmin(dx * dx + dy * dy, axis=-1)  # (num_paths,)
+            offsets = jnp.arange(num_points_filter, dtype=jnp.int32)
+            idx_grid = nearest_idx[:, jnp.newaxis] + 1 + offsets[jnp.newaxis, :]  # (num_paths, 299)
+            in_bounds = idx_grid < num_points_per_path
+            safe_idx = jnp.minimum(idx_grid, num_points_per_path - 1)
+            gathered_valid = jnp.take_along_axis(sdc_paths.valid, safe_idx, axis=-1)
+            # Preserve exact algo_exact (-1.0 fill -> truthy) vs math_exact (False fill) semantics.
+            if _mode.is_math_exact():
+                valid_filtered = in_bounds & gathered_valid
+            else:
+                valid_filtered = jnp.where(in_bounds, gathered_valid, True)
+        else:
+            nearest_idx = None
+            valid_filtered = sdc_paths.valid
+
+        mask_all = sdc_paths.on_route & valid_filtered & pose2d.valid
+        longest_path_idx = jnp.argmax(jnp.sum(mask_all, axis=-1))
+
+        # Gather ONLY the target points (e.g. 10 points) from the single winning path.
+        sample_offsets = jnp.arange(self._points_gap, num_points_filter, self._points_gap)[
+            : self._num_target_path_points
+        ]
+        best_x = sdc_paths.x[longest_path_idx]
+        best_y = sdc_paths.y[longest_path_idx]
+        best_valid = sdc_paths.valid[longest_path_idx]
+        best_on_route = sdc_paths.on_route[longest_path_idx, 0]
+
+        if nearest_idx is not None:
+            pts_idx = nearest_idx[longest_path_idx] + 1 + sample_offsets
+            pts_in_bounds = pts_idx < num_points_per_path
+            pts_safe = jnp.minimum(pts_idx, num_points_per_path - 1)
+            gx = jnp.where(pts_in_bounds, best_x[pts_safe], jnp.float32(-1.0))
+            gy = jnp.where(pts_in_bounds, best_y[pts_safe], jnp.float32(-1.0))
+            gv = (
+                pts_in_bounds & best_valid[pts_safe]
+                if _mode.is_math_exact()
+                else jnp.where(pts_in_bounds, best_valid[pts_safe], True)
+            )
+        else:
+            gx = best_x[sample_offsets]
+            gy = best_y[sample_offsets]
+            gv = best_valid[sample_offsets]
+
+        pts_xy = jnp.stack([gx, gy], axis=-1)
+        local_xy = _wm_geometry.transform_points(pose_matrix=pose2d.matrix, pts=pts_xy)
+        pts_mask = best_on_route & gv & pose2d.valid
+        path_target = jnp.where(pts_mask[:, jnp.newaxis], local_xy, jnp.float32(0.0))
+        path_target = extractor.normalize_path(path_target, self._max_meters)
         return features.PathTargetFeatures(xy=path_target)
 
     def _reduce_and_filter_roadgraph_points(self, roadgraph: datatypes.RoadgraphPoints) -> datatypes.RoadgraphPoints:

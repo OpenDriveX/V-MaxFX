@@ -444,3 +444,117 @@ def test_inline_evaluation_enforces_fp32_under_bf16_training():
             np.asarray(metrics_under_fp32[k]),
             atol=0.0,
         )
+
+
+def test_append_episode_metrics_vectorized_parity():
+    """Vectorized reporting.append_episode_metrics matches legacy per-item reduction across all 27 metrics."""
+    from vmax.scripts.evaluate import reporting
+
+    rng = np.random.default_rng(11)
+    bs, max_t = 8, 80
+    steps_done = jnp.asarray(rng.integers(1, max_t + 1, size=(bs, 1), dtype=np.int32))
+    steps_done = steps_done.at[0, 0].set(1)  # duration == 0 edge case
+    steps_done = steps_done.at[1, 0].set(60)
+    ep_metrics = {
+        "log_divergence": jnp.asarray(rng.uniform(0, 5, (bs, max_t)).astype(np.float32)),
+        "offroad": jnp.asarray((rng.uniform(0, 1, (bs, max_t)) > 0.98).astype(np.float32)),
+        "overlap": jnp.asarray((rng.uniform(0, 1, (bs, max_t)) > 0.98).astype(np.float32)),
+        "sdc_off_route": jnp.asarray(rng.uniform(0, 2, (bs, max_t)).astype(np.float32)),
+        "sdc_progression": jnp.asarray(rng.uniform(0, 1, (bs, max_t)).astype(np.float32)),
+        "progress_ratio_nuplan": jnp.asarray(rng.uniform(0, 1.2, (bs, max_t)).astype(np.float32)),
+        "sdc_wrongway": jnp.asarray(rng.uniform(0, 1, (bs, max_t)).astype(np.float32)),
+        "run_red_light": jnp.asarray((rng.uniform(0, 1, (bs, max_t)) > 0.99).astype(np.float32)),
+        "ttc": jnp.asarray(rng.uniform(0.5, 5.0, (bs, max_t)).astype(np.float32)),
+        "at_fault_collision": jnp.asarray((rng.uniform(0, 1, (bs, max_t)) > 0.98).astype(np.float32)),
+        "comfort": jnp.asarray((rng.uniform(0, 1, (bs, max_t)) > 0.1).astype(np.float32)),
+        "speed_limit": jnp.asarray(np.maximum(0.0, rng.normal(0.5, 1.5, (bs, max_t))).astype(np.float32)),
+        "on_multiple_lanes": jnp.asarray(np.maximum(0.0, rng.normal(-0.5, 1.0, (bs, max_t))).astype(np.float32)),
+        "driving_direction_compliance": jnp.asarray(
+            np.maximum(0.0, rng.normal(-1.0, 1.0, (bs, max_t))).astype(np.float32),
+        ),
+    }
+    # Explicitly test multiple_lanes_aggregator overlap window 3.0 < t <= 3.4 (32 steps = 3.2 s).
+    ep_metrics["on_multiple_lanes"] = ep_metrics["on_multiple_lanes"].at[1, :32].set(1.0).at[1, 32:].set(0.0)
+    term_keys = ["overlap", "offroad", "run_red_light"]
+
+    ref_em = {"episode_length": [], "accuracy": []}
+    s_np = np.asarray(steps_done)
+    m_np = {k: np.asarray(v) for k, v in ep_metrics.items()}
+    for idx in range(bs):
+        bm = {}
+        st = s_np[idx][0]
+        ref_em["episode_length"].append(st)
+        bm["episode_length"] = st
+        for k, v in m_np.items():
+            ref_em, bm = reporting._process_metric(k, v, reporting._metrics_operands[k], idx, st, ref_em, bm)
+        acc = reporting._check_episode_success(bm, term_keys)
+        ref_em["accuracy"].append(acc)
+        bm["accuracy"] = acc
+        ref_em.setdefault("nuplan_aggregate_score", []).append(reporting.nuplan_aggregate_score(bm))
+        ref_em.setdefault("vmax_aggregate_score", []).append(reporting.vmax_aggregate_score(bm))
+
+    fast_em = reporting.append_episode_metrics(
+        steps_done,
+        {"episode_length": [], "accuracy": []},
+        ep_metrics,
+        term_keys,
+        bs,
+    )
+    assert set(fast_em.keys()) == set(ref_em.keys())
+    for k in ref_em:
+        np.testing.assert_allclose(np.asarray(fast_em[k]), np.asarray(ref_em[k]), atol=1e-5, rtol=1e-6)
+
+
+def test_vec_extractor_direct_target_and_shared_metrics_parity():
+    """Direct 10-point path target extraction and shared V-Max metrics match legacy paths exactly."""
+    from vmax.simulator.features.extractor.vec_extractor import VecFeaturesExtractor
+
+    class _LegacyVecExtractor(VecFeaturesExtractor):
+        pass
+
+    state = _load_padded_route_state(batch_dims=(2,))
+    act = wm_dt.Action(data=jnp.zeros((2, 2), jnp.float32), valid=jnp.ones((2, 1), jnp.bool_))
+    keys = jax.random.split(jax.random.PRNGKey(3), 2)
+
+    ref_fe = _LegacyVecExtractor(
+        obs_past_num_steps=OBS_CFG["obs_past_num_steps"],
+        objects_config=OBS_CFG["objects"],
+        roadgraphs_config=OBS_CFG["roadgraphs"],
+        traffic_lights_config=OBS_CFG["traffic_lights"],
+        path_target_config=OBS_CFG["path_target"],
+    )
+
+    for mode in ("algo_exact", "math_exact"):
+        with vmax.precision_mode(mode):
+            eval_env = make_env_for_evaluation(
+                max_num_objects=32,
+                dynamics_model=wm_dyn.InvertibleBicycleModel(normalize_actions=True),
+                sdc_paths_from_data=True,
+                observation_type="vec",
+                observation_config=OBS_CFG,
+                reward_type="",
+                termination_keys=("overlap", "offroad", "run_red_light"),
+                precision_mode=mode,
+            )
+            tr0 = eval_env.reset(state, keys)
+            tr1 = eval_env.step(tr0, act)
+            fe = eval_env.get_wrapper_attr("features_extractor")
+
+            fast_f = jax.vmap(fe.extract_features)(tr1.state)
+            ref_f = jax.vmap(ref_fe.extract_features)(tr1.state)
+            for a, b in zip(fast_f, ref_f, strict=True):
+                np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=0.0, rtol=0.0)
+
+            base_obs_env = eval_env.env.env
+            standalone_m = jax.vmap(base_obs_env.metrics)(tr1.state)
+            for k, mr in standalone_m.items():
+                np.testing.assert_allclose(np.asarray(tr1.metrics[k]), np.asarray(mr.value), atol=1e-6)
+            base_penv = base_obs_env.env
+            ref_r = jax.vmap(
+                lambda s, a: wm_dt.select_by_onehot(
+                    base_penv._reward_function.compute(s, a, s.object_metadata.is_sdc),
+                    s.object_metadata.is_sdc,
+                    keepdims=False,
+                ),
+            )(tr1.state, act)
+            np.testing.assert_allclose(np.asarray(tr1.reward), np.asarray(ref_r), atol=0.0, rtol=0.0)

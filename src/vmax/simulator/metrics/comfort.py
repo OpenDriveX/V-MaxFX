@@ -69,28 +69,21 @@ class ComfortMetric(abstract_metric.AbstractMetric):
     def compute(self, simulator_state: datatypes.SimulatorState) -> abstract_metric.MetricResult:
         """Compute the comfort metric for the simulation."""
         sdc_traj = _extract_sdc_past_traj(simulator_state)
-        lateral_accel, long_accel, long_jerk, yaw_rate, yaw_accel = _compute_comfort_kinematics(
-            sdc_traj, constants.TIME_DELTA,
-        )
+        kin = _compute_comfort_kinematics(sdc_traj, constants.TIME_DELTA)
+        return self._metric_from_kinematics(kin, jnp.all(sdc_traj.valid))
 
+    def _metric_from_kinematics(self, kin, valid) -> abstract_metric.MetricResult:
+        lateral_accel, long_accel, long_jerk, yaw_rate, yaw_accel = kin
         value = (jnp.max(jnp.abs(lateral_accel)) <= 2.0).astype(jnp.float32)
         value *= jnp.min(long_accel) >= -4.05
         value *= jnp.max(long_accel) <= 2.40
         value *= jnp.max(jnp.abs(long_jerk)) <= 8.3
         value *= jnp.max(jnp.abs(yaw_accel)) <= 2.2
         value *= jnp.max(jnp.abs(yaw_rate)) <= 0.95
-
-        valid = jnp.all(sdc_traj.valid)
-
         return abstract_metric.MetricResult.create_and_validate(value, valid)
 
-    def compute_reward(self, simulator_state: datatypes.SimulatorState) -> abstract_metric.MetricResult:
-        """Compute the smooth comfort reward for the simulation."""
-        sdc_traj = _extract_sdc_past_traj(simulator_state)
-        lateral_accel, long_accel, long_jerk, yaw_rate, yaw_accel = _compute_comfort_kinematics(
-            sdc_traj, constants.TIME_DELTA,
-        )
-
+    def _reward_from_kinematics(self, kin, valid) -> abstract_metric.MetricResult:
+        lateral_accel, long_accel, long_jerk, yaw_rate, yaw_accel = kin
         value_lateral_accel = jnp.exp(-(jnp.maximum(0, jnp.max(jnp.abs(lateral_accel)) - 2.0)))
         value_long_accel = jnp.exp(-(jnp.maximum(0, -jnp.min(long_accel) - 4.05))) * jnp.exp(
             -(jnp.maximum(0, jnp.max(long_accel) - 2.40)),
@@ -103,9 +96,13 @@ class ComfortMetric(abstract_metric.AbstractMetric):
         weights = jnp.exp(-values)
 
         value = jnp.average(values, weights=weights)
-        valid = jnp.all(sdc_traj.valid)
-
         return abstract_metric.MetricResult.create_and_validate(value, valid)
+
+    def compute_reward(self, simulator_state: datatypes.SimulatorState) -> abstract_metric.MetricResult:
+        """Compute the smooth comfort reward for the simulation."""
+        sdc_traj = _extract_sdc_past_traj(simulator_state)
+        kin = _compute_comfort_kinematics(sdc_traj, constants.TIME_DELTA)
+        return self._reward_from_kinematics(kin, jnp.all(sdc_traj.valid))
 
 
 def _compute_lateral_acceleration(sdc_traj: datatypes.Trajectory, dt: float):

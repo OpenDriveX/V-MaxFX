@@ -31,6 +31,21 @@ class Wrapper(waymax_env.PlanningAgentEnvironment):
     def reward(self, state: datatypes.SimulatorState, action: datatypes.Action) -> jax.Array:
         return self.env.reward(state, action)
 
+    def reward_from_metrics(
+        self,
+        state: datatypes.SimulatorState,
+        action: datatypes.Action,
+        raw_metrics: dict | None = None,
+        metric_extras: dict | None = None,
+    ) -> jax.Array:
+        if type(self).reward is not Wrapper.reward:
+            return self.reward(state, action)
+        if isinstance(self.env, Wrapper):
+            return self.env.reward_from_metrics(state, action, raw_metrics, metric_extras=metric_extras)
+        if hasattr(self.env, "reward_from_metrics"):
+            return self.env.reward_from_metrics(state, action, raw_metrics)
+        return self.env.reward(state, action)
+
     def termination(self, state: datatypes.SimulatorState) -> jax.Array:
         return self.env.termination(state)
 

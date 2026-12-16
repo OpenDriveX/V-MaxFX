@@ -23,11 +23,23 @@ class OnMultipleLanesMetric(abstract_metric.AbstractMetric):
         vx = simulator_state.sim_trajectory.vel_x[sdc_index, t]
         vy = simulator_state.sim_trajectory.vel_y[sdc_index, t]
         ego_speed = jnp.hypot(vx, vy)
+        return self._from_ego_flag(ego_speed, on_multiple_lanes)
 
+    def _from_ego_flag(self, ego_speed, on_multiple_lanes) -> abstract_metric.MetricResult:
         value = ego_speed * on_multiple_lanes * constants.TIME_DELTA
         valid = jnp.ones_like(value, dtype=jnp.bool_)
-
         return abstract_metric.MetricResult.create_and_validate(value.astype(jnp.float32), valid)
+
+
+def _is_ego_on_multiple_lanes_from_lane_idx(ego_corners, roadgraph_points, nearest_lane_center_idx):
+    """Evaluate multi-lane flag from precomputed corners and closest lane center index."""
+    corners_distance_to_lane_center = utils.get_corners_distance_to_lane_center(
+        None,
+        ego_corners,
+        roadgraph_points,
+        nearest_lane_center_idx,
+    )
+    return jnp.max(corners_distance_to_lane_center) > utils.LANE_WIDTH / 2 + utils.MARGIN
 
 
 def is_ego_on_multiple_lanes(state: datatypes.SimulatorState):
@@ -43,11 +55,5 @@ def is_ego_on_multiple_lanes(state: datatypes.SimulatorState):
     )
     ego_xyz = jnp.array([ego_x, ego_y, ego_z])
     ego_corners = geometry.corners_from_bbox(ego_5dof)
-
-    corners_distance_to_lane_center = utils.get_corners_distance_to_closest_lane_center(
-        ego_xyz,
-        ego_corners,
-        state.roadgraph_points,
-    )
-
-    return jnp.max(corners_distance_to_lane_center) > utils.LANE_WIDTH / 2 + utils.MARGIN
+    nearest_lane_center_idx = utils.get_closest_lane_center_idx(ego_xyz, state.roadgraph_points)
+    return _is_ego_on_multiple_lanes_from_lane_idx(ego_corners, state.roadgraph_points, nearest_lane_center_idx)

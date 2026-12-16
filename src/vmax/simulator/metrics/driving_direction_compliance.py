@@ -3,6 +3,7 @@
 
 """Module for driving direction compliance metric."""
 
+import jax
 import jax.numpy as jnp
 from waymax import datatypes
 from waymax.metrics import abstract_metric
@@ -17,15 +18,71 @@ class DrivingDirectionComplianceMetric(abstract_metric.AbstractMetric):
 
     def compute(self, simulator_state: datatypes.SimulatorState) -> abstract_metric.MetricResult:
         sdc_index = operations.get_index(simulator_state.object_metadata.is_sdc)
-        ego_wrongway = is_ego_driving_into_oncoming_traffic(simulator_state)
         t = simulator_state.timestep
-        vx = simulator_state.sim_trajectory.vel_x[sdc_index, t]
-        vy = simulator_state.sim_trajectory.vel_y[sdc_index, t]
+        sim_traj = simulator_state.sim_trajectory
+        vx = sim_traj.vel_x[sdc_index, t]
+        vy = sim_traj.vel_y[sdc_index, t]
         ego_speed = jnp.hypot(vx, vy)
+        ego_wrongway = is_ego_driving_into_oncoming_traffic(simulator_state)
+        return self._from_ego_wrongway(ego_speed, ego_wrongway)
 
+    def _from_ego_wrongway(self, ego_speed: jax.Array, ego_wrongway: jax.Array) -> abstract_metric.MetricResult:
         value = constants.TIME_DELTA * ego_speed * ego_wrongway
         valid = jnp.ones_like(value)
         return abstract_metric.MetricResult(value=value, valid=valid)
+
+
+def _argmin_2way(a, b):
+    da1, ia1, dm1, im1 = a
+    da2, ia2, dm2, im2 = b
+    take_a2 = (da2 < da1) | ((da2 == da1) & (ia2 < ia1))
+    take_m2 = (dm2 < dm1) | ((dm2 == dm1) & (im2 < im1))
+    return (
+        jnp.where(take_a2, da2, da1),
+        jnp.where(take_a2, ia2, ia1),
+        jnp.where(take_m2, dm2, dm1),
+        jnp.where(take_m2, im2, im1),
+    )
+
+
+def _is_ego_driving_into_oncoming_from_ego(
+    ego_corners_xy: jax.Array,
+    ego_z: jax.Array,
+    ego_yaw: jax.Array,
+    roadgraph_points: datatypes.RoadgraphPoints,
+) -> jax.Array:
+    """Single-pass 2-way fused reduce avoiding (4, P) HBM materialization."""
+    ego_dir_x = jnp.cos(ego_yaw)
+    ego_dir_y = jnp.sin(ego_yaw)
+    is_lane_center = ((roadgraph_points.types == 1) | (roadgraph_points.types == 2)) & roadgraph_points.valid
+    dot_ge = (roadgraph_points.dir_x * ego_dir_x + roadgraph_points.dir_y * ego_dir_y) >= 0
+    aligned = is_lane_center & dot_ge
+    misaligned = is_lane_center & (~dot_ge)
+
+    dx = roadgraph_points.x[None, :] - ego_corners_xy[:, 0:1]
+    dy = roadgraph_points.y[None, :] - ego_corners_xy[:, 1:2]
+    dz = (roadgraph_points.z[None, :] - ego_z) * 2.0
+    sq = dx * dx + dy * dy + dz * dz
+    d_al = jnp.where(aligned[None, :], sq, jnp.inf)
+    d_mi = jnp.where(misaligned[None, :], sq, jnp.inf)
+    idx_grid = jnp.broadcast_to(
+        jnp.arange(roadgraph_points.x.shape[0], dtype=jnp.int32)[None, :],
+        d_al.shape,
+    )
+
+    init = (jnp.float32(jnp.inf), jnp.int32(0), jnp.float32(jnp.inf), jnp.int32(0))
+    _, idx_al, _, idx_mi = jax.lax.reduce((d_al, idx_grid, d_mi, idx_grid), init, _argmin_2way, dimensions=(1,))
+
+    threshold = utils.LANE_WIDTH / 2 + utils.MARGIN
+
+    def _max_lat(idx: jax.Array) -> jax.Array:
+        cx = roadgraph_points.x[idx]
+        cy = roadgraph_points.y[idx]
+        tx = roadgraph_points.dir_x[idx]
+        ty = roadgraph_points.dir_y[idx]
+        return jnp.max(jnp.abs((ego_corners_xy[:, 0] - cx) * (-ty) + (ego_corners_xy[:, 1] - cy) * tx))
+
+    return (_max_lat(idx_al) > threshold) & (_max_lat(idx_mi) <= threshold)
 
 
 def is_ego_driving_into_oncoming_traffic(state: datatypes.SimulatorState):
@@ -45,42 +102,4 @@ def is_ego_driving_into_oncoming_traffic(state: datatypes.SimulatorState):
         ],
     )
     ego_corners_xy = geometry.corners_from_bbox(ego_5dof)  # (4, 2)
-
-    roadgraph_points = state.roadgraph_points
-
-    z = jnp.full((4, 1), ego_z, dtype=ego_corners_xy.dtype)
-    ego_corners = jnp.concatenate([ego_corners_xy, z], axis=-1)
-    squared_distances = utils.get_corners_distance_to_lane_centers(ego_corners, roadgraph_points)
-
-    ego_dir_x = jnp.cos(ego_yaw)
-    ego_dir_y = jnp.sin(ego_yaw)
-    dot_dir = roadgraph_points.dir_x * ego_dir_x + roadgraph_points.dir_y * ego_dir_y
-    aligned_lanes = (dot_dir >= 0) & roadgraph_points.valid
-
-    aligned_distances = jnp.where(aligned_lanes[None, :], squared_distances, jnp.inf)
-
-    closest_aligned_lane_idx = jnp.argmin(aligned_distances, axis=-1)  # (4,)
-    selected_lane_centers = roadgraph_points.xy[closest_aligned_lane_idx]  # (4, 2)
-    selected_lane_dirs = roadgraph_points.dir_xy[closest_aligned_lane_idx]  # (4, 2)
-    selected_lane_normals = jnp.stack([-selected_lane_dirs[..., 1], selected_lane_dirs[..., 0]], axis=-1)
-
-    corners_to_centers = ego_corners_xy - selected_lane_centers
-    corners_to_centers = jnp.abs(jnp.sum(corners_to_centers * selected_lane_normals, axis=-1))
-
-    threshold = utils.LANE_WIDTH / 2 + utils.MARGIN
-    no_aligned_lanes = jnp.max(corners_to_centers) > threshold
-
-    misaligned_lanes = (~aligned_lanes) & roadgraph_points.valid
-    misaligned_distances = jnp.where(misaligned_lanes[None, :], squared_distances, jnp.inf)
-
-    closest_misaligned_lane_idx = jnp.argmin(misaligned_distances, axis=-1)  # (4,)
-    selected_lane_centers = roadgraph_points.xy[closest_misaligned_lane_idx]
-    selected_lane_dirs = roadgraph_points.dir_xy[closest_misaligned_lane_idx]
-    selected_lane_normals = jnp.stack([-selected_lane_dirs[..., 1], selected_lane_dirs[..., 0]], axis=-1)
-
-    corners_to_centers = ego_corners_xy - selected_lane_centers
-    corners_to_centers = jnp.abs(jnp.sum(corners_to_centers * selected_lane_normals, axis=-1))
-
-    yes_misaligned_lanes = jnp.max(corners_to_centers) <= threshold
-
-    return no_aligned_lanes & yes_misaligned_lanes
+    return _is_ego_driving_into_oncoming_from_ego(ego_corners_xy, ego_z, ego_yaw, state.roadgraph_points)

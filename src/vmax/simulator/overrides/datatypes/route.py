@@ -59,27 +59,16 @@ def filter_sdc_paths(sdc_paths: datatypes.Paths, reference_points: jax.Array, nu
                 on_route=sdc_paths.on_route,
             )
 
-        stacked = jnp.stack(
-            [
-                sdc_paths.x,
-                sdc_paths.y,
-                sdc_paths.z,
-                sdc_paths.ids,
-                sdc_paths.valid,
-                sdc_paths.arc_length,
-            ],
-            axis=-1,
-            dtype=jnp.float32,
-        )
-        filtered = jnp.take_along_axis(stacked, indices[None, ..., None], axis=-2, fill_value=-1.0)
-
+        # Gather fields directly without materializing a (..., P, 6) float32 stack,
+        # preserving exact algo_exact float32 dtypes and -1.0 out-of-bounds fill.
+        idx_e = indices[None, ...]
         return datatypes.Paths(
-            x=filtered[..., 0],
-            y=filtered[..., 1],
-            z=filtered[..., 2],
-            ids=filtered[..., 3],
-            valid=filtered[..., 4],
-            arc_length=filtered[..., 5],
+            x=jnp.take_along_axis(sdc_paths.x, idx_e, axis=-1, fill_value=-1.0),
+            y=jnp.take_along_axis(sdc_paths.y, idx_e, axis=-1, fill_value=-1.0),
+            z=jnp.take_along_axis(sdc_paths.z, idx_e, axis=-1, fill_value=-1.0),
+            ids=jnp.take_along_axis(sdc_paths.ids.astype(jnp.float32), idx_e, axis=-1, fill_value=-1.0),
+            valid=jnp.take_along_axis(sdc_paths.valid.astype(jnp.float32), idx_e, axis=-1, fill_value=-1.0),
+            arc_length=jnp.take_along_axis(sdc_paths.arc_length, idx_e, axis=-1, fill_value=-1.0),
             on_route=sdc_paths.on_route,
         )
     else:

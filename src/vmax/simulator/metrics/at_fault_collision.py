@@ -46,6 +46,14 @@ class AtFaultCollisionMetric(abstract_metric.AbstractMetric):
 
     def compute(self, simulator_state: datatypes.SimulatorState) -> abstract_metric.MetricResult:
         """Compute the at-fault collision metric."""
+        return self._compute_with_shared(simulator_state)
+
+    def _compute_with_shared(
+        self,
+        simulator_state: datatypes.SimulatorState,
+        ego_on_multiple_lanes: jax.Array | None = None,
+    ) -> abstract_metric.MetricResult:
+        """Compute at-fault collision, optionally reusing precomputed ``ego_on_multiple_lanes``."""
         current_object_state = datatypes.dynamic_slice(
             simulator_state.sim_trajectory,
             simulator_state.timestep,
@@ -54,11 +62,13 @@ class AtFaultCollisionMetric(abstract_metric.AbstractMetric):
         )
 
         sdc_index = operations.get_index(simulator_state.object_metadata.is_sdc)
+        traj_5dof = current_object_state.stack_fields(["x", "y", "length", "width", "yaw"])[..., 0, :]
 
-        collisions, valid = self._collides_with_ego(current_object_state, sdc_index)
+        collisions, valid = self._collides_with_ego(current_object_state, sdc_index, traj_5dof=traj_5dof)
         rear_collisions, front_collisions, lateral_collisions = self._classify_collision(
             current_object_state,
             sdc_index,
+            traj_5dof=traj_5dof,
         )
 
         obj_types = simulator_state.object_metadata.object_types
@@ -73,7 +83,8 @@ class AtFaultCollisionMetric(abstract_metric.AbstractMetric):
         ego_stopped = stopped[sdc_index]
         stopped = stopped & collisions
 
-        ego_on_multiple_lanes = on_multiple_lanes.is_ego_on_multiple_lanes(simulator_state)
+        if ego_on_multiple_lanes is None:
+            ego_on_multiple_lanes = on_multiple_lanes.is_ego_on_multiple_lanes(simulator_state)
 
         at_fault = is_vru + stopped + (~ego_stopped) * (front_collisions + lateral_collisions * ego_on_multiple_lanes)
 
@@ -87,9 +98,15 @@ class AtFaultCollisionMetric(abstract_metric.AbstractMetric):
 
         return abstract_metric.MetricResult.create_and_validate(value, valid)
 
-    def _collides_with_ego(self, current_traj: datatypes.Trajectory, sdc_index: int):
+    def _collides_with_ego(
+        self,
+        current_traj: datatypes.Trajectory,
+        sdc_index: int,
+        traj_5dof: jax.Array | None = None,
+    ):
         """Determine objects colliding with the ego vehicle (O(N) 1-vs-N SAT)."""
-        traj_5dof = current_traj.stack_fields(["x", "y", "length", "width", "yaw"])[..., 0, :]
+        if traj_5dof is None:
+            traj_5dof = current_traj.stack_fields(["x", "y", "length", "width", "yaw"])[..., 0, :]
         ego_5dof = traj_5dof[sdc_index]
         overlaps = geometry.compute_one_to_all_overlaps(ego_5dof, traj_5dof)
         not_self = jnp.arange(traj_5dof.shape[0]) != sdc_index
@@ -98,7 +115,12 @@ class AtFaultCollisionMetric(abstract_metric.AbstractMetric):
         collisions = overlaps & not_self & valid
         return collisions, valid
 
-    def _classify_collision(self, current_traj: datatypes.Trajectory, sdc_index: int):
+    def _classify_collision(
+        self,
+        current_traj: datatypes.Trajectory,
+        sdc_index: int,
+        traj_5dof: jax.Array | None = None,
+    ):
         """Classify collisions as rear, front, or lateral (O(N) 1-vs-N SAT)."""
         ego_yaw = current_traj.yaw[sdc_index, 0]
         ego_length = current_traj.length[sdc_index, 0]
@@ -112,7 +134,8 @@ class AtFaultCollisionMetric(abstract_metric.AbstractMetric):
         rear_collisions = utils.is_agent_behind(ego_rear_axle, ego_yaw, positions)
 
         # Front collisions, nuPlan definition using ego's front bumper (length = 0)
-        traj_5dof = current_traj.stack_fields(["x", "y", "length", "width", "yaw"])[:, 0, :]
+        if traj_5dof is None:
+            traj_5dof = current_traj.stack_fields(["x", "y", "length", "width", "yaw"])[:, 0, :]
         ego_front_bumper = positions[sdc_index] + (ego_length * 0.5) * ego_direction
         bumper_5dof = jnp.array([ego_front_bumper[0], ego_front_bumper[1], 0.0, ego_width, ego_yaw])
 
