@@ -35,8 +35,12 @@ class DrivingDirectionComplianceMetric(abstract_metric.AbstractMetric):
 def _argmin_2way(a, b):
     da1, ia1, dm1, im1 = a
     da2, ia2, dm2, im2 = b
-    take_a2 = (da2 < da1) | ((da2 == da1) & (ia2 < ia1))
-    take_m2 = (dm2 < dm1) | ((dm2 == dm1) & (im2 < im1))
+    a1_nan = jnp.isnan(da1)
+    a2_nan = jnp.isnan(da2)
+    take_a2 = (a2_nan & (~a1_nan)) | ((a1_nan & a2_nan) & (ia2 < ia1)) | (da2 < da1) | ((da2 == da1) & (ia2 < ia1))
+    m1_nan = jnp.isnan(dm1)
+    m2_nan = jnp.isnan(dm2)
+    take_m2 = (m2_nan & (~m1_nan)) | ((m1_nan & m2_nan) & (im2 < im1)) | (dm2 < dm1) | ((dm2 == dm1) & (im2 < im1))
     return (
         jnp.where(take_a2, da2, da1),
         jnp.where(take_a2, ia2, ia1),
@@ -70,7 +74,9 @@ def _is_ego_driving_into_oncoming_from_ego(
         d_al.shape,
     )
 
-    init = (jnp.float32(jnp.inf), jnp.int32(0), jnp.float32(jnp.inf), jnp.int32(0))
+    inf_val = jnp.asarray(jnp.inf, dtype=d_al.dtype)
+    max_idx = jnp.int32(jnp.iinfo(jnp.int32).max)
+    init = (inf_val, max_idx, inf_val, max_idx)
     _, idx_al, _, idx_mi = jax.lax.reduce((d_al, idx_grid, d_mi, idx_grid), init, _argmin_2way, dimensions=(1,))
 
     threshold = utils.LANE_WIDTH / 2 + utils.MARGIN

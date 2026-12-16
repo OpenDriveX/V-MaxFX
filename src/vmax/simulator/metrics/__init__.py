@@ -13,6 +13,7 @@ from waymax.metrics import abstract_metric
 from waymax.metrics import metric_factory as _wm_metric_factory
 from waymax.utils import geometry
 
+from vmax import mode as _mode
 from vmax.simulator import constants, operations
 from vmax.simulator.metrics import comfort as _comfort_mod
 from vmax.simulator.metrics import driving_direction_compliance as _ddc_mod
@@ -71,11 +72,16 @@ _SHARED_VMAX_CLASSES = {
 
 
 def _unwrap_planning_env(env: Any) -> waymax_env.PlanningAgentEnvironment | None:
+    from vmax.simulator.wrappers.base import Wrapper
+
     cur = env
     while hasattr(cur, "env"):
+        if not (isinstance(cur, Wrapper) and type(cur).metrics is Wrapper.metrics):
+            return None
         cur = cur.env
     if (
         isinstance(cur, waymax_env.PlanningAgentEnvironment)
+        and type(cur).metrics is waymax_env.PlanningAgentEnvironment.metrics
         and hasattr(cur, "config")
         and hasattr(cur, "_compute_metrics_impl")
     ):
@@ -193,16 +199,17 @@ def compute_shared_metrics(
     if len(shared_objs) < 2 and not (need_comfort_reward and "comfort" in shared_objs):
         return env.metrics(state), {}
 
-    metric_dict: dict[str, abstract_metric.MetricResult] = {}
-    if other_names:
-        metric_dict.update(base_env._compute_metrics_impl(state, metrics_to_run=other_names))
-    shared_dict, extras = _eval_shared_lane_and_comfort_metrics(
-        state,
-        shared_objs,
-        need_comfort_reward=need_comfort_reward,
-    )
-    metric_dict.update(shared_dict)
-    return metric_dict, extras
+    with _mode.precision_mode(_mode.get_precision_mode(base_env.config.precision_mode)):
+        metric_dict: dict[str, abstract_metric.MetricResult] = {}
+        if other_names:
+            metric_dict.update(base_env._compute_metrics_impl(state, metrics_to_run=other_names))
+        shared_dict, extras = _eval_shared_lane_and_comfort_metrics(
+            state,
+            shared_objs,
+            need_comfort_reward=need_comfort_reward,
+        )
+        metric_dict.update(shared_dict)
+        return metric_dict, extras
 
 
 def get_metrics(metric_name: str) -> abstract_metric.AbstractMetric:

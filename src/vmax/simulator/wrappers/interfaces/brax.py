@@ -157,15 +157,12 @@ class BraxWrapper(Wrapper):
                 next_state,
                 need_comfort_reward=need_comfort_reward,
             )
-            if hasattr(self.env, "reward_from_metrics"):
-                reward = self.env.reward_from_metrics(
-                    next_state,
-                    action,
-                    raw_metrics,
-                    metric_extras=metric_extras,
-                )
-            else:
-                reward = self.reward(next_state, action)
+            reward = self.reward_from_metrics(
+                next_state,
+                action,
+                raw_metrics,
+                metric_extras=metric_extras,
+            )
 
             termination = self.termination(next_state, raw_metrics=raw_metrics)
             truncation = self.truncation(next_state)

@@ -558,3 +558,266 @@ def test_vec_extractor_direct_target_and_shared_metrics_parity():
                 ),
             )(tr1.state, act)
             np.testing.assert_allclose(np.asarray(tr1.reward), np.asarray(ref_r), atol=0.0, rtol=0.0)
+
+
+def test_brax_wrapper_direct_planning_env_step():
+    """BraxWrapper directly wrapping PlanningAgentEnvironment must not crash on step()."""
+    state = _load_padded_route_state(batch_dims=())
+    penv = wm_env.PlanningAgentEnvironment(
+        dynamics_model=wm_dyn.InvertibleBicycleModel(normalize_actions=True),
+        config=wm_config.EnvironmentConfig(
+            max_num_objects=32,
+            compute_reward=True,
+            metrics=wm_config.MetricsConfig(
+                metrics_to_run=("log_divergence", "overlap", "offroad"),
+            ),
+        ),
+    )
+    brax_env = wrappers.BraxWrapper(penv, termination_keys=("overlap", "offroad"))
+    tr0 = brax_env.reset(state, jax.random.PRNGKey(0))
+    act = wm_dt.Action(data=jnp.zeros((2,), jnp.float32), valid=jnp.ones((1,), jnp.bool_))
+    tr1 = brax_env.step(tr0, act)
+    ref_rew = penv.reward(tr1.state, act)
+    ref_metrics = penv.metrics(tr1.state)
+    np.testing.assert_allclose(np.asarray(tr1.reward), np.asarray(ref_rew), atol=1e-6)
+    for k, mr in ref_metrics.items():
+        np.testing.assert_allclose(np.asarray(tr1.metrics[k]), np.asarray(mr.value), atol=1e-6)
+
+
+def test_compute_shared_metrics_respects_custom_wrapper_and_env_precision_mode():
+    """compute_shared_metrics must not bypass custom metrics() wrappers or ignore env precision_mode."""
+    from waymax.metrics import abstract_metric
+
+    from vmax.simulator import metrics as vmax_metrics
+    from vmax.simulator.wrappers.base import Wrapper
+
+    class _CustomMetricsWrapper(Wrapper):
+        def metrics(self, state):
+            base = self.env.metrics(state)
+            base["custom_flag"] = abstract_metric.MetricResult.create_and_validate(
+                jnp.float32(42.0),
+                jnp.bool_(True),
+            )
+            return base
+
+    state = _load_padded_route_state(batch_dims=())
+    act = wm_dt.Action(data=jnp.zeros((2,), jnp.float32), valid=jnp.ones((1,), jnp.bool_))
+    keys = jax.random.PRNGKey(5)
+
+    # 1. Intermediate wrapper overriding metrics() must be honored.
+    eval_env = make_env_for_evaluation(
+        max_num_objects=32,
+        dynamics_model=wm_dyn.InvertibleBicycleModel(normalize_actions=True),
+        sdc_paths_from_data=True,
+        observation_type="vec",
+        observation_config=OBS_CFG,
+        reward_type="",
+        termination_keys=("overlap", "offroad", "run_red_light"),
+        precision_mode="algo_exact",
+    )
+    inner_env = eval_env.env.env  # ObservationWrapper(PlanningAgentEnvironment)
+    custom_wrapped = _CustomMetricsWrapper(inner_env)
+    custom_brax = wrappers.BraxWrapper(custom_wrapped, termination_keys=("overlap", "offroad"))
+    tr0 = custom_brax.reset(state, keys)
+    tr1 = custom_brax.step(tr0, act)
+    assert "custom_flag" in tr1.metrics
+    np.testing.assert_allclose(float(tr1.metrics["custom_flag"]), 42.0, atol=0.0)
+    shared_m, extras = vmax_metrics.compute_shared_metrics(custom_wrapped, tr1.state)
+    assert "custom_flag" in shared_m and extras == {}
+    np.testing.assert_allclose(float(shared_m["custom_flag"].value), 42.0, atol=0.0)
+
+    # 2. Direct compute_shared_metrics on math_exact env under global algo_exact must match math_exact.
+    with vmax.precision_mode("algo_exact"):
+        math_eval = make_env_for_evaluation(
+            max_num_objects=32,
+            dynamics_model=wm_dyn.InvertibleBicycleModel(normalize_actions=True),
+            sdc_paths_from_data=True,
+            observation_type="vec",
+            observation_config=OBS_CFG,
+            reward_type="",
+            termination_keys=("overlap", "offroad", "run_red_light"),
+            precision_mode="math_exact",
+        )
+        math_inner = math_eval.env.env
+        st_m0 = math_inner.reset(state, keys)
+        st_m = math_inner.step(st_m0, act)
+        direct_shared, _ = vmax_metrics.compute_shared_metrics(math_inner, st_m)
+        ref_math = math_inner.metrics(st_m)
+    with vmax.precision_mode("math_exact"):
+        ref_global_math = math_inner.metrics(st_m)
+    for k, mr in ref_global_math.items():
+        np.testing.assert_allclose(np.asarray(direct_shared[k].value), np.asarray(mr.value), atol=1e-6)
+        np.testing.assert_allclose(np.asarray(ref_math[k].value), np.asarray(mr.value), atol=1e-6)
+
+
+def test_driving_direction_compliance_nan_associativity_and_x64():
+    """_argmin_2way is associative on NaN, matches jnp.argmin, and supports float64 (x64)."""
+    import os
+    import subprocess
+    import sys
+
+    from vmax.simulator.metrics import driving_direction_compliance as ddc
+
+    vals = [jnp.float32(0.5), jnp.float32(1.0), jnp.float32(jnp.inf), jnp.float32(jnp.nan)]
+    elems = [(v, jnp.int32(i), v, jnp.int32(i)) for i, v in enumerate(vals)]
+    max_i32 = jnp.int32(jnp.iinfo(jnp.int32).max)
+    init = (jnp.float32(jnp.inf), max_i32, jnp.float32(jnp.inf), max_i32)
+
+    # Verify identity and associativity over all triples.
+    for a in elems:
+        _, ia_l, _, _ = ddc._argmin_2way(init, a)
+        _, ia_r, _, _ = ddc._argmin_2way(a, init)
+        assert int(ia_l) == int(a[1]) and int(ia_r) == int(a[1])
+    for a in elems:
+        for b in elems:
+            for c in elems:
+                lhs = ddc._argmin_2way(ddc._argmin_2way(a, b), c)
+                rhs = ddc._argmin_2way(a, ddc._argmin_2way(b, c))
+                assert int(lhs[1]) == int(rhs[1]) and int(lhs[3]) == int(rhs[3])
+
+    # Verify NaN roadgraph point matches jnp.argmin exactly.
+    state = _load_padded_route_state(batch_dims=())
+    rg = state.roadgraph_points
+    valid_lane_indices = np.flatnonzero(np.asarray(((rg.types == 1) | (rg.types == 2)) & rg.valid))
+    assert len(valid_lane_indices) >= 2
+    nan_idx = int(valid_lane_indices[1])
+    rg_nan = rg.replace(x=rg.x.at[nan_idx].set(jnp.nan))
+    sdc_idx = int(jnp.argmax(state.object_metadata.is_sdc))
+    t = int(state.timestep)
+    st_nan = state.replace(roadgraph_points=rg_nan)
+    ego_yaw = st_nan.sim_trajectory.yaw[sdc_idx, t]
+    ego_z = st_nan.sim_trajectory.z[sdc_idx, t]
+    ego_5dof = jnp.array(
+        [
+            st_nan.sim_trajectory.x[sdc_idx, t],
+            st_nan.sim_trajectory.y[sdc_idx, t],
+            st_nan.sim_trajectory.length[sdc_idx, t],
+            st_nan.sim_trajectory.width[sdc_idx, t],
+            ego_yaw,
+        ],
+    )
+    from waymax.utils import geometry as wm_geom
+
+    corners = wm_geom.corners_from_bbox(ego_5dof)
+    ego_dir_x, ego_dir_y = jnp.cos(ego_yaw), jnp.sin(ego_yaw)
+    is_lc = ((rg_nan.types == 1) | (rg_nan.types == 2)) & rg_nan.valid
+    dot_ge = (rg_nan.dir_x * ego_dir_x + rg_nan.dir_y * ego_dir_y) >= 0
+    dx = rg_nan.x[None, :] - corners[:, 0:1]
+    dy = rg_nan.y[None, :] - corners[:, 1:2]
+    dz = (rg_nan.z[None, :] - ego_z) * 2.0
+    sq = dx * dx + dy * dy + dz * dz
+    d_al = jnp.where((is_lc & dot_ge)[None, :], sq, jnp.inf)
+    d_mi = jnp.where((is_lc & (~dot_ge))[None, :], sq, jnp.inf)
+    idx_grid = jnp.broadcast_to(jnp.arange(rg_nan.x.shape[0], dtype=jnp.int32)[None, :], d_al.shape)
+    _, idx_al, _, idx_mi = jax.lax.reduce((d_al, idx_grid, d_mi, idx_grid), init, ddc._argmin_2way, dimensions=(1,))
+    np.testing.assert_array_equal(np.asarray(idx_al), np.asarray(jnp.argmin(d_al, axis=1)))
+    np.testing.assert_array_equal(np.asarray(idx_mi), np.asarray(jnp.argmin(d_mi, axis=1)))
+
+    # Verify float64 (JAX_ENABLE_X64=1) execution in an isolated subprocess.
+    env_x64 = dict(os.environ, JAX_ENABLE_X64="1", JAX_PLATFORMS="cpu")
+    code = (
+        "import jax.numpy as jnp; from waymax import datatypes; "
+        "from vmax.simulator.metrics import driving_direction_compliance as ddc; "
+        "rg = datatypes.RoadgraphPoints("
+        "x=jnp.array([0.0, 1.0, 2.0], jnp.float64), y=jnp.array([0.0, 0.0, 5.0], jnp.float64), "
+        "z=jnp.zeros(3, jnp.float64), dir_x=jnp.array([1.0, -1.0, 1.0], jnp.float64), "
+        "dir_y=jnp.zeros(3, jnp.float64), dir_z=jnp.zeros(3, jnp.float64), "
+        "types=jnp.array([1, 1, 1], jnp.int32), ids=jnp.array([1, 2, 3], jnp.int32), "
+        "valid=jnp.array([True, True, True], jnp.bool_)); "
+        "corners = jnp.array([[1.0, 0.1], [1.0, -0.1], [0.5, 0.1], [0.5, -0.1]], jnp.float64); "
+        "res = ddc._is_ego_driving_into_oncoming_from_ego(corners, jnp.float64(0.0), jnp.float64(0.0), rg); "
+        "assert res.shape == () and res.dtype == jnp.bool_"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], env=env_x64, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"x64 test failed: {proc.stderr}"
+
+
+def test_append_episode_metrics_key_order_and_nan_speed_limit_parity():
+    """append_episode_metrics preserves non-alphabetical key order and NaN speed_limit semantics."""
+    from vmax.scripts.evaluate import reporting
+
+    bs, max_t = 4, 10
+    steps_done = jnp.array([[1], [5], [6], [8]], dtype=jnp.int32)
+    # Intentionally non-alphabetical key order.
+    ep_metrics = {
+        "ttc": jnp.full((bs, max_t), 2.0, dtype=jnp.float32),
+        "speed_limit": jnp.zeros((bs, max_t), dtype=jnp.float32),
+        "overlap": jnp.zeros((bs, max_t), dtype=jnp.float32),
+        "offroad": jnp.zeros((bs, max_t), dtype=jnp.float32),
+        "comfort": jnp.ones((bs, max_t), dtype=jnp.float32),
+        "at_fault_collision": jnp.zeros((bs, max_t), dtype=jnp.float32),
+        "run_red_light": jnp.zeros((bs, max_t), dtype=jnp.float32),
+        "progress_ratio_nuplan": jnp.ones((bs, max_t), dtype=jnp.float32),
+        "on_multiple_lanes": jnp.zeros((bs, max_t), dtype=jnp.float32),
+        "driving_direction_compliance": jnp.zeros((bs, max_t), dtype=jnp.float32),
+    }
+    # Row 0: dur==0 with NaN at step 0 -> speed compliance 1.0
+    # Row 1: valid-step NaN at step 2 -> speed compliance 0.0 (matching Python max(0.0, nan) == 0.0)
+    # Row 2: post-episode NaN at step 7 (>= steps_done=6) -> ignored, speed compliance 1.0
+    sl = ep_metrics["speed_limit"].at[0, 0].set(jnp.nan).at[1, 2].set(jnp.nan).at[2, 7].set(jnp.nan)
+    ep_metrics["speed_limit"] = sl
+    term_keys = ["overlap", "offroad", "run_red_light"]
+
+    ref_em = {"episode_length": [], "accuracy": []}
+    s_np = np.asarray(steps_done)
+    m_np = {k: np.asarray(v) for k, v in ep_metrics.items()}
+    for idx in range(bs):
+        bm = {}
+        st = s_np[idx][0]
+        ref_em["episode_length"].append(st)
+        bm["episode_length"] = st
+        for k, v in m_np.items():
+            ref_em, bm = reporting._process_metric(k, v, reporting._metrics_operands[k], idx, st, ref_em, bm)
+        acc = reporting._check_episode_success(bm, term_keys)
+        ref_em["accuracy"].append(acc)
+        bm["accuracy"] = acc
+        ref_em.setdefault("nuplan_aggregate_score", []).append(reporting.nuplan_aggregate_score(bm))
+        ref_em.setdefault("vmax_aggregate_score", []).append(reporting.vmax_aggregate_score(bm))
+
+    fast_em = reporting.append_episode_metrics(
+        steps_done,
+        {"episode_length": [], "accuracy": []},
+        ep_metrics,
+        term_keys,
+        bs,
+    )
+    assert list(fast_em.keys()) == list(ref_em.keys())
+    for k in ref_em:
+        np.testing.assert_allclose(np.asarray(fast_em[k]), np.asarray(ref_em[k]), atol=1e-6, equal_nan=True)
+    np.testing.assert_allclose(np.asarray(fast_em["nuplan_speed_compliance"]), [1.0, 0.0, 1.0, 1.0], atol=0.0)
+
+
+def test_vec_extractor_direct_target_float32_valid_paths():
+    """VecFeaturesExtractor._build_target_features_direct handles float32 sdc_paths.valid."""
+    from vmax.simulator.features.extractor.vec_extractor import VecFeaturesExtractor
+
+    class _LegacyVecExtractor(VecFeaturesExtractor):
+        pass
+
+    state = _load_padded_route_state(batch_dims=())
+    fe = VecFeaturesExtractor(
+        obs_past_num_steps=OBS_CFG["obs_past_num_steps"],
+        objects_config=OBS_CFG["objects"],
+        roadgraphs_config=OBS_CFG["roadgraphs"],
+        traffic_lights_config=OBS_CFG["traffic_lights"],
+        path_target_config=OBS_CFG["path_target"],
+    )
+    ref_fe = _LegacyVecExtractor(
+        obs_past_num_steps=OBS_CFG["obs_past_num_steps"],
+        objects_config=OBS_CFG["objects"],
+        roadgraphs_config=OBS_CFG["roadgraphs"],
+        traffic_lights_config=OBS_CFG["traffic_lights"],
+        path_target_config=OBS_CFG["path_target"],
+    )
+
+    # Test both num_points_per_path > 299 and == 299 with float32 valid masks.
+    f32_paths_full = state.sdc_paths.replace(valid=state.sdc_paths.valid.astype(jnp.float32))
+    f32_paths_299 = jax.tree.map(lambda x: x[..., :299] if x.ndim == 2 and x.shape[-1] > 299 else x, f32_paths_full)
+    for paths in (f32_paths_full, f32_paths_299):
+        st = state.replace(sdc_paths=paths)
+        for mode in ("algo_exact", "math_exact"):
+            with vmax.precision_mode(mode):
+                fast_f = fe.extract_features(st)
+                ref_f = ref_fe.extract_features(st)
+                for a, b in zip(fast_f, ref_f, strict=True):
+                    np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=0.0, rtol=0.0)

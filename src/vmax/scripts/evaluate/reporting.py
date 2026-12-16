@@ -195,10 +195,11 @@ def _reduce_vectorized_metric(key, arr, mask, b_idx, last_idx, steps_int, batch_
         dur = dt * (steps_int - 1)
         safe_dur = np.where(dur == 0, 1.0, dur)
         s_sum = np.where(mask, arr, 0.0).sum(axis=1)
+        raw_score = 1.0 - (dt * s_sum) / (2.23 * safe_dur)
         batch_cols["nuplan_speed_compliance"] = np.where(
             dur == 0,
             1.0,
-            np.maximum(0.0, 1.0 - (dt * s_sum) / (2.23 * safe_dur)),
+            np.where(raw_score > 0.0, raw_score, 0.0),
         )
         return
     if key == "on_multiple_lanes":
@@ -246,9 +247,10 @@ def _append_episode_metrics_vectorized(steps_1d, eval_metrics, episode_metrics_n
 
 def append_episode_metrics(steps_done, eval_metrics, episode_metrics, term_keys, batch_size):
     """Aggregate episode metrics with single batched D2H transfer and vectorized NumPy reductions."""
+    orig_keys = list(episode_metrics.keys())
     steps_host, metrics_host = jax.device_get((steps_done, episode_metrics))
     steps_np = np.asarray(steps_host)
-    metrics_np = {k: np.asarray(v) for k, v in metrics_host.items()}
+    metrics_np = {k: np.asarray(metrics_host[k]) for k in orig_keys}
 
     if batch_size > 0 and metrics_np:
         steps_1d = steps_np[:batch_size, 0] if steps_np.ndim >= 2 else steps_np[:batch_size]

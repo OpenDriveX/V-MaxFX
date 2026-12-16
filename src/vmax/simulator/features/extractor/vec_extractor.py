@@ -522,6 +522,10 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
         sdc_x = state.sim_trajectory.x[sdc_i, t]
         sdc_y = state.sim_trajectory.y[sdc_i, t]
 
+        paths_valid = jnp.asarray(sdc_paths.valid, dtype=jnp.bool_)
+        paths_on_route = jnp.asarray(sdc_paths.on_route, dtype=jnp.bool_)
+        pose_valid = jnp.asarray(pose2d.valid, dtype=jnp.bool_)
+
         if num_points_filter < num_points_per_path:
             dx = sdc_x - sdc_paths.x
             dy = sdc_y - sdc_paths.y
@@ -530,7 +534,7 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
             idx_grid = nearest_idx[:, jnp.newaxis] + 1 + offsets[jnp.newaxis, :]  # (num_paths, 299)
             in_bounds = idx_grid < num_points_per_path
             safe_idx = jnp.minimum(idx_grid, num_points_per_path - 1)
-            gathered_valid = jnp.take_along_axis(sdc_paths.valid, safe_idx, axis=-1)
+            gathered_valid = jnp.take_along_axis(paths_valid, safe_idx, axis=-1)
             # Preserve exact algo_exact (-1.0 fill -> truthy) vs math_exact (False fill) semantics.
             if _mode.is_math_exact():
                 valid_filtered = in_bounds & gathered_valid
@@ -538,9 +542,9 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
                 valid_filtered = jnp.where(in_bounds, gathered_valid, True)
         else:
             nearest_idx = None
-            valid_filtered = sdc_paths.valid
+            valid_filtered = paths_valid
 
-        mask_all = sdc_paths.on_route & valid_filtered & pose2d.valid
+        mask_all = paths_on_route & valid_filtered & pose_valid
         longest_path_idx = jnp.argmax(jnp.sum(mask_all, axis=-1))
 
         # Gather ONLY the target points (e.g. 10 points) from the single winning path.
@@ -549,8 +553,8 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
         ]
         best_x = sdc_paths.x[longest_path_idx]
         best_y = sdc_paths.y[longest_path_idx]
-        best_valid = sdc_paths.valid[longest_path_idx]
-        best_on_route = sdc_paths.on_route[longest_path_idx, 0]
+        best_valid = paths_valid[longest_path_idx]
+        best_on_route = paths_on_route[longest_path_idx, 0]
 
         if nearest_idx is not None:
             pts_idx = nearest_idx[longest_path_idx] + 1 + sample_offsets
@@ -570,7 +574,7 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
 
         pts_xy = jnp.stack([gx, gy], axis=-1)
         local_xy = _wm_geometry.transform_points(pose_matrix=pose2d.matrix, pts=pts_xy)
-        pts_mask = best_on_route & gv & pose2d.valid
+        pts_mask = best_on_route & gv & pose_valid
         path_target = jnp.where(pts_mask[:, jnp.newaxis], local_xy, jnp.float32(0.0))
         path_target = extractor.normalize_path(path_target, self._max_meters)
         return features.PathTargetFeatures(xy=path_target)
