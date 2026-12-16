@@ -6,11 +6,12 @@
 import os
 
 import av
+import jax
 import numpy as np
 import pandas as pd
 from PIL import Image
 
-from vmax.simulator import overrides, visualization
+from vmax.simulator import constants, overrides, visualization
 from vmax.simulator.metrics.aggregators import nuplan_aggregate_score, vmax_aggregate_score
 from vmax.simulator.metrics.collector import _metrics_operands
 
@@ -132,18 +133,144 @@ def _check_episode_success(batch_metrics, term_keys):
     return 1 - (is_episode_not_finished > 0)
 
 
+_STANDARD_VECTORIZED_KEYS = frozenset(
+    {
+        "ep_len_mean",
+        "ep_rew_mean",
+        "log_divergence",
+        "offroad",
+        "overlap",
+        "sdc_off_route",
+        "sdc_progression",
+        "progress_ratio_nuplan",
+        "sdc_wrongway",
+        "run_red_light",
+        "ttc",
+        "at_fault_collision",
+        "comfort",
+        "speed_limit",
+        "on_multiple_lanes",
+        "driving_direction_compliance",
+    },
+)
+
+
+def _reduce_vectorized_metric(key, arr, mask, b_idx, last_idx, steps_int, batch_cols):
+    """Reduce one standard 2D ``(B, T)`` metric array into ``batch_cols``."""
+    dt = constants.TIME_DELTA
+    if key in ("ep_len_mean", "ep_rew_mean", "sdc_progression"):
+        batch_cols[key] = arr[b_idx, last_idx]
+        return
+    if key in ("log_divergence", "sdc_off_route", "sdc_wrongway"):
+        batch_cols[key] = np.where(mask, arr, arr.dtype.type(0)).sum(axis=1, dtype=arr.dtype) / steps_int.astype(
+            arr.dtype,
+        )
+        return
+    if key in ("offroad", "overlap", "at_fault_collision", "run_red_light"):
+        batch_cols[key] = np.where(mask, arr, -np.inf).max(axis=1).astype(arr.dtype)
+        return
+    if key == "comfort":
+        batch_cols[key] = np.where(mask, arr, np.inf).min(axis=1).astype(arr.dtype)
+        return
+    if key == "progress_ratio_nuplan":
+        last = arr[b_idx, last_idx]
+        batch_cols["progress_ratio"] = last
+        batch_cols["making_progress"] = ((last >= 0.2) & (last <= np.inf)).astype(np.float32)
+        return
+    if key == "ttc":
+        batch_cols["min_ttc"] = np.where(mask, arr, np.inf).min(axis=1).astype(arr.dtype)
+        batch_cols["average_ttc"] = np.where(mask, arr, arr.dtype.type(0)).sum(
+            axis=1,
+            dtype=arr.dtype,
+        ) / steps_int.astype(arr.dtype)
+        batch_cols["ttc_within_bound"] = np.all(
+            np.where(mask, (arr >= 0.95) & (arr <= np.inf), True),
+            axis=1,
+        ).astype(np.float32)
+        return
+    if key == "speed_limit":
+        max_ov = np.where(mask, arr, -np.inf).max(axis=1).astype(arr.dtype)
+        batch_cols["max_overspeed_m_per_s"] = max_ov
+        batch_cols["max_overspeed_km_per_h"] = 3.6 * max_ov
+        dur = dt * (steps_int - 1)
+        safe_dur = np.where(dur == 0, 1.0, dur)
+        s_sum = np.where(mask, arr, 0.0).sum(axis=1)
+        batch_cols["nuplan_speed_compliance"] = np.where(
+            dur == 0,
+            1.0,
+            np.maximum(0.0, 1.0 - (dt * s_sum) / (2.23 * safe_dur)),
+        )
+        return
+    if key == "on_multiple_lanes":
+        batch_cols["distance_on_multiple_lanes"] = np.where(mask, arr, arr.dtype.type(0)).sum(
+            axis=1,
+            dtype=arr.dtype,
+        )
+        t_spent = dt * np.sum(mask & (arr > 0), axis=1)
+        batch_cols["time_on_multiple_lanes"] = t_spent
+        batch_cols["multiple_lanes_score"] = 1.0 * (t_spent <= 3.4) + 0.5 * (t_spent > 3.0) * (t_spent <= 5.7)
+        return
+    if key == "driving_direction_compliance":
+        d_on = np.where(mask, arr, arr.dtype.type(0)).sum(axis=1, dtype=arr.dtype)
+        batch_cols["distance_into_oncoming_traffic"] = d_on
+        batch_cols["nuplan_driving_direction_compliance"] = 1.0 * (d_on <= 2.0) + 0.5 * (d_on > 2.0) * (d_on <= 6.0)
+
+
+def _append_episode_metrics_vectorized(steps_1d, eval_metrics, episode_metrics_np, term_keys, batch_size):
+    """Vectorized NumPy batch aggregation matching _process_metric and aggregators exactly."""
+    steps_int = steps_1d.astype(np.int64)
+    first_arr = next(iter(episode_metrics_np.values()))
+    max_t = first_arr.shape[1]
+    t_idx = np.arange(max_t, dtype=np.int64)[None, :]
+    mask = t_idx < steps_int[:, None]
+    b_idx = np.arange(batch_size, dtype=np.int64)
+    last_idx = steps_int - 1
+
+    batch_cols = {"episode_length": steps_1d}
+    for key, arr in episode_metrics_np.items():
+        _reduce_vectorized_metric(key, arr[:batch_size], mask, b_idx, last_idx, steps_int, batch_cols)
+
+    term_sum = np.zeros(batch_size, dtype=np.float64)
+    for tk in term_keys or ():
+        if tk in batch_cols:
+            term_sum += batch_cols[tk]
+    batch_cols["accuracy"] = (1 - (term_sum > 0)).astype(np.int64)
+    batch_cols["nuplan_aggregate_score"] = nuplan_aggregate_score(batch_cols)
+    batch_cols["vmax_aggregate_score"] = vmax_aggregate_score(batch_cols)
+
+    for col_key, col_vals in batch_cols.items():
+        eval_metrics.setdefault(col_key, []).extend(col_vals)
+
+    return eval_metrics
+
+
 def append_episode_metrics(steps_done, eval_metrics, episode_metrics, term_keys, batch_size):
-    """Aggregate episode metrics with support for batched data."""
-    # Process each item in the batch
+    """Aggregate episode metrics with single batched D2H transfer and vectorized NumPy reductions."""
+    steps_host, metrics_host = jax.device_get((steps_done, episode_metrics))
+    steps_np = np.asarray(steps_host)
+    metrics_np = {k: np.asarray(v) for k, v in metrics_host.items()}
+
+    if batch_size > 0 and metrics_np:
+        steps_1d = steps_np[:batch_size, 0] if steps_np.ndim >= 2 else steps_np[:batch_size]
+        can_vectorize = (
+            bool(np.all(steps_1d > 0))
+            and all(k in _STANDARD_VECTORIZED_KEYS for k in metrics_np)
+            and all(v.ndim == 2 and v.shape[0] >= batch_size for v in metrics_np.values())
+            and len({v.shape[1] for v in metrics_np.values()}) == 1
+            and int(np.max(steps_1d)) <= next(iter(metrics_np.values())).shape[1]
+        )
+        if can_vectorize:
+            return _append_episode_metrics_vectorized(steps_1d, eval_metrics, metrics_np, term_keys, batch_size)
+
+    # Fallback for custom metric keys or non-standard shapes (still host-only NumPy).
     for idx in range(batch_size):
-        batch_metrics = {}  # Metrics for current batch item
-        steps = steps_done[idx][0]
+        batch_metrics = {}
+        steps = steps_np[idx][0] if steps_np.ndim >= 2 else steps_np[idx]
 
         eval_metrics["episode_length"].append(steps)
         batch_metrics["episode_length"] = steps
 
-        # Process metric values
-        for key, value in episode_metrics.items():
+        for key, value in metrics_np.items():
             operand = _metrics_operands[key]
             eval_metrics, batch_metrics = _process_metric(
                 key,
@@ -155,12 +282,10 @@ def append_episode_metrics(steps_done, eval_metrics, episode_metrics, term_keys,
                 batch_metrics,
             )
 
-        # Calculate episode success for this batch item
         accuracy = _check_episode_success(batch_metrics, term_keys)
         eval_metrics["accuracy"].append(accuracy)
         batch_metrics["accuracy"] = accuracy
 
-        # Calculate and add aggregate scores
         if "nuplan_aggregate_score" not in eval_metrics:
             eval_metrics["nuplan_aggregate_score"] = []
         eval_metrics["nuplan_aggregate_score"].append(nuplan_aggregate_score(batch_metrics))

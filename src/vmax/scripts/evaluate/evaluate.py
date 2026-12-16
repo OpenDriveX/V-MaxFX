@@ -179,10 +179,6 @@ def run_evaluation(
         print(f"Found {len(failed_scenarios)} failed scenarios, rendering...")
         scenario_indexes = failed_scenarios
 
-    # Mode-aware JIT so switching precision_mode never reuses stale XLA graphs.
-    jitted_step_fn = _mode.mode_aware_jit(step_fn)
-    jitted_reset = _mode.mode_aware_jit(env.reset)
-
     rng_key = jax.random.PRNGKey(seed)
     eval_metrics = {"episode_length": [], "accuracy": []}
     start_time_total = time.time()
@@ -193,6 +189,9 @@ def run_evaluation(
     rendering = render or render_pov
 
     if rendering:
+        # Mode-aware JIT so switching precision_mode never reuses stale XLA graphs.
+        jitted_step_fn = _mode.mode_aware_jit(step_fn)
+        jitted_reset = _mode.mode_aware_jit(env.reset)
         _run_scenario = partial(
             utils.run_scenario_render,
             env=env,
@@ -201,7 +200,9 @@ def run_evaluation(
             render_pov=render_pov,
         )
     else:
-        _run_scenario = partial(utils.run_scenario_jit, step_fn=jitted_step_fn, reset_fn=jitted_reset)
+        # Pass unwrapped step_fn/reset into the single outer mode-aware JIT
+        # so XLA can inline and fuse across reset, cond_fn, and while_loop body.
+        _run_scenario = partial(utils.run_scenario_jit, step_fn=step_fn, reset_fn=env.reset)
         _run_scenario = jax.vmap(_run_scenario)
         _run_scenario = _mode.mode_aware_jit(_run_scenario)
 

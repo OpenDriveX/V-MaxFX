@@ -17,7 +17,6 @@ import jax.numpy as jnp
 import yaml
 from waymax import dynamics
 
-from vmax import mode as _mode
 from vmax.agents import pipeline
 from vmax.scripts.evaluate.reporting import (
     _check_episode_success,
@@ -65,7 +64,6 @@ def run_scenario_jit(scenario, rng_key: jax.Array, step_fn, reset_fn):
         episode_metrics[key] = jnp.full((80,), -2.0, dtype=jnp.float32)
         # episode_metrics[key] = episode_metrics[key].at[env_transition.info["steps"][0]].set(value[0])
 
-    @_mode.mode_aware_jit
     def cond_fn(carry):
         env_transition, _, _ = carry
         return jnp.any(jnp.logical_not(env_transition.done))
