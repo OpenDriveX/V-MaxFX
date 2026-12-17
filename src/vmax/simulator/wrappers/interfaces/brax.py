@@ -149,13 +149,17 @@ class BraxWrapper(Wrapper):
             next_state = self.env.step(env_transition.state, action)
 
             obs = self.observe(next_state)
-            # Compute all environment metrics ONCE (sharing lane lookup & SavGol
-            # kinematics) and reuse across reward, termination, and logging.
-            need_comfort_reward = hasattr(self.env, "_reward_config") and "comfort" in self.env._reward_config
+            # Compute all environment metrics ONCE (sharing lane lookup, sdc_paths
+            # cur/prev route scans, and SavGol kinematics) and reuse across reward,
+            # termination, and logging.
+            reward_cfg = getattr(self.env, "_reward_config", None)
+            need_comfort_reward = reward_cfg is not None and "comfort" in reward_cfg
+            need_prev_progression = reward_cfg is not None and "progression" in reward_cfg
             raw_metrics, metric_extras = _vmax_metrics.compute_shared_metrics(
                 self.env,
                 next_state,
                 need_comfort_reward=need_comfort_reward,
+                need_prev_progression=need_prev_progression,
             )
             reward = self.reward_from_metrics(
                 next_state,

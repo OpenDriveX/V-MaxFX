@@ -11,6 +11,8 @@ from waymax import datatypes
 from waymax import env as waymax_env
 from waymax.metrics import abstract_metric
 from waymax.metrics import metric_factory as _wm_metric_factory
+from waymax.metrics import roadgraph as _wm_rg_metrics
+from waymax.metrics import route as _wm_route_metrics
 from waymax.utils import geometry
 
 from vmax import mode as _mode
@@ -179,13 +181,82 @@ def _eval_shared_lane_and_comfort_metrics(
     return metric_dict, extras
 
 
+def _eval_shared_route_metrics_with_prev(
+    state: datatypes.SimulatorState,
+    route_names: list[str],
+) -> tuple[dict[str, abstract_metric.MetricResult], jax.Array]:
+    """Computes active default Waymax route metrics + prev_progression in ONE sdc_paths scan."""
+    sdc_paths = state.sdc_paths
+    is_sdc = state.object_metadata.is_sdc
+    sdc_idx = jnp.argmax(is_sdc, axis=-1)
+    has_sdc = jnp.any(is_sdc, axis=-1)
+
+    def _gather_row(arr: jax.Array) -> jax.Array:
+        return jnp.where(has_sdc, arr[sdc_idx], jnp.zeros(arr.shape[-1], dtype=arr.dtype))
+
+    sim_t = state.sim_trajectory
+    sdc_x_row = _gather_row(sim_t.x)
+    sdc_y_row = _gather_row(sim_t.y)
+    sdc_v_row = _gather_row(sim_t.valid)
+    cur_x, cur_y, cur_v = datatypes.dynamic_slice((sdc_x_row, sdc_y_row, sdc_v_row), state.timestep, 1, axis=-1)
+    prev_x, prev_y, prev_v = datatypes.dynamic_slice((sdc_x_row, sdc_y_row, sdc_v_row), state.timestep - 1, 1, axis=-1)
+    cur_x, cur_y, cur_v = cur_x[..., 0], cur_y[..., 0], cur_v[..., 0]
+    prev_x, prev_y, prev_v = prev_x[..., 0], prev_y[..., 0], prev_v[..., 0]
+
+    q2x = jnp.stack((cur_x, prev_x), axis=0)
+    q2y = jnp.stack((cur_y, prev_y), axis=0)
+    if _mode.is_math_exact():
+        num_paths = sdc_paths.num_paths
+        q2x_b = jnp.broadcast_to(q2x[:, jnp.newaxis], (2, num_paths))
+        q2y_b = jnp.broadcast_to(q2y[:, jnp.newaxis], (2, num_paths))
+        min_sq_2 = geometry._polyline_min_sq_xy(
+            q2x_b,
+            q2y_b,
+            sdc_paths.x[jnp.newaxis, :, :],
+            sdc_paths.y[jnp.newaxis, :, :],
+            sdc_paths.valid[jnp.newaxis, :, :],
+            sdc_paths.ids[jnp.newaxis, :, :],
+        )
+    else:
+        dx = sdc_paths.x[jnp.newaxis, :, :] - q2x[:, jnp.newaxis, jnp.newaxis]
+        dy = sdc_paths.y[jnp.newaxis, :, :] - q2y[:, jnp.newaxis, jnp.newaxis]
+        min_sq_2 = jnp.min(jnp.where(sdc_paths.valid[jnp.newaxis, :, :], dx * dx + dy * dy, jnp.inf), axis=-1)
+
+    cur_min_sq = min_sq_2[0]
+    prev_min_sq = min_sq_2[1]
+
+    log_t = state.log_trajectory
+    log_x_row = _gather_row(log_t.x)
+    log_y_row = _gather_row(log_t.y)
+    start_end_xy = (log_x_row[..., 0], log_y_row[..., 0], log_x_row[..., -1], log_y_row[..., -1])
+
+    out: dict[str, abstract_metric.MetricResult] = {}
+    prog_obj = _wm_metric_factory._METRICS_REGISTRY["sdc_progression"]
+    for name in route_names:
+        if name == "sdc_wrongway":
+            out[name] = _wm_metric_factory._METRICS_REGISTRY[name]._compute_from_min_sq(cur_min_sq)
+        elif name == "sdc_progression":
+            out[name] = prog_obj._compute_from_min_sq(
+                state, cur_x, cur_y, cur_v, cur_min_sq, sdc_start_end_xy=start_end_xy,
+            )
+        elif name == "sdc_off_route":
+            out[name] = _wm_metric_factory._METRICS_REGISTRY[name]._compute_from_min_sq(
+                sdc_paths, cur_v, cur_min_sq,
+            )
+    prev_prog = prog_obj._compute_from_min_sq(
+        state, prev_x, prev_y, prev_v, prev_min_sq, sdc_start_end_xy=start_end_xy,
+    ).value
+    return out, prev_prog
+
+
 def compute_shared_metrics(
     env: Any,
     state: datatypes.SimulatorState,
     *,
     need_comfort_reward: bool = False,
+    need_prev_progression: bool = False,
 ) -> tuple[dict[str, abstract_metric.MetricResult], dict[str, jax.Array]]:
-    """Compute environment metrics sharing ego state, lane-center lookup, and SavGol kinematics.
+    """Compute environment metrics sharing ego state, lane-center lookup, route scans, and SavGol kinematics.
 
     Falls back transparently to ``env.metrics(state)`` if the environment is not
     backed by ``PlanningAgentEnvironment`` or custom metric classes override the
@@ -196,19 +267,48 @@ def compute_shared_metrics(
         return env.metrics(state), {}
 
     shared_objs, other_names = _partition_shared_metrics(tuple(base_env.config.metrics.metrics_to_run))
-    if len(shared_objs) < 2 and not (need_comfort_reward and "comfort" in shared_objs):
+    can_fuse_prev_prog = (
+        need_prev_progression
+        and state.shape == ()
+        and state.sdc_paths is not None
+        and "sdc_progression" in other_names
+        and isinstance(_wm_metric_factory._METRICS_REGISTRY.get("sdc_progression"), _wm_route_metrics.ProgressionMetric)
+    )
+    if len(shared_objs) < 2 and not (need_comfort_reward and "comfort" in shared_objs) and not can_fuse_prev_prog:
         return env.metrics(state), {}
+
+    route_names: list[str] = []
+    if can_fuse_prev_prog:
+        remaining_other: list[str] = []
+        for name in other_names:
+            reg = _wm_metric_factory._METRICS_REGISTRY.get(name)
+            if (
+                (name == "sdc_wrongway" and isinstance(reg, _wm_rg_metrics.WrongWayMetric))
+                or (name == "sdc_progression" and isinstance(reg, _wm_route_metrics.ProgressionMetric))
+                or (name == "sdc_off_route" and isinstance(reg, _wm_route_metrics.OffRouteMetric))
+            ):
+                route_names.append(name)
+            else:
+                remaining_other.append(name)
+        other_names = remaining_other
 
     with _mode.precision_mode(_mode.get_precision_mode(base_env.config.precision_mode)):
         metric_dict: dict[str, abstract_metric.MetricResult] = {}
+        extras: dict[str, jax.Array] = {}
         if other_names:
             metric_dict.update(base_env._compute_metrics_impl(state, metrics_to_run=other_names))
-        shared_dict, extras = _eval_shared_lane_and_comfort_metrics(
-            state,
-            shared_objs,
-            need_comfort_reward=need_comfort_reward,
-        )
-        metric_dict.update(shared_dict)
+        if route_names:
+            route_dict, prev_prog = _eval_shared_route_metrics_with_prev(state, route_names)
+            metric_dict.update(route_dict)
+            extras["prev_progression"] = prev_prog
+        if shared_objs:
+            shared_dict, shared_extras = _eval_shared_lane_and_comfort_metrics(
+                state,
+                shared_objs,
+                need_comfort_reward=need_comfort_reward,
+            )
+            metric_dict.update(shared_dict)
+            extras.update(shared_extras)
         return metric_dict, extras
 
 

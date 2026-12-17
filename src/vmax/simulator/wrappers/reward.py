@@ -49,7 +49,12 @@ class RewardLinearWrapper(Wrapper):
                     reward += metric_extras["comfort_reward"] * reward_weight
                     continue
                 if raw_metrics is not None:
-                    val = _reward_term_from_metrics(reward_name, state, raw_metrics)
+                    val = _reward_term_from_metrics(
+                        reward_name,
+                        state,
+                        raw_metrics,
+                        metric_extras=metric_extras,
+                    )
                     if val is not None:
                         reward += val * reward_weight
                         continue
@@ -113,7 +118,13 @@ def _get_reward_fn(reward_name: str) -> callable:
 # Penalty based rewards
 
 
-def _reward_term_from_metrics(reward_name: str, state: datatypes.SimulatorState, raw_metrics: dict):
+def _reward_term_from_metrics(
+    reward_name: str,
+    state: datatypes.SimulatorState,
+    raw_metrics: dict,
+    *,
+    metric_extras: dict | None = None,
+):
     """Derive exact reward term from already-computed environment metrics if present."""
     if reward_name == "overlap" and "overlap" in raw_metrics:
         return raw_metrics["overlap"].value == 1.0
@@ -133,8 +144,11 @@ def _reward_term_from_metrics(reward_name: str, state: datatypes.SimulatorState,
         return raw_metrics["speed_limit"].value > 2.23
     if reward_name == "progression" and "sdc_progression" in raw_metrics:
         current_progression = raw_metrics["sdc_progression"].value
-        prev_state = state.replace(timestep=state.timestep - 1)
-        previous_progression = waymax_metrics.ProgressionMetric().compute(prev_state).value
+        if metric_extras is not None and "prev_progression" in metric_extras:
+            previous_progression = metric_extras["prev_progression"]
+        else:
+            prev_state = state.replace(timestep=state.timestep - 1)
+            previous_progression = waymax_metrics.ProgressionMetric().compute(prev_state).value
         return current_progression > previous_progression
     return None
 

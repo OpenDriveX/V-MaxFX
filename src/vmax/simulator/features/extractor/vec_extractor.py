@@ -342,6 +342,14 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
         sdc_yaw: jax.Array,
     ) -> tuple[jax.Array, jax.Array]:
         """Select sorted prefilter indices and validity mask from global roadgraph points."""
+        prefilter_k = (
+            min(self._roadgraph_top_k, self._roadgraph_top_k_prefilter)
+            if (self._roadgraph_element_types is None and self._roadgraph_interval == 1)
+            else self._roadgraph_top_k_prefilter
+        )
+        if prefilter_k > rg.num_points:
+            raise NotImplementedError("Not enough points in roadgraph.")
+
         if self._meters_box is not None:
             rg_1 = jax.tree.map(lambda x: x[jnp.newaxis, ...], rg)
             new_valid_1, sq_d_1 = _vmax_rg._box_roadgraph_mask_and_sq_dist(
@@ -351,19 +359,14 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
                 self._meters_box,
             )
             new_valid = new_valid_1[0]
-            top_idx = _wm_rg._topk_smallest_indices(
-                jnp.where(new_valid, sq_d_1[0], jnp.inf),
-                self._roadgraph_top_k_prefilter,
-            )
-            return jnp.sort(top_idx, axis=-1), new_valid
+            if prefilter_k < rg.num_points:
+                top_idx = _wm_rg._topk_smallest_indices(
+                    jnp.where(new_valid, sq_d_1[0], jnp.inf),
+                    prefilter_k,
+                )
+                return jnp.sort(top_idx, axis=-1), new_valid
+            return jnp.arange(rg.num_points, dtype=jnp.int32), new_valid
 
-        prefilter_k = (
-            min(self._roadgraph_top_k, self._roadgraph_top_k_prefilter)
-            if (self._roadgraph_element_types is None and self._roadgraph_interval == 1)
-            else self._roadgraph_top_k_prefilter
-        )
-        if prefilter_k > rg.num_points:
-            raise NotImplementedError("Not enough points in roadgraph.")
         if prefilter_k < rg.num_points:
             dx = sdc_xy[0] - rg.x
             dy = sdc_xy[1] - rg.y

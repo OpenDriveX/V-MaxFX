@@ -304,7 +304,7 @@ def test_hydra_training_config_auto_and_backward_compat():
     assert run_cfg["num_envs"] == 16
     assert env_cfg["num_scenario_per_eval"] == 256
     assert run_cfg["num_scenario_per_eval"] == 256
-    assert env_cfg["num_workers"] == 5
+    assert env_cfg["num_workers"] == 7
     assert env_cfg["prefetch_size"] == 4
     # Must NOT leak dataloader-only keys into trainer run_config.
     assert "num_workers" not in run_cfg

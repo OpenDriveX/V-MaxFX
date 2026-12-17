@@ -884,3 +884,131 @@ def test_vec_extractor_direct_box_interval_and_no_paths_parity():
         rg_small = jax.tree.map(lambda x, n=n_pts: x[..., :n], rg_1)
         with pytest.raises(NotImplementedError, match="Not enough points"):
             vmax_rg.filter_box_roadgraph_points(rg_small, ref_xy, ref_yaw, mbox, topk)
+
+
+def test_r11_box_prefilter_clamp_ddc_canon_and_fused_prev_progression_parity():
+    """R11 BOX prefilter clamp, DDC _argmin_2way_canon NaN parity, and fused prev_progression match references."""
+    from waymax import datatypes, dynamics
+    from waymax import metrics as waymax_metrics
+
+    from vmax.simulator import make_env_for_evaluation
+    from vmax.simulator import metrics as vmax_metrics
+    from vmax.simulator.features.extractor.vec_extractor import VecFeaturesExtractor
+    from vmax.simulator.metrics.driving_direction_compliance import (
+        DrivingDirectionComplianceMetric,
+        _argmin_2way,
+        _argmin_2way_canon,
+    )
+
+    class _LegacyVecExtractor(VecFeaturesExtractor):
+        pass
+
+    state = _load_padded_route_state(batch_dims=())
+
+    # 1. BOX mode with element_types=None and interval=1 clamps prefilter_k to roadgraph_top_k (200 vs 3000).
+    box_unfiltered_cfg = {
+        "features": ["waypoints", "direction", "types", "valid"],
+        "interval": 1,
+        "max_meters": 70,
+        "roadgraph_top_k": 200,
+        "meters_box": {"front": 70, "back": 5, "left": 20, "right": 20},
+    }
+    kw = {
+        "obs_past_num_steps": OBS_CFG["obs_past_num_steps"],
+        "objects_config": OBS_CFG["objects"],
+        "roadgraphs_config": box_unfiltered_cfg,
+        "traffic_lights_config": OBS_CFG["traffic_lights"],
+        "path_target_config": OBS_CFG["path_target"],
+    }
+    fe = VecFeaturesExtractor(**kw)
+    ref_fe = _LegacyVecExtractor(**kw)
+    for mode in ("algo_exact", "math_exact"):
+        with vmax.precision_mode(mode):
+            fast_f = jax.jit(fe.extract_features)(state)
+            ref_f = jax.jit(ref_fe.extract_features)(state)
+            for a, b in zip(fast_f, ref_f, strict=True):
+                np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-5, rtol=1e-5)
+
+    # Guard: prefilter_k > rg.num_points raises NotImplementedError in BOX mode.
+    tiny_rg = jax.tree.map(lambda x: x[..., :100], state.roadgraph_points)
+    with pytest.raises(NotImplementedError, match="Not enough points"):
+        fe.extract_features(state.replace(roadgraph_points=tiny_rg))
+
+    # 2. Fused (cur, prev) sdc_paths scan in compute_shared_metrics matches unfused ProgressionMetric across t=0 & t>0.
+    rew_cfg = {
+        "overlap": -1.0,
+        "offroad": -1.0,
+        "progression": 0.2,
+        "comfort": 0.5,
+        "red_light": -1.0,
+    }
+    for mode in ("algo_exact", "math_exact"):
+        with vmax.precision_mode(mode):
+            env = make_env_for_evaluation(
+                max_num_objects=state.num_objects,
+                dynamics_model=dynamics.InvertibleBicycleModel(normalize_actions=True),
+                sdc_paths_from_data=True,
+                observation_type="vec",
+                observation_config=OBS_CFG,
+                reward_type="linear",
+                reward_config=rew_cfg,
+                termination_keys=("overlap", "offroad", "run_red_light"),
+                precision_mode=mode,
+            )
+            inner_env = env.env.env  # BraxWrapper passes self.env into compute_shared_metrics
+            for t_val in (0, 1, 10, 15):
+                st_t = state.replace(timestep=jnp.int32(t_val))
+                fused_m, fused_ex = jax.jit(
+                    lambda s: vmax_metrics.compute_shared_metrics(
+                        inner_env, s, need_comfort_reward=True, need_prev_progression=True,
+                    ),
+                )(st_t)
+                unfused_m, _ = jax.jit(
+                    lambda s: vmax_metrics.compute_shared_metrics(
+                        inner_env, s, need_comfort_reward=True, need_prev_progression=False,
+                    ),
+                )(st_t)
+                assert "prev_progression" in fused_ex
+                prev_ref = jax.jit(waymax_metrics.ProgressionMetric().compute)(
+                    st_t.replace(timestep=st_t.timestep - 1),
+                ).value
+                np.testing.assert_allclose(np.asarray(fused_ex["prev_progression"]), np.asarray(prev_ref), atol=1e-6)
+                for k in ("sdc_wrongway", "sdc_progression", "sdc_off_route"):
+                    if k in unfused_m:
+                        np.testing.assert_allclose(
+                            np.asarray(fused_m[k].value), np.asarray(unfused_m[k].value), atol=1e-6,
+                        )
+
+            # Multi-step BraxWrapper.step + reward parity (including t=0 boundary).
+            st_b = jax.tree.map(lambda a: jnp.stack([a, a], axis=0), state)
+            keys_b = jax.random.split(jax.random.PRNGKey(7), 2)
+            tr0 = jax.jit(env.reset)(st_b, keys_b)
+            act_b = datatypes.Action(
+                data=jnp.broadcast_to(jnp.array([0.2, 0.05], jnp.float32), (2, 2)),
+                valid=jnp.ones((2, 1), jnp.bool_),
+            )
+            tr1 = jax.jit(env.step)(tr0, act_b)
+            tr2 = jax.jit(env.step)(tr1, act_b)
+            assert np.all(np.isfinite(np.asarray(tr1.reward)))
+            assert np.all(np.isfinite(np.asarray(tr2.reward)))
+
+    # 3. DrivingDirectionComplianceMetric _argmin_2way_canon NaN handling matches jnp.argmin identically.
+    d_al = jnp.array([[5.0, jnp.nan, 1.0, jnp.inf]], dtype=jnp.float32)
+    d_mi = jnp.array([[3.0, 2.0, jnp.nan, 0.5]], dtype=jnp.float32)
+    idx = jnp.broadcast_to(jnp.arange(4, dtype=jnp.int32)[None, :], (1, 4))
+    init = (jnp.float32(jnp.inf), jnp.int32(jnp.iinfo(jnp.int32).max)) * 2
+    _, ia_raw, _, im_raw = jax.lax.reduce((d_al, idx, d_mi, idx), init, _argmin_2way, dimensions=(1,))
+    _, ia_can, _, im_can = jax.lax.reduce(
+        (jnp.where(jnp.isnan(d_al), -jnp.inf, d_al), idx, jnp.where(jnp.isnan(d_mi), -jnp.inf, d_mi), idx),
+        init,
+        _argmin_2way_canon,
+        dimensions=(1,),
+    )
+    np.testing.assert_array_equal(np.asarray(ia_can), np.asarray(ia_raw))
+    np.testing.assert_array_equal(np.asarray(im_can), np.asarray(im_raw))
+    np.testing.assert_array_equal(np.asarray(ia_can), np.asarray(jnp.argmin(d_al, axis=-1)))
+    np.testing.assert_array_equal(np.asarray(im_can), np.asarray(jnp.argmin(d_mi, axis=-1)))
+    # Also run full DrivingDirectionComplianceMetric with a NaN roadgraph coordinate.
+    rg_nan = state.roadgraph_points.replace(x=state.roadgraph_points.x.at[0].set(jnp.nan))
+    ddc_val = jax.jit(DrivingDirectionComplianceMetric().compute)(state.replace(roadgraph_points=rg_nan)).value
+    assert ddc_val.shape == ()

@@ -49,6 +49,20 @@ def _argmin_2way(a, b):
     )
 
 
+def _argmin_2way_canon(a, b):
+    """2-way (dist, idx) argmin reducer assuming NaNs were pre-mapped to -inf."""
+    da1, ia1, dm1, im1 = a
+    da2, ia2, dm2, im2 = b
+    take_a2 = (da2 < da1) | ((da2 == da1) & (ia2 < ia1))
+    take_m2 = (dm2 < dm1) | ((dm2 == dm1) & (im2 < im1))
+    return (
+        jnp.where(take_a2, da2, da1),
+        jnp.where(take_a2, ia2, ia1),
+        jnp.where(take_m2, dm2, dm1),
+        jnp.where(take_m2, im2, im1),
+    )
+
+
 def _is_ego_driving_into_oncoming_from_ego(
     ego_corners_xy: jax.Array,
     ego_z: jax.Array,
@@ -67,8 +81,12 @@ def _is_ego_driving_into_oncoming_from_ego(
     dy = roadgraph_points.y[None, :] - ego_corners_xy[:, 1:2]
     dz = (roadgraph_points.z[None, :] - ego_z) * 2.0
     sq = dx * dx + dy * dy + dz * dz
-    d_al = jnp.where(aligned[None, :], sq, jnp.inf)
-    d_mi = jnp.where(misaligned[None, :], sq, jnp.inf)
+    # Pre-map NaN -> -inf so NaN wins identically to jnp.argmin without per-step isnan in reduce.
+    neg_inf = jnp.asarray(-jnp.inf, dtype=sq.dtype)
+    d_al_raw = jnp.where(aligned[None, :], sq, jnp.inf)
+    d_mi_raw = jnp.where(misaligned[None, :], sq, jnp.inf)
+    d_al = jnp.where(jnp.isnan(d_al_raw), neg_inf, d_al_raw)
+    d_mi = jnp.where(jnp.isnan(d_mi_raw), neg_inf, d_mi_raw)
     idx_grid = jnp.broadcast_to(
         jnp.arange(roadgraph_points.x.shape[0], dtype=jnp.int32)[None, :],
         d_al.shape,
@@ -77,7 +95,7 @@ def _is_ego_driving_into_oncoming_from_ego(
     inf_val = jnp.asarray(jnp.inf, dtype=d_al.dtype)
     max_idx = jnp.int32(jnp.iinfo(jnp.int32).max)
     init = (inf_val, max_idx, inf_val, max_idx)
-    _, idx_al, _, idx_mi = jax.lax.reduce((d_al, idx_grid, d_mi, idx_grid), init, _argmin_2way, dimensions=(1,))
+    _, idx_al, _, idx_mi = jax.lax.reduce((d_al, idx_grid, d_mi, idx_grid), init, _argmin_2way_canon, dimensions=(1,))
 
     threshold = utils.LANE_WIDTH / 2 + utils.MARGIN
 
