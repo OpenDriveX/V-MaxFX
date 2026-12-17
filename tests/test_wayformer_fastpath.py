@@ -204,3 +204,40 @@ def test_attention_layer_mask_q_and_mask_k_parity():
     y_ref = jnp.dot(out, p["Dense_3"]["kernel"]) + p["Dense_3"]["bias"]
 
     assert float(jnp.max(jnp.abs(y - y_ref))) < 1e-5
+
+
+@pytest.mark.parametrize("fusion_type", ["late", "early"])
+@pytest.mark.parametrize(("num_latents", "head_features"), [(8, 16), (32, 8)])
+def test_wayformer_reassociation_and_fallback_branches_parity(
+    fusion_type: str,
+    num_latents: int,
+    head_features: int,
+):
+    """Both K/Q reassociated (d*L < hd*(d+L)) and standard branches match Flax reference."""
+    unflatten, obs_dim = _make_dummy_unflatten()
+    enc = wayformer.WayformerEncoder(
+        unflatten_fn=unflatten,
+        embedding_layer_sizes=(16,),
+        attention_depth=2,
+        dk=16,
+        num_latents=num_latents,
+        latent_num_heads=2,
+        latent_head_features=head_features,
+        ff_mult=2,
+        fusion_type=fusion_type,
+    )
+    k_init, k_obs, k_scale = jax.random.split(jax.random.PRNGKey(19), 3)
+    obs = jax.random.normal(k_obs, (4, obs_dim), dtype=jnp.float32)
+    variables = enc.init(k_init, obs)
+    variables = jax.tree_util.tree_map_with_path(
+        lambda path, leaf: (
+            jax.random.uniform(k_scale, leaf.shape, minval=0.2, maxval=0.8, dtype=leaf.dtype)
+            if any(getattr(p, "key", None) == "scale" for p in path)
+            else leaf
+        ),
+        variables,
+    )
+    with vmax.compute_dtype("float32"), jax.default_matmul_precision("highest"):
+        y_ref, _ = enc.apply(variables, obs, capture_intermediates=True)
+        y_fast = enc.apply(variables, obs)
+        assert float(jnp.max(jnp.abs(y_ref - y_fast))) < 1e-6

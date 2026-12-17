@@ -17,13 +17,13 @@
 import jax
 import jax.numpy as jnp
 from waymax import config
+from waymax.datatypes import operations as _wm_ops
 from waymax.datatypes import route, simulator_state
 from waymax.datatypes.observation import (
     ObjectPose2D,
     Observation,
     _tree_expand_and_repeat,
     combine_two_object_pose_2d,
-    global_observation_from_state,
     transform_roadgraph_points,
     transform_traffic_lights,
     transform_trajectory,
@@ -127,42 +127,41 @@ def sdc_observation_from_state(
       other utils fnctions.
 
     """
-    # Select the XY position at the current timestep.
-    # Shape: (..., num_agents, 2)
-    obj_xy = state.current_sim_trajectory.xy[..., 0, :]
-    obj_yaw = state.current_sim_trajectory.yaw[..., 0]
-    obj_valid = state.current_sim_trajectory.valid[..., 0]
+    # Select the XY position at the current timestep without slicing full Trajectory.
+    cur_t = state.timestep
+    sdc_idx = jnp.argmax(state.object_metadata.is_sdc, axis=-1)[..., jnp.newaxis]
+    obj_x = _wm_ops.dynamic_slice(state.sim_trajectory.x, cur_t, 1, axis=-1)[..., 0]
+    obj_y = _wm_ops.dynamic_slice(state.sim_trajectory.y, cur_t, 1, axis=-1)[..., 0]
+    obj_yaw = _wm_ops.dynamic_slice(state.sim_trajectory.yaw, cur_t, 1, axis=-1)[..., 0]
+    obj_valid = _wm_ops.dynamic_slice(state.sim_trajectory.valid, cur_t, 1, axis=-1)[..., 0]
 
-    _, sdc_idx = jax.lax.top_k(state.object_metadata.is_sdc, k=1)
-    sdc_xy = jnp.take_along_axis(obj_xy, sdc_idx[..., jnp.newaxis], axis=-2)
+    sdc_x = jnp.take_along_axis(obj_x, sdc_idx, axis=-1)
+    sdc_y = jnp.take_along_axis(obj_y, sdc_idx, axis=-1)
+    sdc_xy = jnp.stack([sdc_x, sdc_y], axis=-1)
     sdc_yaw = jnp.take_along_axis(obj_yaw, sdc_idx, axis=-1)
     sdc_valid = jnp.take_along_axis(obj_valid, sdc_idx, axis=-1)
 
-    # The num_obj is 1 because the it is computing the observation for SDC, and
-    # there is only 1 SDC per scene.
+    # Expand directly along obj_dim_idx (zero-copy view, avoiding jnp.repeat copies
+    # over 30k roadgraph points and unused dummy sdc_paths).
     num_obj = 1
-    global_obs = global_observation_from_state(state, obs_num_steps, num_obj=num_obj)
+    obj_dim_idx = len(state.shape)
+    start_t = cur_t - obs_num_steps + 1
+    global_traj = jax.tree.map(
+        lambda x: jnp.expand_dims(_wm_ops.dynamic_slice(x, start_t, obs_num_steps, axis=-1), axis=obj_dim_idx),
+        state.sim_trajectory,
+    )
+    global_tls = jax.tree.map(
+        lambda x: jnp.expand_dims(_wm_ops.dynamic_slice(x, start_t, obs_num_steps, axis=-1), axis=obj_dim_idx),
+        state.log_traffic_light,
+    )
+    global_rg = jax.tree.map(lambda x: jnp.expand_dims(x, axis=obj_dim_idx), state.roadgraph_points)
+    metadata = jax.tree.map(lambda x: jnp.expand_dims(x, axis=obj_dim_idx), state.object_metadata)
     is_ego = state.object_metadata.is_sdc[..., jnp.newaxis, :]
+
     if meters_box is None:
-        global_obs_filter = global_obs.replace(
-            is_ego=is_ego,
-            roadgraph_static_points=filter_topk_roadgraph_points(
-                global_obs.roadgraph_static_points,
-                sdc_xy,
-                roadgraph_top_k,
-            ),
-        )
+        filtered_rg = filter_topk_roadgraph_points(global_rg, sdc_xy, roadgraph_top_k)
     else:
-        global_obs_filter = global_obs.replace(
-            is_ego=is_ego,
-            roadgraph_static_points=filter_box_roadgraph_points(
-                global_obs.roadgraph_static_points,
-                sdc_xy,
-                sdc_yaw,
-                meters_box,
-                roadgraph_top_k,
-            ),
-        )
+        filtered_rg = filter_box_roadgraph_points(global_rg, sdc_xy, sdc_yaw, meters_box, roadgraph_top_k)
 
     if state.sdc_paths is not None:
         # (num_paths, num_points_per_path)
@@ -170,7 +169,7 @@ def sdc_observation_from_state(
         num_points_per_path_filter = 299  # TODO: Remove hard-coded value.
 
         # (num_obj, num_paths, num_points_per_path_filter)
-        sdc_paths_expanded = _tree_expand_and_repeat(sdc_paths, num_obj, len(state.shape))
+        sdc_paths_expanded = _tree_expand_and_repeat(sdc_paths, num_obj, obj_dim_idx)
         # (num_paths, num_obj, num_points_per_path_filter)
         sdc_paths_expanded = jax.tree.map(lambda x: x.swapaxes(0, 1), sdc_paths_expanded)
         # (num_paths, num_obj, num_points_per_path_filter)
@@ -180,9 +179,34 @@ def sdc_observation_from_state(
             num_points_per_path_filter,
         )
         # (num_obj, num_paths, num_points_per_path_filter)
-        sdc_paths_filtered = jax.tree.map(lambda x: x.swapaxes(0, 1), sdc_paths_filtered)
-        global_obs_filter = global_obs_filter.replace(sdc_paths=sdc_paths_filtered)
-        global_obs_filter.validate()
+        sdc_paths_out = jax.tree.map(lambda x: x.swapaxes(0, 1), sdc_paths_filtered)
+    else:
+        sdc_paths_shape = state.shape + (1, 1, 1)
+        sdc_paths_out = route.Paths(
+            x=jnp.zeros(shape=sdc_paths_shape),
+            y=jnp.zeros(shape=sdc_paths_shape),
+            z=jnp.zeros(shape=sdc_paths_shape),
+            ids=jnp.zeros(shape=sdc_paths_shape, dtype=jnp.int32),
+            valid=jnp.zeros(shape=sdc_paths_shape, dtype=jnp.bool_),
+            arc_length=jnp.zeros(shape=sdc_paths_shape),
+            on_route=jnp.zeros(shape=sdc_paths_shape, dtype=jnp.bool_),
+        )
+
+    global_pose = ObjectPose2D.from_center_and_yaw(
+        xy=jnp.zeros(shape=state.shape + (1, 2)),
+        yaw=jnp.zeros(shape=state.shape + (1,)),
+        valid=jnp.ones(shape=state.shape + (1,), dtype=jnp.bool_),
+    )
+    global_obs_filter = Observation(
+        trajectory=global_traj,
+        pose2d=global_pose,
+        metadata=metadata,
+        roadgraph_static_points=filtered_rg,
+        traffic_lights=global_tls,
+        sdc_paths=sdc_paths_out,
+        is_ego=is_ego,
+    )
+    global_obs_filter.validate()
 
     if coordinate_frame in (config.CoordinateFrame.OBJECT, config.CoordinateFrame.SDC):
         pose2d = ObjectPose2D.from_center_and_yaw(xy=sdc_xy, yaw=sdc_yaw, valid=sdc_valid)

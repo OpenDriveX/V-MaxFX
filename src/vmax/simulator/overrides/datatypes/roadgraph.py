@@ -16,6 +16,7 @@
 
 import jax
 from jax import numpy as jnp
+from waymax.datatypes import roadgraph as _wm_rg
 from waymax.datatypes.roadgraph import RoadgraphPoints
 from waymax.utils import checks as _wm_checks
 
@@ -75,33 +76,13 @@ def points_in_rectangle(points: jnp.ndarray, rectangle: jnp.ndarray) -> jnp.ndar
     return in_bounds
 
 
-def filter_box_roadgraph_points(
+def _box_roadgraph_mask_and_sq_dist(
     roadgraph: RoadgraphPoints,
     reference_points: jax.Array,
     reference_yaw: jax.Array,
-    meters_box: list[int],
-    topk: int,
-) -> RoadgraphPoints:
-    """Filter roadgraph points within a given bounding box and return the top-k closest.
-
-    The function rotates and translates a bounding box around a reference point,
-    then selects and returns the closest roadgraph points inside the box.
-
-    Args:
-        roadgraph: RoadgraphPoints data structure.
-        reference_points: Array with the reference coordinates.
-        reference_yaw: Yaw angle for rotation.
-        meters_box: Dictionary specifying box dimensions.
-        topk: Number of top closest points to return.
-
-    Returns:
-        A filtered RoadgraphPoints structure.
-
-    """
-    _wm_checks.assert_equal_shape_prefix([roadgraph, reference_points], reference_points.ndim - 1)
-    _wm_checks.assert_equal(len(roadgraph.shape), reference_points.ndim)
-    _wm_checks.assert_equal(reference_points.shape[-1], 2)
-
+    meters_box: dict[str, int] | list[int],
+) -> tuple[jax.Array, jax.Array]:
+    """Compute exact box validity mask and squared distances for roadgraph points."""
     reference_box = jnp.array(
         [
             [-meters_box["back"], -meters_box["right"]],
@@ -136,9 +117,45 @@ def filter_box_roadgraph_points(
     from vmax import mode as _mode
 
     new_valid = (in_box & roadgraph.valid) if _mode.is_math_exact() else in_box
+    return new_valid, sq_distances
+
+
+def filter_box_roadgraph_points(
+    roadgraph: RoadgraphPoints,
+    reference_points: jax.Array,
+    reference_yaw: jax.Array,
+    meters_box: list[int],
+    topk: int,
+) -> RoadgraphPoints:
+    """Filter roadgraph points within a given bounding box and return the top-k closest.
+
+    The function rotates and translates a bounding box around a reference point,
+    then selects and returns the closest roadgraph points inside the box.
+
+    Args:
+        roadgraph: RoadgraphPoints data structure.
+        reference_points: Array with the reference coordinates.
+        reference_yaw: Yaw angle for rotation.
+        meters_box: Dictionary specifying box dimensions.
+        topk: Number of top closest points to return.
+
+    Returns:
+        A filtered RoadgraphPoints structure.
+
+    """
+    _wm_checks.assert_equal_shape_prefix([roadgraph, reference_points], reference_points.ndim - 1)
+    _wm_checks.assert_equal(len(roadgraph.shape), reference_points.ndim)
+    _wm_checks.assert_equal(reference_points.shape[-1], 2)
+
+    new_valid, sq_distances = _box_roadgraph_mask_and_sq_dist(
+        roadgraph,
+        reference_points,
+        reference_yaw,
+        meters_box,
+    )
     roadgraph = roadgraph.replace(valid=new_valid)
     valid_distances = jnp.where(roadgraph.valid, sq_distances, jnp.inf)
-    _, top_idx = jax.lax.top_k(-valid_distances, topk)
+    top_idx = _wm_rg._topk_smallest_indices(valid_distances, topk)
 
     top_idx = jnp.sort(top_idx, axis=-1)
 
@@ -168,7 +185,7 @@ def filter_topk_roadgraph_points(roadgraph: RoadgraphPoints, reference_points: j
         dy = reference_points[..., jnp.newaxis, 1] - roadgraph.y
         sq_distances = dx * dx + dy * dy
         valid_distances = jnp.where(roadgraph.valid, sq_distances, jnp.inf)
-        _, top_idx = jax.lax.top_k(-valid_distances, topk)
+        top_idx = _wm_rg._topk_smallest_indices(valid_distances, topk)
 
         top_idx = jnp.sort(top_idx, axis=-1)
 

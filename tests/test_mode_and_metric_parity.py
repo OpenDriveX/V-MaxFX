@@ -821,3 +821,59 @@ def test_vec_extractor_direct_target_float32_valid_paths():
                 ref_f = ref_fe.extract_features(st)
                 for a, b in zip(fast_f, ref_f, strict=True):
                     np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=0.0, rtol=0.0)
+
+
+def test_vec_extractor_direct_box_interval_and_no_paths_parity():
+    """Direct VecFeaturesExtractor matches legacy observation path on box+interval+types and sdc_paths=None."""
+    from vmax.simulator.features.extractor.vec_extractor import VecFeaturesExtractor
+    from vmax.simulator.overrides.datatypes import roadgraph as vmax_rg
+
+    class _LegacyVecExtractor(VecFeaturesExtractor):
+        pass
+
+    state = _load_padded_route_state(batch_dims=())
+    box_rg_cfg = {
+        "features": ["waypoints", "direction", "types", "valid"],
+        "element_types": [15, 16],
+        "interval": 2,
+        "max_meters": 70,
+        "roadgraph_top_k": 100,
+        "meters_box": {"front": 70, "back": 5, "left": 20, "right": 20},
+    }
+    for rg_cfg in (box_rg_cfg, OBS_CFG["roadgraphs"]):
+        kwargs = {
+            "obs_past_num_steps": OBS_CFG["obs_past_num_steps"],
+            "objects_config": OBS_CFG["objects"],
+            "roadgraphs_config": rg_cfg,
+            "traffic_lights_config": OBS_CFG["traffic_lights"],
+            "path_target_config": OBS_CFG["path_target"],
+        }
+        fe = VecFeaturesExtractor(**kwargs)
+        ref_fe = _LegacyVecExtractor(**kwargs)
+        for mode in ("algo_exact", "math_exact"):
+            with vmax.precision_mode(mode):
+                fast_f = jax.jit(fe.extract_features)(state)
+                ref_f = jax.jit(ref_fe.extract_features)(state)
+                for a, b in zip(fast_f, ref_f, strict=True):
+                    np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-5, rtol=1e-5)
+
+        # Also check sdc_paths=None branch cleanly produces finite zero target features.
+        st_no_paths = state.replace(sdc_paths=None)
+        fast_np = jax.jit(fe.extract_features)(st_no_paths)
+        assert fast_np[-1].shape == (OBS_CFG["path_target"]["num_points"], 2)
+        np.testing.assert_array_equal(np.asarray(fast_np[-1]), np.zeros_like(np.asarray(fast_np[-1])))
+
+    # Verify filter_box_roadgraph_points with topk=3000 (sort_key_val path) is bit-exact with lax.top_k.
+    rg_1 = jax.tree.map(lambda x: x[None, :], state.roadgraph_points)
+    sdc_i = int(jnp.argmax(state.object_metadata.is_sdc))
+    t_i = int(state.timestep)
+    ref_xy = jnp.array([[state.sim_trajectory.x[sdc_i, t_i], state.sim_trajectory.y[sdc_i, t_i]]], jnp.float32)
+    ref_yaw = jnp.array([state.sim_trajectory.yaw[sdc_i, t_i]], jnp.float32)
+    mbox = box_rg_cfg["meters_box"]
+    out_sort = jax.jit(lambda r, p, y: vmax_rg.filter_box_roadgraph_points(r, p, y, mbox, 3000))(rg_1, ref_xy, ref_yaw)
+    new_v, sq_d = vmax_rg._box_roadgraph_mask_and_sq_dist(rg_1, ref_xy, ref_yaw, mbox)
+    _, idx_ref = jax.lax.top_k(-jnp.where(new_v, sq_d, jnp.inf), 3000)
+    idx_ref = jnp.sort(idx_ref, axis=-1)
+    out_ref = jax.tree.map(lambda f: jnp.take_along_axis(f, idx_ref, axis=-1), rg_1.replace(valid=new_v))
+    for a, b in zip(jax.tree.leaves(out_sort), jax.tree.leaves(out_ref), strict=True):
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))

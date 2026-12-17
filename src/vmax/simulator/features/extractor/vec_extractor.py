@@ -9,12 +9,16 @@ import jax.numpy as jnp
 import matplotlib as mpl
 import matplotlib.axes
 from waymax import datatypes
+from waymax.datatypes import observation as _wm_obs
+from waymax.datatypes import operations as _wm_ops
+from waymax.datatypes import roadgraph as _wm_rg
 from waymax.utils import geometry as _wm_geometry
 
 from vmax import mode as _mode
 from vmax.simulator import features, operations, overrides
 from vmax.simulator.features import extractor
 from vmax.simulator.features.extractor.vec_schema import FEATURE_MAP, TYPE_MAP
+from vmax.simulator.overrides.datatypes import roadgraph as _vmax_rg
 
 
 class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
@@ -192,36 +196,18 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
 
         """
         # Fast path for plain VecFeaturesExtractor without stochastic noise:
-        # 1) When no element-type filter or striding is active, prefilter to
-        #    roadgraph_top_k (bit-exact with upstream).
-        # 2) Compute the 10 path target points directly from state.sdc_paths without
-        #    gathering and transforming all (num_paths, 299) path points.
-        is_plain_deterministic = type(self) is VecFeaturesExtractor and key is None
-        direct_rg_top_k = (
-            min(self._roadgraph_top_k, self._roadgraph_top_k_prefilter)
-            if (
-                is_plain_deterministic
-                and self._roadgraph_element_types is None
-                and self._roadgraph_interval == 1
-            )
-            else None
-        )
+        # selects closest objects, traffic lights, roadgraph points, and target
+        # path points directly from SimulatorState before transforming only the
+        # surviving K items into the SDC frame (avoiding full-scene transforms).
+        if type(self) is VecFeaturesExtractor and key is None and state.shape == ():
+            return self._extract_features_direct(state)
 
-        direct_target_fast = is_plain_deterministic and state.sdc_paths is not None
-        obs_state = state.replace(sdc_paths=None) if direct_target_fast else state
-        sdc_observation = self._get_sdc_observation(
-            obs_state,
-            key,
-            roadgraph_top_k=direct_rg_top_k,
-        )
+        sdc_observation = self._get_sdc_observation(state, key)
 
         objects_features = self._build_objects_features(sdc_observation)
         roadgraphs_features = self._build_roadgraph_features(sdc_observation)
         traffic_lights_features = self._build_traffic_lights_features(sdc_observation)
-        if direct_target_fast:
-            path_target_features = self._build_target_features_direct(state, sdc_observation.pose2d)
-        else:
-            path_target_features = self._build_target_features(sdc_observation)
+        path_target_features = self._build_target_features(sdc_observation)
 
         # (num_agents + 1, obs_past_num_steps, num_trajectories_features)
         stack_object_features = objects_features.stack_fields()
@@ -237,6 +223,208 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
             traffic_lights_features.stack_fields(),
             path_target_features.data,
         )
+
+    def _extract_features_direct(
+        self,
+        state: datatypes.SimulatorState,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        """Direct deterministic feature extraction avoiding unused whole-scene transforms."""
+        t = state.timestep
+        sdc_i = jnp.argmax(state.object_metadata.is_sdc)
+        sdc_x = state.sim_trajectory.x[sdc_i, t]
+        sdc_y = state.sim_trajectory.y[sdc_i, t]
+        sdc_xy = jnp.stack([sdc_x, sdc_y], axis=-1)
+        sdc_yaw = state.sim_trajectory.yaw[sdc_i, t]
+        sdc_valid = state.sim_trajectory.valid[sdc_i, t]
+        pose2d = _wm_obs.ObjectPose2D.from_center_and_yaw(xy=sdc_xy, yaw=sdc_yaw, valid=sdc_valid)
+
+        objects_features = self._build_objects_features_direct(state, pose2d)
+        roadgraphs_features = self._build_roadgraph_features_direct(state, sdc_xy, sdc_yaw, pose2d)
+        traffic_lights_features = self._build_traffic_lights_features_direct(state, pose2d)
+        if state.sdc_paths is not None:
+            path_target_features = self._build_target_features_direct(state, pose2d, sdc_i=sdc_i)
+        else:
+            path_target_features = self._build_empty_target_features()
+
+        stack_object_features = objects_features.stack_fields()
+        sdc_object_features = stack_object_features[0, :, :]
+        other_objects_features = stack_object_features[1:, :, :]
+        return (
+            sdc_object_features,
+            other_objects_features,
+            roadgraphs_features.stack_fields(),
+            traffic_lights_features.stack_fields(),
+            path_target_features.data,
+        )
+
+    def _build_empty_target_features(self) -> features.PathTargetFeatures:
+        if not self._path_target_features_key:
+            return features.PathTargetFeatures()
+        dummy_xy = jnp.zeros((self._num_target_path_points, 2), dtype=jnp.float32)
+        return features.PathTargetFeatures(xy=extractor.normalize_path(dummy_xy, self._max_meters))
+
+    def _build_objects_features_direct(
+        self,
+        state: datatypes.SimulatorState,
+        pose2d: _wm_obs.ObjectPose2D,
+    ) -> features.ObjectFeatures:
+        object_features = features.ObjectFeatures(field_names=self._object_features_key)
+        if not self._object_features_key:
+            return object_features
+
+        start_t = state.timestep - self._obs_past_num_steps + 1
+        traj = jax.tree.map(
+            lambda x: _wm_ops.dynamic_slice(x, start_t, self._obs_past_num_steps, axis=-1),
+            state.sim_trajectory,
+        )
+        # Transform only the current timestep XY to select closest K+1 objects bit-exact.
+        cur_xy = jnp.stack([traj.x[:, -1], traj.y[:, -1]], axis=-1)
+        local_cur_xy = _wm_geometry.transform_points(pose_matrix=pose2d.matrix, pts=cur_xy)
+        sq_dists = local_cur_xy[:, 0] ** 2 + local_cur_xy[:, 1] ** 2
+        cur_valid = traj.valid[:, -1] & pose2d.valid
+        closest_idxs = operations.get_index(
+            -jnp.where(cur_valid, sq_dists, jnp.inf),
+            k=self._num_closest_objects + 1,
+            squeeze=False,
+        )
+
+        sub_traj = jax.tree.map(lambda x: x[closest_idxs], traj)
+        sub_traj = _wm_obs.transform_trajectory(sub_traj, pose2d)
+        for key in self._object_features_key:
+            if key == "object_types":
+                feature = state.object_metadata.object_types[closest_idxs]
+            else:
+                feature = getattr(sub_traj, key)
+            feature = extractor.normalize_by_feature(feature, key, self._max_meters, self._dict_mapping)
+            if feature.ndim == 2:
+                feature = jnp.expand_dims(feature, axis=-1)
+            setattr(object_features, key, feature)
+        return object_features
+
+    def _build_traffic_lights_features_direct(
+        self,
+        state: datatypes.SimulatorState,
+        pose2d: _wm_obs.ObjectPose2D,
+    ) -> features.TrafficLightFeatures:
+        tl_features = features.TrafficLightFeatures(field_names=self._traffic_lights_features_key)
+        if not self._traffic_lights_features_key:
+            return tl_features
+
+        start_t = state.timestep - self._obs_past_num_steps + 1
+        tls = jax.tree.map(
+            lambda x: _wm_ops.dynamic_slice(x, start_t, self._obs_past_num_steps, axis=-1),
+            state.log_traffic_light,
+        )
+        cur_xy = jnp.stack([tls.x[:, -1], tls.y[:, -1]], axis=-1)
+        local_cur_xy = _wm_geometry.transform_points(pose_matrix=pose2d.matrix, pts=cur_xy)
+        sq_dists = local_cur_xy[:, 0] ** 2 + local_cur_xy[:, 1] ** 2
+        cur_valid = tls.valid[:, -1] & pose2d.valid
+        closest_idxs = operations.get_index(
+            -jnp.where(cur_valid, sq_dists, jnp.inf),
+            k=self._num_closest_traffic_lights,
+            squeeze=False,
+        )
+
+        sub_tls = jax.tree.map(lambda x: x[closest_idxs], tls)
+        sub_tls = _wm_obs.transform_traffic_lights(sub_tls, pose2d)
+        for key in self._traffic_lights_features_key:
+            feature = getattr(sub_tls, key)
+            feature = extractor.normalize_by_feature(feature, key, self._max_meters, self._dict_mapping)
+            if feature.ndim == 2:
+                feature = jnp.expand_dims(feature, axis=-1)
+            setattr(tl_features, key, feature)
+        return tl_features
+
+    def _prefilter_roadgraph_indices(
+        self,
+        rg: datatypes.RoadgraphPoints,
+        sdc_xy: jax.Array,
+        sdc_yaw: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        """Select sorted prefilter indices and validity mask from global roadgraph points."""
+        if self._meters_box is not None:
+            rg_1 = jax.tree.map(lambda x: x[jnp.newaxis, ...], rg)
+            new_valid_1, sq_d_1 = _vmax_rg._box_roadgraph_mask_and_sq_dist(
+                rg_1,
+                sdc_xy[jnp.newaxis, :],
+                sdc_yaw[jnp.newaxis],
+                self._meters_box,
+            )
+            new_valid = new_valid_1[0]
+            top_idx = _wm_rg._topk_smallest_indices(
+                jnp.where(new_valid, sq_d_1[0], jnp.inf),
+                self._roadgraph_top_k_prefilter,
+            )
+            return jnp.sort(top_idx, axis=-1), new_valid
+
+        prefilter_k = (
+            min(self._roadgraph_top_k, self._roadgraph_top_k_prefilter)
+            if (self._roadgraph_element_types is None and self._roadgraph_interval == 1)
+            else self._roadgraph_top_k_prefilter
+        )
+        if prefilter_k > rg.num_points:
+            raise NotImplementedError("Not enough points in roadgraph.")
+        if prefilter_k < rg.num_points:
+            dx = sdc_xy[0] - rg.x
+            dy = sdc_xy[1] - rg.y
+            top_idx = _wm_rg._topk_smallest_indices(jnp.where(rg.valid, dx * dx + dy * dy, jnp.inf), prefilter_k)
+            return jnp.sort(top_idx, axis=-1), rg.valid
+        return jnp.arange(rg.num_points, dtype=jnp.int32), rg.valid
+
+    def _build_roadgraph_features_direct(
+        self,
+        state: datatypes.SimulatorState,
+        sdc_xy: jax.Array,
+        sdc_yaw: jax.Array,
+        pose2d: _wm_obs.ObjectPose2D,
+    ) -> features.RoadgraphFeatures:
+        roadgraph_features = features.RoadgraphFeatures(field_names=self._roadgraph_features_key)
+        if not self._roadgraph_features_key:
+            return roadgraph_features
+
+        rg = state.roadgraph_points
+        top_idx, new_valid = self._prefilter_roadgraph_indices(rg, sdc_xy, sdc_yaw)
+
+        sub_valid = new_valid[top_idx] & pose2d.valid
+        sub_types = rg.types[top_idx]
+        if self._roadgraph_element_types is not None:
+            type_mask = jnp.zeros_like(sub_valid, dtype=bool)
+            for element_type in self._roadgraph_element_types:
+                type_mask = type_mask | (sub_types == element_type)
+            sub_valid = sub_valid & type_mask
+
+        # Transform only XY for the prefiltered subset so local squared distances
+        # match upstream top_k tie-breaking bit-exact without gathering unused fields.
+        sub_xy = jnp.stack([rg.x[top_idx], rg.y[top_idx]], axis=-1)
+        local_sub_xy = _wm_geometry.transform_points(pose_matrix=pose2d.matrix, pts=sub_xy)
+        sq_dist = jnp.where(sub_valid, local_sub_xy[:, 0] ** 2 + local_sub_xy[:, 1] ** 2, jnp.inf)
+        if self._roadgraph_interval > 1:
+            idx_to_keep = jnp.arange(0, sq_dist.shape[0], self._roadgraph_interval)
+            iv_mask = jnp.zeros_like(sq_dist, dtype=bool).at[idx_to_keep].set(True)
+            masked_dist = jnp.where(iv_mask, sq_dist, jnp.inf)
+        else:
+            masked_dist = sq_dist
+
+        _, sel_idx = jax.lax.top_k(-masked_dist, min(self._roadgraph_top_k, masked_dist.size))
+        final_idx = top_idx[sel_idx]
+        field_values: dict[str, jax.Array] = {
+            "xy": local_sub_xy[sel_idx],
+            "types": sub_types[sel_idx],
+            "valid": sub_valid[sel_idx],
+        }
+        if "dir_xy" in self._roadgraph_features_key:
+            raw_dir_xy = jnp.stack([rg.dir_x[final_idx], rg.dir_y[final_idx]], axis=-1)
+            field_values["dir_xy"] = _wm_geometry.transform_direction(pose_matrix=pose2d.matrix, pts_dir=raw_dir_xy)
+
+        for key in self._roadgraph_features_key:
+            feature = field_values.get(key)
+            if feature is None:
+                feature = getattr(rg, key)[final_idx]
+            feature = extractor.normalize_by_feature(feature, key, self._max_meters, self._dict_mapping)
+            if feature.ndim == 1:
+                feature = jnp.expand_dims(feature, axis=-1)
+            setattr(roadgraph_features, key, feature)
+        return roadgraph_features
 
     def unflatten_features(self, vectorized_obs: jax.Array) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
         """Unflatten a vectorized observation into features and masks.
@@ -505,6 +693,8 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
         self,
         state: datatypes.SimulatorState,
         pose2d: datatypes.ObjectPose2D,
+        *,
+        sdc_i: jax.Array | None = None,
     ) -> features.PathTargetFeatures:
         """Direct 10-point target extraction avoiding full (num_paths, 299) gather & transform."""
         if not self._path_target_features_key:
@@ -516,8 +706,8 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
         if num_points_filter > num_points_per_path:
             raise NotImplementedError("Not enough points in roadgraph.")
 
-        _, sdc_idx_arr = jax.lax.top_k(state.object_metadata.is_sdc, k=1)
-        sdc_i = sdc_idx_arr[0]
+        if sdc_i is None:
+            sdc_i = jnp.argmax(state.object_metadata.is_sdc)
         t = state.timestep
         sdc_x = state.sim_trajectory.x[sdc_i, t]
         sdc_y = state.sim_trajectory.y[sdc_i, t]
