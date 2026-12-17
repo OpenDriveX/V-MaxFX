@@ -12,13 +12,25 @@ import jax
 import numpy as np
 from tqdm import tqdm
 
+from vmax import hardware as _hardware
 from vmax import mode as _mode
 from vmax.scripts.evaluate import utils
 from vmax.scripts.training.train_utils import str2bool
 from vmax.simulator import datasets, make_data_generator
 
 
-def parse_eval_args():
+def _argparse_auto_or_positive_int(raw: str) -> int | str:
+    try:
+        return _hardware.parse_auto_or_positive_int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def parse_eval_args(
+    argv: list[str] | None = None,
+    *,
+    hardware: _hardware.HardwareProfile | None = None,
+):
     """Parse command-line arguments for evaluation."""
     parser = argparse.ArgumentParser(description="Evaluation script arguments")
     parser.add_argument(
@@ -101,9 +113,21 @@ def parse_eval_args():
     parser.add_argument(
         "--batch_size",
         "-bs",
-        type=int,
-        default=1,
-        help="Number of scenarios to process in parallel (default: 1)",
+        type=_argparse_auto_or_positive_int,
+        default="auto",
+        help="Number of scenarios to process in parallel, or 'auto' for hardware-adaptive ceiling (default: auto)",
+    )
+    parser.add_argument(
+        "--num_workers",
+        type=_argparse_auto_or_positive_int,
+        default="auto",
+        help="TFRecord decode worker threads, or 'auto' for hardware-adaptive default (default: auto)",
+    )
+    parser.add_argument(
+        "--prefetch_size",
+        type=_argparse_auto_or_positive_int,
+        default="auto",
+        help="Dataloader batch prefetch queue depth, or 'auto' for RAM-bounded default (default: auto)",
     )
     parser.add_argument(
         "--waymo_dataset",
@@ -119,7 +143,24 @@ def parse_eval_args():
         help="Plot failed scenarios (accuracy=0) from previously run evaluation",
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+
+    rendering_mode = bool(args.render or args.sdc_pov or args.plot_failures)
+    force_single_auto = rendering_mode or (args.scenario_indexes is not None)
+    runtime_cfg = _hardware.recommend_vmax_runtime_config(
+        hardware=hardware,
+        workload="eval",
+        policy_type=args.sdc_actor,
+        max_num_objects=args.max_num_objects,
+        include_sdc_paths=not args.waymo_dataset,
+        render=force_single_auto,
+        eval_batch_size=args.batch_size,
+        num_workers=args.num_workers,
+        prefetch_size=args.prefetch_size,
+    )
+    args.batch_size = runtime_cfg.eval_batch_size
+    args.num_workers = runtime_cfg.num_workers
+    args.prefetch_size = runtime_cfg.prefetch_size
 
     # Validate the provided arguments
     if (args.render or args.sdc_pov) and args.batch_size > 1:
@@ -275,6 +316,8 @@ def main():
         batch_dims=batch_dims,
         seed=eval_args.seed,
         repeat=1,
+        num_workers=eval_args.num_workers,
+        prefetch_size=eval_args.prefetch_size,
     )
 
     # Setup environment, policy, and evaluation paths

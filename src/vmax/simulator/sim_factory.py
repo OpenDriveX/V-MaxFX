@@ -19,9 +19,11 @@ def make_data_generator(
     max_num_objects: int = 128,
     include_sdc_paths: bool = True,
     seed: int | None = None,
-    batch_dims: tuple = (),
+    batch_dims: tuple | str = (),
     distributed: bool = False,
     repeat: int | None = None,
+    num_workers: int | str | None = None,
+    prefetch_size: int | str | None = None,
 ) -> Iterator[datatypes.SimulatorState]:
     """Create a data generator for simulator states.
 
@@ -30,9 +32,11 @@ def make_data_generator(
         max_num_objects: Maximum number of objects.
         include_sdc_paths: Whether to include SDC paths.
         seed: Seed for shuffling.
-        batch_dims: Batch dimensions.
+        batch_dims: Batch dimensions (tuple of ints, or ``'auto'``).
         distributed: Whether to distribute the dataset.
         repeat: Number of repetitions (None for infinite).
+        num_workers: TFRecord decode worker threads (int >= 1, ``'auto'``, or ``None``).
+        prefetch_size: Background batch prefetch queue depth (int >= 1, ``'auto'``, or ``None``).
 
     Returns:
         A generator yielding simulator states.
@@ -49,6 +53,8 @@ def make_data_generator(
             include_sdc_paths=include_sdc_paths,
             num_paths=constants.NUM_SDC_PATHS,
             num_points_per_path=constants.NUM_POINTS_PER_SDC_PATH,
+            num_workers=num_workers,
+            prefetch_size=prefetch_size,
         ),
     )
 

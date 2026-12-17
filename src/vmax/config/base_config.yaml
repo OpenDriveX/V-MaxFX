@@ -18,6 +18,8 @@ total_timesteps: 20_000_000
 num_envs: 16
 num_episode_per_epoch: 4
 num_scenario_per_eval: 256
+num_workers: auto
+prefetch_size: auto
 scenario_length: 80
 log_freq: 5
 save_freq: 200

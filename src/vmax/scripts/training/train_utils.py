@@ -16,6 +16,7 @@ from typing import Any, Self
 
 import jax
 
+from vmax import hardware as _hardware
 from vmax.simulator import datasets
 
 
@@ -279,57 +280,70 @@ def log_metrics(
                 writer.add_scalar(tag, val, num_steps)
 
 
-def build_config_dicts(config: dict) -> tuple[dict, dict]:
+def build_config_dicts(
+    config: dict,
+    *,
+    hardware: _hardware.HardwareProfile | None = None,
+) -> tuple[dict, dict]:
     """Build separate configuration dictionaries for the environment and runtime.
+
+    Resolves any ``'auto'`` hardware-adaptive entries (``num_envs``,
+    ``num_workers``, ``prefetch_size``, ``num_scenario_per_eval``,
+    ``num_devices``) while preserving all explicit manual overrides verbatim.
 
     Args:
         config: The complete training configuration.
+        hardware: Optional pre-probed ``HardwareProfile`` (for testing/injection).
 
     Returns:
         A tuple containing the environment configuration and run configuration.
 
     """
-    path_dataset = datasets.get_dataset(config["path_dataset"])
-    path_dataset_eval = datasets.get_dataset(config["path_dataset_eval"])
+    resolved = _hardware.resolve_training_config(config, hardware=hardware)
+    path_dataset = datasets.get_dataset(resolved["path_dataset"])
+    path_dataset_eval = datasets.get_dataset(resolved["path_dataset_eval"])
 
-    sdc_paths_from_data = not config["waymo_dataset"]
+    sdc_paths_from_data = not resolved["waymo_dataset"]
 
     env_config = {
         "path_dataset": path_dataset,
         "path_dataset_eval": path_dataset_eval,
         "sdc_paths_from_data": sdc_paths_from_data,
-        "termination_keys": config["termination_keys"],
-        "max_num_objects": config["max_num_objects"],
-        "reward_type": config["reward_type"],
-        "reward_config": config["reward_config"],
-        "observation_type": config["observation_type"],
-        "observation_config": config["observation_config"],
-        "num_envs": config["num_envs"],
-        "num_episode_per_epoch": config["num_episode_per_epoch"],
-        "num_scenario_per_eval": config["num_scenario_per_eval"],
-        "seed": config["seed"],
+        "termination_keys": resolved["termination_keys"],
+        "max_num_objects": resolved["max_num_objects"],
+        "reward_type": resolved["reward_type"],
+        "reward_config": resolved["reward_config"],
+        "observation_type": resolved["observation_type"],
+        "observation_config": resolved["observation_config"],
+        "num_envs": resolved["num_envs"],
+        "num_episode_per_epoch": resolved["num_episode_per_epoch"],
+        "num_scenario_per_eval": resolved["num_scenario_per_eval"],
+        "num_workers": resolved["num_workers"],
+        "prefetch_size": resolved["prefetch_size"],
+        "seed": resolved["seed"],
     }
 
-    if config["network"]["encoder"]["type"] != "none":
-        config["network"]["unflatten_config"] = config["observation_config"]
+    if resolved["network"]["encoder"]["type"] != "none":
+        resolved["network"]["unflatten_config"] = resolved["observation_config"]
 
-    network_config = config["network"]
-    del config["algorithm"]["network"]
+    network_config = resolved["network"]
+    algorithm_cfg = dict(resolved["algorithm"])
+    algorithm_cfg.pop("network", None)
 
     if network_config["value"]["layer_sizes"] is None:
         del network_config["value"]
 
     run_config = {
-        "total_timesteps": config["total_timesteps"],
-        "scenario_length": config["scenario_length"],
-        "log_freq": config["log_freq"],
-        "save_freq": config["save_freq"],
-        "num_envs": config["num_envs"],
-        "num_episode_per_epoch": config["num_episode_per_epoch"],
-        "num_scenario_per_eval": config["num_scenario_per_eval"],
-        "seed": config["seed"],
-        "eval_freq": config["eval_freq"],
-        **config["algorithm"],
+        "total_timesteps": resolved["total_timesteps"],
+        "scenario_length": resolved["scenario_length"],
+        "log_freq": resolved["log_freq"],
+        "save_freq": resolved["save_freq"],
+        "num_envs": resolved["num_envs"],
+        "num_episode_per_epoch": resolved["num_episode_per_epoch"],
+        "num_scenario_per_eval": resolved["num_scenario_per_eval"],
+        "seed": resolved["seed"],
+        "eval_freq": resolved["eval_freq"],
+        **algorithm_cfg,
         "network_config": network_config,
     }
     del run_config["name"]

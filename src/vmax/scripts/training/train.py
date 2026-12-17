@@ -43,6 +43,8 @@ def run(cfg: DictConfig) -> None:
         batch_dims=(env_config["num_envs"], env_config["num_episode_per_epoch"]),
         seed=env_config["seed"],
         distributed=True,
+        num_workers=env_config.get("num_workers"),
+        prefetch_size=env_config.get("prefetch_size"),
     )
 
     if config["eval_freq"] > 0:
@@ -50,9 +52,11 @@ def run(cfg: DictConfig) -> None:
             path=env_config["path_dataset_eval"],
             max_num_objects=env_config["max_num_objects"],
             include_sdc_paths=env_config["sdc_paths_from_data"],
-            batch_dims=(8, config["num_scenario_per_eval"] // 8),
+            batch_dims=(8, env_config["num_scenario_per_eval"] // 8),
             seed=69,
             distributed=True,
+            num_workers=env_config.get("num_workers"),
+            prefetch_size=env_config.get("prefetch_size"),
         )
         eval_scenario = next(eval_data_generator)
         del eval_data_generator
