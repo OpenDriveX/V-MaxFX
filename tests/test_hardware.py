@@ -272,9 +272,11 @@ def test_evaluate_cli_auto_and_manual_override_precedence():
         args_single = eval_script.parse_eval_args(["--sdc_actor", "expert", *extra], hardware=hw_4090)
         assert args_single.batch_size == 1
 
-    # Explicit --render True --batch_size 8 must still raise ValueError (backward compatible!).
+    # Explicit --render / --sdc_pov / --plot-failures with --batch_size > 1 must raise ValueError.
     with pytest.raises(ValueError, match="Batch size must be 1"):
         eval_script.parse_eval_args(["--render", "True", "--batch_size", "8"], hardware=hw_4090)
+    with pytest.raises(ValueError, match="Batch size must be 1"):
+        eval_script.parse_eval_args(["--plot-failures", "--batch_size", "4"], hardware=hw_4090)
 
     # Invalid batch_size rejected by argparse.
     with pytest.raises(SystemExit):
@@ -308,9 +310,21 @@ def test_hydra_training_config_auto_and_backward_compat():
     assert "num_workers" not in run_cfg
     assert "prefetch_size" not in run_cfg
     assert "num_devices" not in run_cfg
-    # Must not delete algorithm.network from caller's dict.
+    # Must not mutate caller's nested dicts (algorithm or network).
     assert "network" in cfg_default["algorithm"]
     assert cfg_default["num_envs"] == orig_snapshot["num_envs"]
+    assert cfg_default["network"] == orig_snapshot["network"]
+
+    # Calling build_config_dicts twice when network.value.layer_sizes is None
+    # must not mutate caller's config["network"].
+    cfg_no_val = _base_train_config()
+    cfg_no_val["network"]["value"] = {"layer_sizes": None}
+    no_val_snapshot = copy.deepcopy(cfg_no_val["network"])
+    _, run_nv1 = train_utils.build_config_dicts(cfg_no_val, hardware=hw_8g)
+    _, run_nv2 = train_utils.build_config_dicts(cfg_no_val, hardware=hw_8g)
+    assert "value" not in run_nv1["network_config"]
+    assert "value" not in run_nv2["network_config"]
+    assert cfg_no_val["network"] == no_val_snapshot
 
     # 2. Hydra overrides num_envs=auto, num_scenario_per_eval=auto adapt to hardware.
     cfg_auto = _base_train_config()
@@ -362,10 +376,132 @@ def test_hydra_training_config_auto_and_backward_compat():
     assert env_h["prefetch_size"] == 4
 
 
+def test_resolve_training_config_consistent_parsing():
+    """resolve_training_config uses parse_auto_or_positive_int consistently on all worker/eval fields."""
+    hw_24g = _make_hw(
+        physical_cores=16,
+        available_ram_gib=128.0,
+        gpus=(_gpu(0, 24.0, 23.0, "RTX 4090"),),
+    )
+
+    cfg_str = _base_train_config()
+    cfg_str["num_envs"] = "12"
+    cfg_str["num_workers"] = "8"
+    cfg_str["prefetch_size"] = "3"
+    cfg_str["num_scenario_per_eval"] = "128"
+    resolved = vmax_hw.resolve_training_config(cfg_str, hardware=hw_24g)
+    assert resolved["num_envs"] == 12
+    assert resolved["num_workers"] == 8
+    assert resolved["prefetch_size"] == 3
+    assert resolved["num_scenario_per_eval"] == 128
+
+    for field in ("num_envs", "num_workers", "prefetch_size", "num_scenario_per_eval", "num_devices"):
+        for bad in (0, -1, True, False, "0", "-2", "invalid"):
+            bad_cfg = _base_train_config()
+            bad_cfg[field] = bad
+            with pytest.raises(ValueError):
+                vmax_hw.resolve_training_config(bad_cfg, hardware=hw_24g)
+
+
+def test_train_script_probes_hardware_before_jax_device_init(tmp_path, monkeypatch):
+    """train.py resolves hardware config strictly before JAX device init and logs resolved values."""
+    import hydra
+
+    from vmax.scripts.training import train as train_script
+
+    monkeypatch.chdir(tmp_path)
+
+    hw_24g = _make_hw(
+        physical_cores=16,
+        available_ram_gib=128.0,
+        gpus=(_gpu(0, 24.0, 23.0, "RTX 4090"),),
+    )
+    with hydra.initialize_config_dir(version_base=None, config_dir=str(Path(vmax.PATH_TO_APP) / "config")):
+        cfg = hydra.compose(
+            config_name="base_config",
+            overrides=[
+                "algorithm=sac",
+                f"path_dataset={test_utils.ROUTE_DATA_PATH}",
+                f"path_dataset_eval={test_utils.ROUTE_DATA_PATH}",
+                "num_envs=auto",
+                "num_workers=auto",
+                "prefetch_size=auto",
+                "num_scenario_per_eval=auto",
+                "eval_freq=0",
+            ],
+        )
+
+    events: list[str] = []
+    printed_cfgs: list[dict] = []
+    tracked_cfgs: list[dict] = []
+    real_build = train_utils.build_config_dicts
+
+    def _spy_build(c: dict):
+        assert "jax_device_init" not in events, "JAX device init happened before hardware probe!"
+        events.append("build_config_dicts")
+        return real_build(c, hardware=hw_24g)
+
+    def _spy_jax_init(*_args, **_kwargs):
+        events.append("jax_device_init")
+        return [mock.MagicMock()]
+
+    def _spy_print_hparams(c: dict):
+        events.append("print_hyperparameters")
+        printed_cfgs.append(copy.deepcopy(c))
+
+    fake_writer = mock.MagicMock()
+
+    def _spy_setup_tracker(run_path: str, config: dict | None = None):
+        tracked_cfgs.append(copy.deepcopy(config))
+        return fake_writer
+
+    fake_hydra_cfg = mock.MagicMock()
+    fake_hydra_cfg.runtime.output_dir = str(tmp_path / "exp" / "run1")
+    fake_train_fn = mock.MagicMock()
+
+    def _spy_backend():
+        events.append("jax_device_init")
+        return "gpu"
+
+    def _spy_device_count():
+        events.append("jax_device_init")
+        return 1
+
+    with (
+        mock.patch.object(train_utils, "apply_xla_flags"),
+        mock.patch.object(train_utils, "build_config_dicts", side_effect=_spy_build),
+        mock.patch.object(train_utils, "print_hyperparameters", side_effect=_spy_print_hparams),
+        mock.patch.object(train_utils, "setup_tracker", side_effect=_spy_setup_tracker),
+        mock.patch.object(train_utils.jax, "default_backend", side_effect=_spy_backend),
+        mock.patch.object(train_utils.jax, "local_device_count", side_effect=_spy_device_count),
+        mock.patch.object(train_utils.jax, "local_devices", side_effect=_spy_jax_init),
+        mock.patch.object(train_script.simulator, "make_data_generator", return_value=iter(())),
+        mock.patch.object(train_script.simulator, "make_env_for_training", return_value=mock.MagicMock()),
+        mock.patch.object(train_script.hydra.core.hydra_config.HydraConfig, "get", return_value=fake_hydra_cfg),
+        mock.patch.object(train_script.learning, "get_train_fn", return_value=fake_train_fn),
+    ):
+        train_script.run.__wrapped__(cfg)
+
+    assert "build_config_dicts" in events
+    assert "jax_device_init" in events
+    assert events.index("build_config_dicts") < events.index("jax_device_init")
+    assert len(printed_cfgs) == 1
+    assert len(tracked_cfgs) == 1
+    for logged in (printed_cfgs[0], tracked_cfgs[0]):
+        assert logged["num_envs"] == 16
+        assert logged["num_scenario_per_eval"] == 256
+        assert isinstance(logged["num_workers"], int)
+        assert logged["num_workers"] >= 1
+        assert logged["prefetch_size"] == 4
+    fake_writer.finish.assert_called_once()
+
+
 def test_vmax_eval_zero_numerical_invariance_and_no_gpu_init():
     """Auto vs manual dataloader workers produce 0.0-diff V-Max rollouts and never touch GPU."""
-    assert os.environ.get("JAX_PLATFORMS", "").lower() == "cpu"
-    with mock.patch.object(jax, "devices", side_effect=AssertionError("must not init JAX")):
+    with (
+        mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "", "JAX_PLATFORMS": "cpu"}),
+        mock.patch.object(jax, "devices", side_effect=AssertionError("must not init JAX")),
+    ):
         live_hw = vmax.detect_hardware()
         assert live_hw.gpus == ()
         assert live_hw.preferred_backend == "cpu"

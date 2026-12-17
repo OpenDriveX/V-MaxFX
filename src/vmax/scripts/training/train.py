@@ -30,10 +30,18 @@ def run(cfg: DictConfig) -> None:
     config = OmegaConf.to_container(cfg, resolve=True, throw_on_missing=True)
 
     train_utils.apply_xla_flags(config)
-    train_utils.print_hyperparameters(config)
-    train_utils.get_and_print_device_info()
-
+    # Probe hardware & resolve 'auto' ceilings BEFORE JAX initializes devices
+    # and triggers XLA's GPU VRAM preallocation.
     env_config, run_config = train_utils.build_config_dicts(config)
+    resolved_config = {
+        **config,
+        "num_envs": env_config["num_envs"],
+        "num_scenario_per_eval": env_config["num_scenario_per_eval"],
+        "num_workers": env_config["num_workers"],
+        "prefetch_size": env_config["prefetch_size"],
+    }
+    train_utils.print_hyperparameters(resolved_config)
+    train_utils.get_and_print_device_info()
 
     # (num_devices, num_envs, num_episode_per_epoch)
     data_generator = simulator.make_data_generator(
@@ -80,7 +88,7 @@ def run(cfg: DictConfig) -> None:
     model_path = os.path.join(relative_run_path, "model")
     os.makedirs(model_path, exist_ok=True)
 
-    writer = train_utils.setup_tracker(relative_run_path, config=config)
+    writer = train_utils.setup_tracker(relative_run_path, config=resolved_config)
     progress = partial(train_utils.log_metrics, writer=writer)
 
     ## TRAINING

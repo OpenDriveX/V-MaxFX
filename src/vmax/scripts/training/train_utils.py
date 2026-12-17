@@ -323,14 +323,14 @@ def build_config_dicts(
         "seed": resolved["seed"],
     }
 
-    if resolved["network"]["encoder"]["type"] != "none":
-        resolved["network"]["unflatten_config"] = resolved["observation_config"]
+    network_config = dict(resolved["network"])
+    if network_config["encoder"]["type"] != "none":
+        network_config["unflatten_config"] = resolved["observation_config"]
 
-    network_config = resolved["network"]
     algorithm_cfg = dict(resolved["algorithm"])
     algorithm_cfg.pop("network", None)
 
-    if network_config["value"]["layer_sizes"] is None:
+    if "value" in network_config and network_config["value"]["layer_sizes"] is None:
         del network_config["value"]
 
     run_config = {

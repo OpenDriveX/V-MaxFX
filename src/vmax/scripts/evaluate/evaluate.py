@@ -163,8 +163,8 @@ def parse_eval_args(
     args.prefetch_size = runtime_cfg.prefetch_size
 
     # Validate the provided arguments
-    if (args.render or args.sdc_pov) and args.batch_size > 1:
-        raise ValueError("Batch size must be 1 when rendering or using SDC POV.")
+    if (args.render or args.sdc_pov or args.plot_failures) and args.batch_size > 1:
+        raise ValueError("Batch size must be 1 when rendering, using SDC POV, or plotting failures.")
     if args.sdc_actor == "ai" and args.path_model == "":
         raise ValueError("Model path must be provided for AI actor.")
 

@@ -265,6 +265,10 @@ def recommend_vmax_runtime_config(
 resolve_vmax_runtime_config = recommend_vmax_runtime_config
 
 
+def _parse_optional_auto_or_positive_int(value: Any, name: str) -> int | str:
+    return AUTO if value is None else parse_auto_or_positive_int(value, name)
+
+
 def resolve_training_config(
     config: Mapping[str, Any],
     *,
@@ -282,6 +286,12 @@ def resolve_training_config(
     raw_prefetch_size = resolved.get("prefetch_size", AUTO)
     raw_num_eval = resolved.get("num_scenario_per_eval", 256)
 
+    parsed_num_envs = _parse_optional_auto_or_positive_int(raw_num_envs, "num_envs")
+    parsed_num_devices = _parse_optional_auto_or_positive_int(raw_num_devices, "num_devices")
+    parsed_num_workers = _parse_optional_auto_or_positive_int(raw_num_workers, "num_workers")
+    parsed_prefetch_size = _parse_optional_auto_or_positive_int(raw_prefetch_size, "prefetch_size")
+    parsed_num_eval = _parse_optional_auto_or_positive_int(raw_num_eval, "num_scenario_per_eval")
+
     rec = recommend_vmax_runtime_config(
         hardware=hardware,
         workload="train",
@@ -289,14 +299,10 @@ def resolve_training_config(
         max_num_objects=int(resolved.get("max_num_objects", 64)),
         include_sdc_paths=not bool(resolved.get("waymo_dataset", False)),
         num_episode_per_epoch=int(resolved.get("num_episode_per_epoch", 4)),
-        num_envs=parse_auto_or_positive_int(raw_num_envs, "num_envs") if raw_num_envs is not None else AUTO,
-        num_devices=(
-            parse_auto_or_positive_int(raw_num_devices, "num_devices")
-            if raw_num_devices is not None
-            else AUTO
-        ),
-        num_workers=raw_num_workers,
-        prefetch_size=raw_prefetch_size,
+        num_envs=parsed_num_envs,
+        num_devices=parsed_num_devices,
+        num_workers=parsed_num_workers,
+        prefetch_size=parsed_prefetch_size,
         distributed=AUTO,
     )
 
@@ -305,11 +311,11 @@ def resolve_training_config(
     resolved["prefetch_size"] = rec.prefetch_size
     if "num_devices" in resolved:
         resolved["num_devices"] = rec.num_devices
-    if is_auto(raw_num_eval):
+    if is_auto(parsed_num_eval):
         # Multiple of 8 so train.py's (8, num_scenario_per_eval // 8) stays exact.
         resolved["num_scenario_per_eval"] = max(8, ((rec.eval_batch_size * 4) // 8) * 8)
     else:
-        resolved["num_scenario_per_eval"] = _validate_positive_int("num_scenario_per_eval", raw_num_eval)
+        resolved["num_scenario_per_eval"] = int(parsed_num_eval)
 
     return resolved
 

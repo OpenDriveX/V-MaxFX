@@ -14,6 +14,7 @@ import flax.struct
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from waymax import config as wm_config
 from waymax import dataloader as wm_dl
 from waymax import datatypes as wm_dt
@@ -877,3 +878,9 @@ def test_vec_extractor_direct_box_interval_and_no_paths_parity():
     out_ref = jax.tree.map(lambda f: jnp.take_along_axis(f, idx_ref, axis=-1), rg_1.replace(valid=new_v))
     for a, b in zip(jax.tree.leaves(out_sort), jax.tree.leaves(out_ref), strict=True):
         np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+    # Guard: topk > roadgraph.num_points must raise NotImplementedError (both <256 and >=256).
+    for n_pts, topk in ((128, 129), (300, 301)):
+        rg_small = jax.tree.map(lambda x, n=n_pts: x[..., :n], rg_1)
+        with pytest.raises(NotImplementedError, match="Not enough points"):
+            vmax_rg.filter_box_roadgraph_points(rg_small, ref_xy, ref_yaw, mbox, topk)

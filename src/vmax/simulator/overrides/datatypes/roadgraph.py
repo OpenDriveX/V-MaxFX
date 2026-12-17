@@ -147,6 +147,9 @@ def filter_box_roadgraph_points(
     _wm_checks.assert_equal(len(roadgraph.shape), reference_points.ndim)
     _wm_checks.assert_equal(reference_points.shape[-1], 2)
 
+    if topk > roadgraph.num_points:
+        raise NotImplementedError("Not enough points in roadgraph.")
+
     new_valid, sq_distances = _box_roadgraph_mask_and_sq_dist(
         roadgraph,
         reference_points,
