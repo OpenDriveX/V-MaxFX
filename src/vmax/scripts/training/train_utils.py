@@ -320,6 +320,7 @@ def build_config_dicts(
         "num_scenario_per_eval": resolved["num_scenario_per_eval"],
         "num_workers": resolved["num_workers"],
         "prefetch_size": resolved["prefetch_size"],
+        "distributed": resolved["distributed"],
         "seed": resolved["seed"],
     }
 
@@ -367,9 +368,11 @@ def print_hyperparameters(args: dict) -> None:
 
 def get_and_print_device_info() -> int:
     """Display and return the count of local JAX devices."""
+    n_devices = jax.local_device_count()
     print(" Devices ".center(40, "="))
     print(f"- Backend: {jax.default_backend()}")
-    print(f"- Devices: {jax.local_device_count()} -> {jax.local_devices()}")
+    print(f"- Devices: {n_devices} -> {jax.local_devices()}")
+    return n_devices
 
 
 def save_params(path: str, params: Any) -> None:

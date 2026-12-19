@@ -4,6 +4,11 @@
 """Script to run the training process."""
 
 import os
+
+
+os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+
+
 import sys
 from functools import partial
 
@@ -39,30 +44,43 @@ def run(cfg: DictConfig) -> None:
         "num_scenario_per_eval": env_config["num_scenario_per_eval"],
         "num_workers": env_config["num_workers"],
         "prefetch_size": env_config["prefetch_size"],
+        "distributed": env_config["distributed"],
     }
     train_utils.print_hyperparameters(resolved_config)
-    train_utils.get_and_print_device_info()
+    local_devices = train_utils.get_and_print_device_info()
+
+    # Respect hardware-adaptive / manual 'distributed' while always delivering
+    # the leading (num_devices, ...) axis expected by pmap.compile_data_parallel.
+    use_distributed = bool(env_config.get("distributed", False)) or (local_devices > 1)
+    train_batch_dims = (
+        (env_config["num_envs"], env_config["num_episode_per_epoch"])
+        if use_distributed
+        else (1, env_config["num_envs"], env_config["num_episode_per_epoch"])
+    )
 
     # (num_devices, num_envs, num_episode_per_epoch)
     data_generator = simulator.make_data_generator(
         path=env_config["path_dataset"],
         max_num_objects=env_config["max_num_objects"],
         include_sdc_paths=env_config["sdc_paths_from_data"],
-        batch_dims=(env_config["num_envs"], env_config["num_episode_per_epoch"]),
+        batch_dims=train_batch_dims,
         seed=env_config["seed"],
-        distributed=True,
+        distributed=use_distributed,
         num_workers=env_config.get("num_workers"),
         prefetch_size=env_config.get("prefetch_size"),
     )
 
     if config["eval_freq"] > 0:
+        n_eval = env_config["num_scenario_per_eval"]
+        eval_inner_dims = (8, n_eval // 8) if n_eval >= 8 and n_eval % 8 == 0 else (1, n_eval)
+        eval_batch_dims = eval_inner_dims if use_distributed else (1, *eval_inner_dims)
         eval_data_generator = simulator.make_data_generator(
             path=env_config["path_dataset_eval"],
             max_num_objects=env_config["max_num_objects"],
             include_sdc_paths=env_config["sdc_paths_from_data"],
-            batch_dims=(8, env_config["num_scenario_per_eval"] // 8),
+            batch_dims=eval_batch_dims,
             seed=69,
-            distributed=True,
+            distributed=use_distributed,
             num_workers=env_config.get("num_workers"),
             prefetch_size=env_config.get("prefetch_size"),
         )

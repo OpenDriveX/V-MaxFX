@@ -42,6 +42,7 @@ def _make_hw(
     jax_gpu_available: bool = True,
     c_accelerator_available: bool = True,
     xla_mem_fraction: float | None = None,
+    xla_preallocate: bool = False,
 ) -> vmax_hw.HardwareProfile:
     eff_cores = float(physical_cores)
     if cgroup_cpu_limit is not None:
@@ -60,6 +61,7 @@ def _make_hw(
         jax_gpu_available=jax_gpu_available and bool(gpus),
         c_accelerator_available=c_accelerator_available,
         xla_mem_fraction=xla_mem_fraction,
+        xla_preallocate=xla_preallocate,
     )
 
 
@@ -95,38 +97,89 @@ def _base_train_config() -> dict:
 
 
 def test_vmax_gpu_vram_scaling_eval_and_train():
-    """Eval batch_size and training num_envs scale smoothly across 8/16/24/48/80 GiB GPUs."""
+    """Empirically calibrated eval batch_size and training num_envs scale across 8-80 GiB GPUs."""
+    # (total_gib, free_gib, name, exp_ai_bs, exp_rule_bs, exp_num_envs) under prealloc=False
     tiers = [
-        (8.0, 7.5, "RTX 4060", 16, 4),
-        (16.0, 15.5, "RTX 4080", 32, 8),
-        (24.0, 23.0, "RTX 4090", 64, 16),
-        (48.0, 46.0, "L40S", 128, 32),
-        (80.0, 78.0, "H100 80GB", 256, 64),
+        (8.0, 7.5, "RTX 4060", 160, 224, 8),
+        (12.0, 11.5, "RTX 4070", 256, 384, 16),
+        (16.0, 15.5, "RTX 4080", 384, 512, 24),
+        (24.0, 23.0, "RTX 4090", 384, 512, 32),
+        (48.0, 46.0, "L40S", 384, 512, 64),
+        (80.0, 78.0, "H100 80GB", 384, 512, 64),
     ]
-    prev_eval = 0
+    prev_ai = 0
+    prev_rule = 0
     prev_envs = 0
-    for total_gib, free_gib, name, exp_eval, exp_envs in tiers:
+    for total_gib, free_gib, name, exp_ai, exp_rule, exp_envs in tiers:
         hw = _make_hw(
             physical_cores=16,
             available_ram_gib=256.0,
             gpus=(_gpu(0, total_gib, free_gib, name),),
+            xla_preallocate=False,
         )
-        rec = vmax.recommend_vmax_runtime_config(
+        rec_ai = vmax.recommend_vmax_runtime_config(
             hardware=hw,
             workload="eval",
             policy_type="ai",
             max_num_objects=64,
         )
-        assert rec.backend == "gpu"
-        assert rec.num_devices == 1
-        assert rec.eval_batch_size == exp_eval, name
-        assert rec.num_envs == exp_envs, name
-        assert rec.eval_batch_size > prev_eval
-        assert rec.num_envs > prev_envs
-        assert 8 <= rec.num_workers <= 12
-        assert rec.prefetch_size == 4
-        prev_eval = rec.eval_batch_size
-        prev_envs = rec.num_envs
+        rec_rule = vmax.recommend_vmax_runtime_config(
+            hardware=hw,
+            workload="eval",
+            policy_type="expert",
+            max_num_objects=64,
+        )
+        assert rec_ai.backend == "gpu"
+        assert rec_ai.num_devices == 1
+        assert rec_ai.eval_batch_size == exp_ai, name
+        assert rec_rule.eval_batch_size == exp_rule, name
+        assert rec_ai.num_envs == exp_envs, name
+        assert rec_ai.eval_batch_size % 8 == 0
+        assert rec_rule.eval_batch_size % 8 == 0
+        assert rec_ai.num_envs % 8 == 0
+        assert rec_ai.eval_batch_size >= prev_ai
+        assert rec_rule.eval_batch_size >= prev_rule
+        assert rec_ai.num_envs >= prev_envs
+        assert rec_ai.num_workers == 12
+        assert rec_ai.prefetch_size == 4
+        prev_ai = rec_ai.eval_batch_size
+        prev_rule = rec_rule.eval_batch_size
+        prev_envs = rec_ai.num_envs
+
+
+def test_vmax_eval_num_scenarios_auto_clamping():
+    """Auto eval_batch_size clamps cleanly to smaller num_scenarios; manual override wins."""
+    hw_4090 = _make_hw(
+        physical_cores=16,
+        available_ram_gib=128.0,
+        gpus=(_gpu(0, 24.0, 23.0, "RTX 4090"),),
+    )
+    # Tiny smoke dataset (20 scenarios): auto GPU batch_size clamps to mult-of-8 <= 20 -> 16.
+    rec_20 = vmax_hw.recommend_vmax_runtime_config(
+        hardware=hw_4090, workload="eval", policy_type="ai", num_scenarios=20,
+    )
+    assert rec_20.eval_batch_size == 16
+    assert rec_20.eval_batch_size % 8 == 0
+
+    # Very tiny smoke dataset (< 8 scenarios): exact count.
+    rec_5 = vmax_hw.recommend_vmax_runtime_config(
+        hardware=hw_4090, workload="eval", policy_type="expert", num_scenarios=5,
+    )
+    assert rec_5.eval_batch_size == 5
+
+    # Explicit manual eval_batch_size is NEVER clamped by num_scenarios.
+    rec_manual = vmax_hw.recommend_vmax_runtime_config(
+        hardware=hw_4090, workload="eval", policy_type="ai", eval_batch_size=64, num_scenarios=20,
+    )
+    assert rec_manual.eval_batch_size == 64
+    assert "eval_batch_size" in rec_manual.overrides
+
+    # CPU clamping preserves small counts without overshoot.
+    hw_cpu = _make_hw(physical_cores=16, available_ram_gib=32.0, gpus=(), jax_gpu_available=False)
+    rec_cpu = vmax_hw.recommend_vmax_runtime_config(
+        hardware=hw_cpu, workload="eval", policy_type="expert", num_scenarios=3,
+    )
+    assert rec_cpu.eval_batch_size == 3
 
 
 def test_vmax_multi_gpu_cpu_only_and_cgroup_throttling():
@@ -141,7 +194,7 @@ def test_vmax_multi_gpu_cpu_only_and_cgroup_throttling():
     assert rec_4x.backend == "gpu"
     assert rec_4x.distributed is True
     assert rec_4x.num_devices == 4
-    assert rec_4x.num_envs == 16
+    assert rec_4x.num_envs == 32
     assert rec_4x.num_workers == 16
 
     # Heterogeneous 2-GPU (24 GiB + 8 GiB): training num_envs bounded by 8 GiB GPU.
@@ -152,7 +205,7 @@ def test_vmax_multi_gpu_cpu_only_and_cgroup_throttling():
     )
     rec_het = vmax_hw.recommend_vmax_runtime_config(hardware=hw_het, workload="train")
     assert rec_het.num_devices == 2
-    assert rec_het.num_envs == 4
+    assert rec_het.num_envs == 8
 
     # CPU-only fallback.
     hw_cpu = _make_hw(physical_cores=8, available_ram_gib=32.0, gpus=(), jax_gpu_available=False)
@@ -233,15 +286,22 @@ def test_evaluate_cli_auto_and_manual_override_precedence():
         ["--sdc_actor", "ai", "--path_model", "demo_run"],
         hardware=hw_4090,
     )
-    assert args_4090.batch_size == 64
-    assert 8 <= args_4090.num_workers <= 12
+    assert args_4090.batch_size == 384
+    assert args_4090.num_workers == 12
     assert args_4090.prefetch_size == 4
+
+    args_4090_exp = eval_script.parse_eval_args(
+        ["--sdc_actor", "expert"],
+        hardware=hw_4090,
+    )
+    assert args_4090_exp.batch_size == 512
 
     args_8g = eval_script.parse_eval_args(
         ["--sdc_actor", "ai", "--path_model", "demo_run", "--batch_size", "auto"],
         hardware=hw_8g,
     )
-    assert args_8g.batch_size == 16
+    assert args_8g.batch_size == 160
+    assert args_8g.num_workers == 6
 
     args_cpu = eval_script.parse_eval_args(["--sdc_actor", "expert"], hardware=hw_cpu)
     assert args_cpu.batch_size == 2
@@ -284,11 +344,21 @@ def test_evaluate_cli_auto_and_manual_override_precedence():
 
 
 def test_hydra_training_config_auto_and_backward_compat():
-    """build_config_dicts preserves explicit defaults and resolves 'auto' Hydra overrides cleanly."""
+    """base_config.yaml adapts num_envs/distributed via 'auto' while preserving manual overrides."""
     hw_8g = _make_hw(
         physical_cores=8,
         available_ram_gib=32.0,
         gpus=(_gpu(0, 8.0, 7.5, "RTX 4060"),),
+    )
+    hw_12g = _make_hw(
+        physical_cores=16,
+        available_ram_gib=32.0,
+        gpus=(_gpu(0, 12.0, 11.5, "RTX 4070"),),
+    )
+    hw_24g = _make_hw(
+        physical_cores=16,
+        available_ram_gib=64.0,
+        gpus=(_gpu(0, 24.0, 23.0, "RTX 4090"),),
     )
     hw_80g = _make_hw(
         physical_cores=32,
@@ -296,24 +366,34 @@ def test_hydra_training_config_auto_and_backward_compat():
         gpus=(_gpu(0, 80.0, 78.0, "H100"),),
     )
 
-    # 1. Default base_config.yaml preserves explicit num_envs=16 & num_scenario_per_eval=256.
+    # 1. Default base_config.yaml uses num_envs='auto' & distributed='auto' safely across tiers.
     cfg_default = _base_train_config()
+    assert cfg_default["num_envs"] == "auto"
+    assert cfg_default["distributed"] == "auto"
     orig_snapshot = copy.deepcopy(cfg_default)
     env_cfg, run_cfg = train_utils.build_config_dicts(cfg_default, hardware=hw_8g)
-    assert env_cfg["num_envs"] == 16
-    assert run_cfg["num_envs"] == 16
+    assert env_cfg["num_envs"] == 8
+    assert run_cfg["num_envs"] == 8
     assert env_cfg["num_scenario_per_eval"] == 256
     assert run_cfg["num_scenario_per_eval"] == 256
-    assert env_cfg["num_workers"] == 7
+    assert env_cfg["num_workers"] == 6
     assert env_cfg["prefetch_size"] == 4
+    assert env_cfg["distributed"] is False
     # Must NOT leak dataloader-only keys into trainer run_config.
     assert "num_workers" not in run_cfg
     assert "prefetch_size" not in run_cfg
     assert "num_devices" not in run_cfg
+    assert "distributed" not in run_cfg
     # Must not mutate caller's nested dicts (algorithm or network).
     assert "network" in cfg_default["algorithm"]
     assert cfg_default["num_envs"] == orig_snapshot["num_envs"]
     assert cfg_default["network"] == orig_snapshot["network"]
+
+    # Tier check for default num_envs='auto': 8G->8, 12G->16, 24G->32, 80G->64.
+    for hw_tier, exp_envs in ((hw_8g, 8), (hw_12g, 16), (hw_24g, 32), (hw_80g, 64)):
+        e_t, r_t = train_utils.build_config_dicts(cfg_default, hardware=hw_tier)
+        assert e_t["num_envs"] == exp_envs
+        assert r_t["num_envs"] == exp_envs
 
     # Calling build_config_dicts twice when network.value.layer_sizes is None
     # must not mutate caller's config["network"].
@@ -331,26 +411,29 @@ def test_hydra_training_config_auto_and_backward_compat():
     cfg_auto["num_envs"] = "auto"
     cfg_auto["num_scenario_per_eval"] = "auto"
     env_8g, run_8g = train_utils.build_config_dicts(cfg_auto, hardware=hw_8g)
-    assert env_8g["num_envs"] == 4
-    assert run_8g["num_envs"] == 4
-    assert env_8g["num_scenario_per_eval"] == 64
+    assert env_8g["num_envs"] == 8
+    assert run_8g["num_envs"] == 8
+    assert env_8g["num_scenario_per_eval"] == 160
     assert env_8g["num_scenario_per_eval"] % 8 == 0
 
     env_80g, run_80g = train_utils.build_config_dicts(cfg_auto, hardware=hw_80g)
     assert env_80g["num_envs"] == 64
     assert run_80g["num_envs"] == 64
-    assert env_80g["num_scenario_per_eval"] == 1024
+    assert env_80g["num_scenario_per_eval"] == 384
+    assert env_80g["num_scenario_per_eval"] % 8 == 0
 
-    # 3. Manual overrides on workers/prefetch win.
+    # 3. Manual overrides on num_envs/workers/prefetch/distributed always win.
     cfg_manual = _base_train_config()
-    cfg_manual["num_envs"] = 6
+    cfg_manual["num_envs"] = 16
     cfg_manual["num_workers"] = 2
     cfg_manual["prefetch_size"] = 1
+    cfg_manual["distributed"] = True
     env_man, run_man = train_utils.build_config_dicts(cfg_manual, hardware=hw_80g)
-    assert env_man["num_envs"] == 6
-    assert run_man["num_envs"] == 6
+    assert env_man["num_envs"] == 16
+    assert run_man["num_envs"] == 16
     assert env_man["num_workers"] == 2
     assert env_man["prefetch_size"] == 1
+    assert env_man["distributed"] is True
 
     # 4. Real Hydra composition with base_config.yaml + CLI overrides (num_envs=auto, num_workers=3).
     import hydra
@@ -370,10 +453,11 @@ def test_hydra_training_config_auto_and_backward_compat():
         )
     container = OmegaConf.to_container(h_cfg, resolve=True, throw_on_missing=True)
     env_h, run_h = train_utils.build_config_dicts(container, hardware=hw_8g)
-    assert env_h["num_envs"] == 4
-    assert run_h["num_envs"] == 4
+    assert env_h["num_envs"] == 8
+    assert run_h["num_envs"] == 8
     assert env_h["num_workers"] == 3
     assert env_h["prefetch_size"] == 4
+    assert env_h["distributed"] is False
 
 
 def test_resolve_training_config_consistent_parsing():
@@ -401,6 +485,12 @@ def test_resolve_training_config_consistent_parsing():
             bad_cfg[field] = bad
             with pytest.raises(ValueError):
                 vmax_hw.resolve_training_config(bad_cfg, hardware=hw_24g)
+
+    for bad_dist in (2, "maybe"):
+        bad_cfg = _base_train_config()
+        bad_cfg["distributed"] = bad_dist
+        with pytest.raises(ValueError):
+            vmax_hw.resolve_training_config(bad_cfg, hardware=hw_24g)
 
 
 def test_train_script_probes_hardware_before_jax_device_init(tmp_path, monkeypatch):
@@ -467,6 +557,12 @@ def test_train_script_probes_hardware_before_jax_device_init(tmp_path, monkeypat
         events.append("jax_device_init")
         return 1
 
+    datagen_calls: list[dict] = []
+
+    def _spy_make_datagen(**kwargs):
+        datagen_calls.append(dict(kwargs))
+        return iter(())
+
     with (
         mock.patch.object(train_utils, "apply_xla_flags"),
         mock.patch.object(train_utils, "build_config_dicts", side_effect=_spy_build),
@@ -475,7 +571,7 @@ def test_train_script_probes_hardware_before_jax_device_init(tmp_path, monkeypat
         mock.patch.object(train_utils.jax, "default_backend", side_effect=_spy_backend),
         mock.patch.object(train_utils.jax, "local_device_count", side_effect=_spy_device_count),
         mock.patch.object(train_utils.jax, "local_devices", side_effect=_spy_jax_init),
-        mock.patch.object(train_script.simulator, "make_data_generator", return_value=iter(())),
+        mock.patch.object(train_script.simulator, "make_data_generator", side_effect=_spy_make_datagen),
         mock.patch.object(train_script.simulator, "make_env_for_training", return_value=mock.MagicMock()),
         mock.patch.object(train_script.hydra.core.hydra_config.HydraConfig, "get", return_value=fake_hydra_cfg),
         mock.patch.object(train_script.learning, "get_train_fn", return_value=fake_train_fn),
@@ -488,12 +584,119 @@ def test_train_script_probes_hardware_before_jax_device_init(tmp_path, monkeypat
     assert len(printed_cfgs) == 1
     assert len(tracked_cfgs) == 1
     for logged in (printed_cfgs[0], tracked_cfgs[0]):
-        assert logged["num_envs"] == 16
-        assert logged["num_scenario_per_eval"] == 256
+        assert logged["num_envs"] == 32
+        assert logged["num_scenario_per_eval"] == 384
+        assert logged["distributed"] is False
         assert isinstance(logged["num_workers"], int)
-        assert logged["num_workers"] >= 1
+        assert logged["num_workers"] == 12
         assert logged["prefetch_size"] == 4
+    # Single-GPU distributed='auto' uses distributed=False + leading (1, ...) axis.
+    assert len(datagen_calls) == 1
+    assert datagen_calls[0]["distributed"] is False
+    assert datagen_calls[0]["batch_dims"] == (1, 32, 4)
     fake_writer.finish.assert_called_once()
+
+    # Multi-GPU distributed='auto' enables distributed=True with unprefixed (num_envs, num_ep).
+    hw_2x = _make_hw(
+        physical_cores=16,
+        available_ram_gib=128.0,
+        gpus=(_gpu(0, 24.0, 23.0, "RTX 4090"), _gpu(1, 24.0, 23.0, "RTX 4090")),
+    )
+    datagen_calls_2x: list[dict] = []
+    with (
+        mock.patch.object(train_utils, "apply_xla_flags"),
+        mock.patch.object(train_utils, "build_config_dicts", side_effect=lambda c: real_build(c, hardware=hw_2x)),
+        mock.patch.object(train_utils, "print_hyperparameters"),
+        mock.patch.object(train_utils, "setup_tracker", return_value=mock.MagicMock()),
+        mock.patch.object(train_utils.jax, "default_backend", return_value="gpu"),
+        mock.patch.object(train_utils.jax, "local_device_count", return_value=2),
+        mock.patch.object(train_utils.jax, "local_devices", return_value=[mock.MagicMock(), mock.MagicMock()]),
+        mock.patch.object(
+            train_script.simulator,
+            "make_data_generator",
+            side_effect=lambda **kw: (datagen_calls_2x.append(dict(kw)), iter(()))[1],
+        ),
+        mock.patch.object(train_script.simulator, "make_env_for_training", return_value=mock.MagicMock()),
+        mock.patch.object(train_script.hydra.core.hydra_config.HydraConfig, "get", return_value=fake_hydra_cfg),
+        mock.patch.object(train_script.learning, "get_train_fn", return_value=fake_train_fn),
+    ):
+        train_script.run.__wrapped__(cfg)
+    assert len(datagen_calls_2x) == 1
+    assert datagen_calls_2x[0]["distributed"] is True
+    assert datagen_calls_2x[0]["batch_dims"] == (32, 4)
+
+
+def test_scripts_xla_preallocate_setdefault_and_zero_xla_backend_init():
+    """evaluate.py and train.py respect user XLA_PYTHON_CLIENT_PREALLOCATE and hardware avoids XLA init."""
+    import subprocess
+    import sys
+
+    base_env = {k: v for k, v in os.environ.items() if k != "XLA_PYTHON_CLIENT_PREALLOCATE"}
+    base_env["CUDA_VISIBLE_DEVICES"] = ""
+    base_env["JAX_PLATFORMS"] = "cpu"
+
+    for mod in ("vmax.scripts.evaluate.evaluate", "vmax.scripts.training.train"):
+        # Unset -> defaults to "false".
+        p_def = subprocess.run(
+            [sys.executable, "-c", f"import os, {mod}; print(os.environ.get('XLA_PYTHON_CLIENT_PREALLOCATE'))"],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_def.returncode == 0, p_def.stderr
+        assert p_def.stdout.strip().splitlines()[-1] == "false", mod
+
+        # Explicit user override ("true") MUST be preserved via setdefault.
+        p_ovr = subprocess.run(
+            [sys.executable, "-c", f"import os, {mod}; print(os.environ.get('XLA_PYTHON_CLIENT_PREALLOCATE'))"],
+            env={**base_env, "XLA_PYTHON_CLIENT_PREALLOCATE": "true"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_ovr.returncode == 0, p_ovr.stderr
+        assert p_ovr.stdout.strip().splitlines()[-1] == "true", mod
+
+    # Zero XLA/CUDA backend init when importing vmax.hardware & recommending configs.
+    p_zero = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import vmax.hardware as h; "
+                "p = h.detect_hardware(); "
+                "h.recommend_vmax_runtime_config(hardware=p); "
+                "import jax._src.xla_bridge as xb; "
+                "assert list(xb._backends) == [], f'XLA initialized: {list(xb._backends)}'"
+            ),
+        ],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_zero.returncode == 0, p_zero.stderr or p_zero.stdout
+
+
+def test_vmax_gpu_dense_vram_multiple_of_8_invariant():
+    """All auto GPU eval_batch_size and num_envs >= 8 are clean multiples of 8."""
+    for prealloc in (False, True):
+        for policy in ("ai", "expert"):
+            for vram_gib in (2.0, 3.0, 4.0, 6.0, 8.0, 10.0, 12.0, 16.0, 24.0, 48.0, 80.0):
+                hw = _make_hw(
+                    physical_cores=16,
+                    available_ram_gib=256.0,
+                    gpus=(_gpu(0, vram_gib, max(1.6, vram_gib - 0.5)),),
+                    xla_preallocate=prealloc,
+                )
+                rec = vmax_hw.recommend_vmax_runtime_config(
+                    hardware=hw, workload="eval", policy_type=policy, max_num_objects=64,
+                )
+                if rec.eval_batch_size >= 8:
+                    assert rec.eval_batch_size % 8 == 0, (prealloc, policy, vram_gib, rec.eval_batch_size)
+                if rec.num_envs >= 8:
+                    assert rec.num_envs % 8 == 0, (prealloc, policy, vram_gib, rec.num_envs)
 
 
 def test_vmax_eval_zero_numerical_invariance_and_no_gpu_init():

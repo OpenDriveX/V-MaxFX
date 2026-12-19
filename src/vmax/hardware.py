@@ -25,6 +25,7 @@ from waymax.hardware import (
     MIB,
     GpuDeviceInfo,
     HardwareProfile,
+    _align_batch_size,
     _floor_power_of_2,
     _validate_positive_int,
     clear_hardware_cache,
@@ -34,14 +35,24 @@ from waymax.hardware import (
 )
 
 
-_EVAL_GPU_BASE_OVERHEAD_BYTES = int(2.0 * GIB)
-_EVAL_GPU_SAFETY_FRACTION = 0.60
-_EVAL_MAX_GPU_BATCH_SIZE = 256
+# Empirically calibrated on an exclusive 24 GiB RTX 4090 WOMD v1.3.1 sweep:
+# - vmax_expert (rule): peaks at bs=384-512 (5,665 / 5,618 sc/s, smi_peak=2.84 GiB,
+#   ~5.5 MiB/sc marginal) -> 18 MiB/sc (>3x safety margin), max_bs=512.
+# - vmax_ai (Wayformer 1.35M): peaks at bs=256-384 (2,071 / 2,067 sc/s, smi_peak=2.87 GiB,
+#   ~7.5 MiB/sc marginal) -> 24 MiB/sc (>3x safety margin), max_bs=384.
+_EVAL_GPU_BASE_OVERHEAD_BYTES = int(1.25 * GIB)
+_EVAL_GPU_SAFETY_FRACTION = 0.70
+_EVAL_GPU_AI_SCENARIO_MIB = 24
+_EVAL_GPU_RULE_SCENARIO_MIB = 18
+_EVAL_MAX_GPU_BATCH_SIZE_AI = 384
+_EVAL_MAX_GPU_BATCH_SIZE_RULE = 512
+_EVAL_MAX_GPU_BATCH_SIZE = _EVAL_MAX_GPU_BATCH_SIZE_RULE
 _EVAL_MAX_CPU_AI_BATCH_SIZE = 4
 _EVAL_MAX_CPU_RULE_BATCH_SIZE = 8
 
-_TRAIN_GPU_BASE_OVERHEAD_BYTES = int(2.5 * GIB)
-_TRAIN_GPU_SAFETY_FRACTION = 0.55
+_TRAIN_GPU_BASE_OVERHEAD_BYTES = int(1.5 * GIB)
+_TRAIN_GPU_SAFETY_FRACTION = 0.60
+_TRAIN_GPU_SCENARIO_MIB = 72
 _TRAIN_MAX_GPU_NUM_ENVS = 64
 _TRAIN_MAX_CPU_NUM_ENVS = 4
 
@@ -83,8 +94,38 @@ def parse_auto_or_positive_int(value: Any, name: str = "value") -> int | str:
     raise ValueError(f"{name} must be a positive integer or {AUTO!r}, got {value!r}.")
 
 
+def _parse_auto_or_bool(value: Any, name: str = "distributed") -> bool | str:
+    """Parses a boolean or the ``'auto'`` sentinel (for Hydra / config dicts)."""
+    if is_auto(value):
+        return AUTO
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("true", "1", "yes"):
+            return True
+        if norm in ("false", "0", "no"):
+            return False
+    raise ValueError(f"{name} must be a bool or {AUTO!r}, got {value!r}.")
+
+
 def _object_memory_scale(max_num_objects: int) -> float:
     return min(1.5, max(0.75, (max(1, int(max_num_objects)) / 64.0) * 0.35 + 0.65))
+
+
+def _clamp_eval_batch_to_scenarios(
+    batch_size: int,
+    num_scenarios: int | None,
+    backend: Literal["gpu", "cpu"],
+) -> int:
+    if num_scenarios is None:
+        return batch_size
+    n_sc = _validate_positive_int("num_scenarios", num_scenarios)
+    if batch_size <= n_sc:
+        return batch_size
+    if backend == "gpu":
+        return _align_batch_size(n_sc, min_val=1, max_val=n_sc)
+    return n_sc
 
 
 def _resolve_eval_batch_size(
@@ -95,6 +136,7 @@ def _resolve_eval_batch_size(
     include_sdc_paths: bool,
     render: bool,
     eval_batch_size: int | str | None,
+    num_scenarios: int | None = None,
 ) -> tuple[int, bool]:
     if not is_auto(eval_batch_size):
         return _validate_positive_int("eval_batch_size", eval_batch_size), True
@@ -104,7 +146,8 @@ def _resolve_eval_batch_size(
     obj_scale = _object_memory_scale(max_num_objects)
     is_ai = str(policy_type).strip().lower() == "ai"
     if backend == "gpu" and hw.gpus:
-        base_mib = 180 if is_ai else 120
+        base_mib = _EVAL_GPU_AI_SCENARIO_MIB if is_ai else _EVAL_GPU_RULE_SCENARIO_MIB
+        max_gpu_bs = _EVAL_MAX_GPU_BATCH_SIZE_AI if is_ai else _EVAL_MAX_GPU_BATCH_SIZE_RULE
         rec = recommend_runtime_config(
             hardware=hw,
             backend="gpu",
@@ -114,9 +157,9 @@ def _resolve_eval_batch_size(
             per_scenario_vram_bytes=int(base_mib * MIB * obj_scale),
             gpu_base_overhead_bytes=_EVAL_GPU_BASE_OVERHEAD_BYTES,
             gpu_safety_fraction=_EVAL_GPU_SAFETY_FRACTION,
-            max_gpu_batch_size=_EVAL_MAX_GPU_BATCH_SIZE,
+            max_gpu_batch_size=max_gpu_bs,
         )
-        return rec.batch_size, False
+        return _clamp_eval_batch_to_scenarios(rec.batch_size, num_scenarios, "gpu"), False
 
     eff_cores = max(1, math.floor(hw.effective_cores))
     max_cpu_bs = _EVAL_MAX_CPU_AI_BATCH_SIZE if is_ai else _EVAL_MAX_CPU_RULE_BATCH_SIZE
@@ -129,7 +172,7 @@ def _resolve_eval_batch_size(
         include_sdc_paths=include_sdc_paths,
         max_cpu_batch_size=max_cpu_bs,
     )
-    return min(core_bs, ram_rec.batch_size), False
+    return _clamp_eval_batch_to_scenarios(min(core_bs, ram_rec.batch_size), num_scenarios, "cpu"), False
 
 
 def _resolve_train_num_envs(
@@ -156,7 +199,7 @@ def _resolve_train_num_envs(
             batch_dims=(AUTO, ep_per_epoch),
             max_num_objects=max_num_objects,
             include_sdc_paths=include_sdc_paths,
-            per_scenario_vram_bytes=int(160 * MIB * obj_scale),
+            per_scenario_vram_bytes=int(_TRAIN_GPU_SCENARIO_MIB * MIB * obj_scale),
             gpu_base_overhead_bytes=_TRAIN_GPU_BASE_OVERHEAD_BYTES,
             gpu_safety_fraction=_TRAIN_GPU_SAFETY_FRACTION,
             max_gpu_batch_size=_TRAIN_MAX_GPU_NUM_ENVS * ep_per_epoch,
@@ -185,6 +228,7 @@ def recommend_vmax_runtime_config(
     include_sdc_paths: bool = True,
     num_episode_per_epoch: int = 4,
     render: bool = False,
+    num_scenarios: int | None = None,
     eval_batch_size: int | str | None = AUTO,
     num_envs: int | str | None = AUTO,
     num_devices: int | str | None = AUTO,
@@ -215,6 +259,7 @@ def recommend_vmax_runtime_config(
         include_sdc_paths=include_sdc_paths,
         render=render,
         eval_batch_size=eval_batch_size,
+        num_scenarios=num_scenarios,
     )
     if eval_overridden:
         overrides.append("eval_batch_size")
@@ -277,7 +322,8 @@ def resolve_training_config(
     """Resolves any ``'auto'`` entries in a V-Max Hydra training config dict.
 
     Returns a shallow copy without mutating ``config``. Every explicit manual
-    integer override (including default ``num_envs=16``) is preserved verbatim.
+    override (e.g. integer ``num_envs=N``, ``num_workers``, ``distributed``) is
+    preserved verbatim.
     """
     resolved = dict(config)
     raw_num_envs = resolved.get("num_envs", AUTO)
@@ -285,12 +331,14 @@ def resolve_training_config(
     raw_num_workers = resolved.get("num_workers", AUTO)
     raw_prefetch_size = resolved.get("prefetch_size", AUTO)
     raw_num_eval = resolved.get("num_scenario_per_eval", 256)
+    raw_distributed = resolved.get("distributed", AUTO)
 
     parsed_num_envs = _parse_optional_auto_or_positive_int(raw_num_envs, "num_envs")
     parsed_num_devices = _parse_optional_auto_or_positive_int(raw_num_devices, "num_devices")
     parsed_num_workers = _parse_optional_auto_or_positive_int(raw_num_workers, "num_workers")
     parsed_prefetch_size = _parse_optional_auto_or_positive_int(raw_prefetch_size, "prefetch_size")
     parsed_num_eval = _parse_optional_auto_or_positive_int(raw_num_eval, "num_scenario_per_eval")
+    parsed_distributed = _parse_auto_or_bool(raw_distributed, "distributed")
 
     rec = recommend_vmax_runtime_config(
         hardware=hardware,
@@ -303,17 +351,18 @@ def resolve_training_config(
         num_devices=parsed_num_devices,
         num_workers=parsed_num_workers,
         prefetch_size=parsed_prefetch_size,
-        distributed=AUTO,
+        distributed=parsed_distributed,
     )
 
     resolved["num_envs"] = rec.num_envs
     resolved["num_workers"] = rec.num_workers
     resolved["prefetch_size"] = rec.prefetch_size
+    resolved["distributed"] = rec.distributed
     if "num_devices" in resolved:
         resolved["num_devices"] = rec.num_devices
     if is_auto(parsed_num_eval):
         # Multiple of 8 so train.py's (8, num_scenario_per_eval // 8) stays exact.
-        resolved["num_scenario_per_eval"] = max(8, ((rec.eval_batch_size * 4) // 8) * 8)
+        resolved["num_scenario_per_eval"] = max(8, (rec.eval_batch_size // 8) * 8)
     else:
         resolved["num_scenario_per_eval"] = int(parsed_num_eval)
 
