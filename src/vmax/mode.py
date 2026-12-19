@@ -25,10 +25,8 @@ import functools
 import os
 import weakref
 from collections.abc import Callable, Iterator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import jax
-import jax.numpy as jnp
 from waymax.mode import (
     PrecisionMode,
     get_precision_mode,
@@ -38,6 +36,10 @@ from waymax.mode import (
     register_fallback_env_var,
     set_precision_mode,
 )
+
+
+if TYPE_CHECKING:
+    import jax.numpy as jnp
 
 
 # Register VMAX_PRECISION_MODE cleanly into waymax without coupling waymaxFX to V-Max.
@@ -50,9 +52,12 @@ _DTYPE_CTX: contextvars.ContextVar[jnp.dtype | None] = contextvars.ContextVar(
     default=None,
 )
 _EXPLICIT_DEFAULT_DTYPE: jnp.dtype | None = None
+_DEFAULT_FLOAT32_DTYPE: jnp.dtype | None = None
 
 
 def _parse_dtype(dtype: Any) -> jnp.dtype:
+    import jax.numpy as jnp
+
     if isinstance(dtype, str):
         key = dtype.strip().lower()
         if key in ("fp32", "float32", "f32"):
@@ -76,7 +81,12 @@ def get_compute_dtype() -> jnp.dtype:
     env_val = os.environ.get(_DTYPE_ENV_VAR)
     if env_val:
         return _parse_dtype(env_val)
-    return jnp.dtype(jnp.float32)
+    global _DEFAULT_FLOAT32_DTYPE
+    if _DEFAULT_FLOAT32_DTYPE is None:
+        import jax.numpy as jnp
+
+        _DEFAULT_FLOAT32_DTYPE = jnp.dtype(jnp.float32)
+    return _DEFAULT_FLOAT32_DTYPE
 
 
 def set_compute_dtype(dtype: str | Any | None) -> jnp.dtype:
@@ -175,18 +185,30 @@ class _ModeDtypeIsolatedCompiled:
         return tuple(self._compiled_by_key.keys())
 
 
+def _lazy_jax_jit(fun: Callable[..., Any], **jit_kwargs: Any) -> Any:
+    import jax
+
+    return jax.jit(fun, **jit_kwargs)
+
+
+def _lazy_jax_pmap(fun: Callable[..., Any], **pmap_kwargs: Any) -> Any:
+    import jax
+
+    return jax.pmap(fun, **pmap_kwargs)
+
+
 def mode_aware_jit(fun: Callable[..., Any] | None = None, **jit_kwargs: Any):
     """Drop-in ``jax.jit`` isolating XLA caches per ``(precision_mode, compute_dtype)``."""
     if fun is None:
-        return lambda f: _ModeDtypeIsolatedCompiled(f, jax.jit, jit_kwargs)
-    return _ModeDtypeIsolatedCompiled(fun, jax.jit, jit_kwargs)
+        return lambda f: _ModeDtypeIsolatedCompiled(f, _lazy_jax_jit, jit_kwargs)
+    return _ModeDtypeIsolatedCompiled(fun, _lazy_jax_jit, jit_kwargs)
 
 
 def mode_aware_pmap(fun: Callable[..., Any] | None = None, **pmap_kwargs: Any):
     """Drop-in ``jax.pmap`` isolating XLA caches per ``(precision_mode, compute_dtype)``."""
     if fun is None:
-        return lambda f: _ModeDtypeIsolatedCompiled(f, jax.pmap, pmap_kwargs)
-    return _ModeDtypeIsolatedCompiled(fun, jax.pmap, pmap_kwargs)
+        return lambda f: _ModeDtypeIsolatedCompiled(f, _lazy_jax_pmap, pmap_kwargs)
+    return _ModeDtypeIsolatedCompiled(fun, _lazy_jax_pmap, pmap_kwargs)
 
 
 def resolve_env_precision_mode(env: Any) -> str | PrecisionMode | None:

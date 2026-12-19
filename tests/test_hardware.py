@@ -626,6 +626,82 @@ def test_train_script_probes_hardware_before_jax_device_init(tmp_path, monkeypat
     assert datagen_calls_2x[0]["batch_dims"] == (32, 4)
 
 
+def test_train_script_multi_gpu_explicit_distributed_false_logs_effective_and_warns(tmp_path, monkeypatch, caplog):
+    """Multi-GPU train.py logs effective distributed=True and warns when overriding explicit distributed=False."""
+    import logging
+
+    import hydra
+
+    from vmax.scripts.training import train as train_script
+
+    monkeypatch.chdir(tmp_path)
+    hw_2x = _make_hw(
+        physical_cores=16,
+        available_ram_gib=128.0,
+        gpus=(_gpu(0, 24.0, 23.0, "RTX 4090"), _gpu(1, 24.0, 23.0, "RTX 4090")),
+    )
+    with hydra.initialize_config_dir(version_base=None, config_dir=str(Path(vmax.PATH_TO_APP) / "config")):
+        cfg_false = hydra.compose(
+            config_name="base_config",
+            overrides=[
+                "algorithm=sac",
+                f"path_dataset={test_utils.ROUTE_DATA_PATH}",
+                f"path_dataset_eval={test_utils.ROUTE_DATA_PATH}",
+                "distributed=false",
+                "num_envs=16",
+                "num_workers=2",
+                "prefetch_size=2",
+                "eval_freq=0",
+            ],
+        )
+
+    printed_cfgs: list[dict] = []
+    tracked_cfgs: list[dict] = []
+    datagen_calls: list[dict] = []
+    real_build = train_utils.build_config_dicts
+    fake_hydra_cfg = mock.MagicMock()
+    fake_hydra_cfg.runtime.output_dir = str(tmp_path / "exp" / "run_warn")
+    fake_writer = mock.MagicMock()
+    fake_train_fn = mock.MagicMock()
+
+    with (
+        caplog.at_level(logging.WARNING, logger=train_script.__name__),
+        mock.patch.object(train_utils, "apply_xla_flags"),
+        mock.patch.object(train_utils, "build_config_dicts", side_effect=lambda c: real_build(c, hardware=hw_2x)),
+        mock.patch.object(
+            train_utils,
+            "print_hyperparameters",
+            side_effect=lambda c: printed_cfgs.append(copy.deepcopy(c)),
+        ),
+        mock.patch.object(
+            train_utils,
+            "setup_tracker",
+            side_effect=lambda _p, config=None: (tracked_cfgs.append(copy.deepcopy(config)), fake_writer)[1],
+        ),
+        mock.patch.object(train_utils.jax, "default_backend", return_value="gpu"),
+        mock.patch.object(train_utils.jax, "local_device_count", return_value=2),
+        mock.patch.object(train_utils.jax, "local_devices", return_value=[mock.MagicMock(), mock.MagicMock()]),
+        mock.patch.object(
+            train_script.simulator,
+            "make_data_generator",
+            side_effect=lambda **kw: (datagen_calls.append(dict(kw)), iter(()))[1],
+        ),
+        mock.patch.object(train_script.simulator, "make_env_for_training", return_value=mock.MagicMock()),
+        mock.patch.object(train_script.hydra.core.hydra_config.HydraConfig, "get", return_value=fake_hydra_cfg),
+        mock.patch.object(train_script.learning, "get_train_fn", return_value=fake_train_fn),
+    ):
+        train_script.run.__wrapped__(cfg_false)
+
+    assert len(printed_cfgs) == 1
+    assert len(tracked_cfgs) == 1
+    assert printed_cfgs[0]["distributed"] is True
+    assert tracked_cfgs[0]["distributed"] is True
+    assert len(datagen_calls) == 1
+    assert datagen_calls[0]["distributed"] is True
+    assert datagen_calls[0]["batch_dims"] == (16, 4)
+    assert any("Overriding distributed=False to True" in rec.message for rec in caplog.records)
+
+
 def test_scripts_xla_preallocate_setdefault_and_zero_xla_backend_init():
     """evaluate.py and train.py respect user XLA_PYTHON_CLIENT_PREALLOCATE and hardware avoids XLA init."""
     import subprocess
@@ -658,15 +734,22 @@ def test_scripts_xla_preallocate_setdefault_and_zero_xla_backend_init():
         assert p_ovr.returncode == 0, p_ovr.stderr
         assert p_ovr.stdout.strip().splitlines()[-1] == "true", mod
 
-    # Zero XLA/CUDA backend init when importing vmax.hardware & recommending configs.
+    # Zero XLA/CUDA backend init AND zero jax import when importing vmax.hardware & recommending configs.
     p_zero = subprocess.run(
         [
             sys.executable,
             "-c",
             (
+                "import sys; "
+                "import vmax; "
                 "import vmax.hardware as h; "
                 "p = h.detect_hardware(); "
-                "h.recommend_vmax_runtime_config(hardware=p); "
+                "rec = h.recommend_vmax_runtime_config(hardware=p); "
+                "jax_mods = [m for m in sys.modules if m.startswith('jax')]; "
+                "assert 'jax' not in sys.modules, f'jax imported: {jax_mods}'; "
+                "assert 'waymax.dataloader' not in sys.modules, 'waymax.dataloader eagerly imported'; "
+                "assert set(vmax.__all__).issubset(dir(vmax)); "
+                "assert rec.num_workers >= 1; "
                 "import jax._src.xla_bridge as xb; "
                 "assert list(xb._backends) == [], f'XLA initialized: {list(xb._backends)}'"
             ),

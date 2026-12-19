@@ -9,6 +9,7 @@ import os
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 
 
+import logging
 import sys
 from functools import partial
 
@@ -21,6 +22,7 @@ from vmax.agents import learning
 from vmax.scripts.training import train_utils
 
 
+logger = logging.getLogger(__name__)
 OmegaConf.register_new_resolver("output_dir", train_utils.resolve_output_dir)
 
 
@@ -38,20 +40,29 @@ def run(cfg: DictConfig) -> None:
     # Probe hardware & resolve 'auto' ceilings BEFORE JAX initializes devices
     # and triggers XLA's GPU VRAM preallocation.
     env_config, run_config = train_utils.build_config_dicts(config)
+    local_devices = train_utils.get_and_print_device_info()
+
+    # Respect hardware-adaptive / manual 'distributed' while always delivering
+    # the leading (num_devices, ...) axis expected by pmap.compile_data_parallel.
+    requested_distributed = bool(env_config.get("distributed", False))
+    use_distributed = requested_distributed or (local_devices > 1)
+    if local_devices > 1 and not requested_distributed:
+        logger.warning(
+            "Overriding distributed=False to True because %d local JAX devices are visible "
+            "(required by pmap.compile_data_parallel axis-0 sharding); "
+            "set CUDA_VISIBLE_DEVICES to a single GPU for single-device training.",
+            local_devices,
+        )
+    env_config["distributed"] = use_distributed
     resolved_config = {
         **config,
         "num_envs": env_config["num_envs"],
         "num_scenario_per_eval": env_config["num_scenario_per_eval"],
         "num_workers": env_config["num_workers"],
         "prefetch_size": env_config["prefetch_size"],
-        "distributed": env_config["distributed"],
+        "distributed": use_distributed,
     }
     train_utils.print_hyperparameters(resolved_config)
-    local_devices = train_utils.get_and_print_device_info()
-
-    # Respect hardware-adaptive / manual 'distributed' while always delivering
-    # the leading (num_devices, ...) axis expected by pmap.compile_data_parallel.
-    use_distributed = bool(env_config.get("distributed", False)) or (local_devices > 1)
     train_batch_dims = (
         (env_config["num_envs"], env_config["num_episode_per_epoch"])
         if use_distributed
