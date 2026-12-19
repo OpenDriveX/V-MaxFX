@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "V-MaxFX"
 version = "0.1.0"
-description = "Modernized, dual-mode, multi-GPU Pareto-optimal autonomous driving RL/IL benchmark (drop-in vmax API)"
+description = "Fast, drop-in fork of V-Max for RL and IL autonomous driving in JAX."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "NOTICE"]
