@@ -148,7 +148,7 @@ def get_agent_relative_angle(ego_xy, ego_yaw, agent_xy):
     ego_direction = jnp.array([jnp.cos(ego_yaw), jnp.sin(ego_yaw)])
 
     agent_to_ego = agent_xy - ego_xy
-    norms = jnp.linalg.norm(agent_to_ego, axis=-1)
+    norms = jnp.linalg.vector_norm(agent_to_ego, axis=-1)
     if _mode.is_math_exact():
         zero_mask = norms <= 1e-12
         safe_norms = jnp.where(zero_mask, 1.0, norms)

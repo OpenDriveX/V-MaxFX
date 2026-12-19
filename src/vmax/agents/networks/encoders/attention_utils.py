@@ -211,25 +211,23 @@ class LocalAttentionLayer(nn.Module):
         k = jnp.take_along_axis(k[:, :, None, :], index_pairs[:, :, :, None], axis=1)  # [B,Nq,K,D]
         v = jnp.take_along_axis(v[:, :, None, :], index_pairs[:, :, :, None], axis=1)  # [B,Nq,K,D]
 
-        k = k.reshape(k.shape[0], k.shape[1], k.shape[2], h, self.head_features)
-        v = v.reshape(v.shape[0], v.shape[1], v.shape[2], h, self.head_features)
-        q = q.reshape(q.shape[0], q.shape[1], h, self.head_features)
+        bs, nq = q.shape[0], q.shape[1]
+        k_len = index_pairs.shape[2]
+        bn = bs * nq
+        q_flat = q.reshape(bn, 1, h, self.head_features)
+        k_flat = k.reshape(bn, k_len, h, self.head_features)
+        v_flat = v.reshape(bn, k_len, h, self.head_features)
 
-        sim = (
-            jnp.einsum("b i h d, b i k h d -> b i k h", q, k) * jnp.asarray(self.head_features**-0.5, compute_dtype)
-        ).astype(jnp.float32)
-
-        if mask_q is not None:
-            big_neg = jnp.finfo(jnp.float32).min
-            sim = jnp.where(mask_q[:, :, None, None], sim, big_neg)
+        attn_mask = None
         if mask_k is not None:
-            big_neg = jnp.finfo(jnp.float32).min
-            mask = jnp.take_along_axis(mask_k[:, :, None], index_pairs[:, :, :], axis=1)  # [B,Nq,K]
-            sim = jnp.where(mask[:, :, :, None], sim, big_neg)
+            gathered_mask_k = jnp.take_along_axis(mask_k[:, :, None], index_pairs[:, :, :], axis=1)  # [B,Nq,K]
+            attn_mask = gathered_mask_k.astype(jnp.bool_).reshape(bn, 1, 1, k_len)
+        if mask_q is not None:
+            mq = mask_q.astype(jnp.bool_).reshape(bn, 1, 1, 1)
+            attn_mask = mq if attn_mask is None else (attn_mask & mq)
 
-        attn = nn.softmax(sim, axis=-2).astype(compute_dtype)  # [B,Nq,k,H]
-        out = jnp.einsum("b i k h, b i k h d -> b i h d", attn, v)
-        out = out.reshape(out.shape[0], out.shape[1], h * self.head_features)  # [B,Nq,d]
+        out = jax.nn.dot_product_attention(q_flat, k_flat, v_flat, mask=attn_mask)
+        out = out.reshape(bs, nq, h * self.head_features)  # [B,Nq,d]
 
         out = nn.Dense(x.shape[-1], dtype=compute_dtype, param_dtype=jnp.float32)(out)
         out = nn.Dropout(self.dropout)(out, deterministic=deterministic)

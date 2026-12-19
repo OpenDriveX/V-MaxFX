@@ -57,8 +57,10 @@ def points_in_rectangle(points: jnp.ndarray, rectangle: jnp.ndarray) -> jnp.ndar
     edge2 = rectangle[3] - rectangle[0]  # Right edge
 
     # Create basis vectors from edges
-    edge1_normalized = edge1 / jnp.linalg.norm(edge1)
-    edge2_normalized = edge2 / jnp.linalg.norm(edge2)
+    norm1 = jnp.linalg.vector_norm(edge1)
+    norm2 = jnp.linalg.vector_norm(edge2)
+    edge1_normalized = edge1 / norm1
+    edge2_normalized = edge2 / norm2
 
     # Convert points to local rectangle coordinates
     points_local = points - rectangle[0]  # Translate to origin
@@ -69,8 +71,8 @@ def points_in_rectangle(points: jnp.ndarray, rectangle: jnp.ndarray) -> jnp.ndar
 
     # Check if projections are within rectangle bounds
     in_bounds = jnp.logical_and(
-        jnp.logical_and(proj1 >= 0, proj1 <= jnp.linalg.norm(edge1)),
-        jnp.logical_and(proj2 >= 0, proj2 <= jnp.linalg.norm(edge2)),
+        jnp.logical_and(proj1 >= 0, proj1 <= norm1),
+        jnp.logical_and(proj2 >= 0, proj2 <= norm2),
     )
 
     return in_bounds
@@ -104,8 +106,8 @@ def _box_roadgraph_mask_and_sq_dist(
     r0 = translated_box[0]
     edge1 = translated_box[1] - r0
     edge2 = translated_box[3] - r0
-    norm1 = jnp.linalg.norm(edge1)
-    norm2 = jnp.linalg.norm(edge2)
+    norm1 = jnp.linalg.vector_norm(edge1)
+    norm2 = jnp.linalg.vector_norm(edge2)
     e1 = edge1 / norm1
     e2 = edge2 / norm2
     lx = roadgraph.x - r0[0]

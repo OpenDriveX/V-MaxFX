@@ -247,7 +247,7 @@ def _get_direction_vector_from_sample(sdc_obs: datatypes.Observation, sample: ja
     # (n_rg_points)
     lane_mask = sdc_obs.roadgraph_static_points.ids == lane_id
     # (n_rg_points, n_sample)
-    distances = jnp.linalg.norm(sdc_obs.roadgraph_static_points.xy[:, None, :] - sample, axis=-1)
+    distances = jnp.linalg.vector_norm(sdc_obs.roadgraph_static_points.xy[:, None, :] - sample, axis=-1)
     distances = jnp.where(lane_mask[:, None], distances, jnp.inf)
     # (n_sample)
     closest_idxs = jnp.argmin(distances, axis=0)
@@ -298,7 +298,7 @@ def _n_sample_from_lane(
         sdc_obs.roadgraph_static_points.xy,
         jnp.inf,
     )
-    distances = jnp.linalg.norm(rg_xy, axis=1)
+    distances = jnp.linalg.vector_norm(rg_xy, axis=1)
     closest_rg_idx_from_sdc = operations.get_index(-distances)
 
     lane_rg_points = jnp.where(
@@ -390,7 +390,7 @@ def _find_closest_unique_lane_ids(sdc_obs: datatypes.Observation, topk: int = 10
         distances = jnp.where(sdc_obs.roadgraph_static_points.ids == lane_id, jnp.inf, distances)
         return distances, lane_id
 
-    init_distances = jnp.linalg.norm(rg_xy, axis=1)
+    init_distances = jnp.linalg.vector_norm(rg_xy, axis=1)
     init_distances = jnp.where(sdc_obs.roadgraph_static_points.ids == -1, jnp.inf, init_distances)
     lane_ids = jax.lax.scan(get_next_closest_lane_id, init_distances, length=topk)[1]
 

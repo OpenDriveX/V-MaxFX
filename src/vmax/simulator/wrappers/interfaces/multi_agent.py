@@ -133,7 +133,7 @@ class MultiAgentBraxWrapper(Wrapper):
             reward = self.reward(next_state, action)
 
             # TODO - use sdc idx (termination for SDC only)
-            termination = jax.tree_util.tree_map(lambda x: x[0], self.termination(next_state))
+            termination = jax.tree.map(lambda x: x[0], self.termination(next_state))
             truncation = self.truncation(next_state)
             done = jnp.logical_or(termination, truncation)
             flag = jnp.logical_not(termination)

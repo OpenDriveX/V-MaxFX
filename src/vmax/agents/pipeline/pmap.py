@@ -21,7 +21,6 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 
 from vmax import mode as _mode
 
@@ -66,10 +65,10 @@ def compile_data_parallel(
     if n_dev == 1 and jax.process_count() == 1:
 
         def _single_device_wrapper(*args):
-            squeezed = jax.tree_util.tree_map(lambda x: x[0], args)
+            squeezed = jax.tree.map(lambda x: x[0], args)
             with _bypass_collective_axis(axis_name):
                 out = fun(*squeezed)
-            return jax.tree_util.tree_map(lambda x: jnp.expand_dims(x, axis=0), out)
+            return jax.tree.map(lambda x: jnp.expand_dims(x, axis=0), out)
 
         functools.update_wrapper(_single_device_wrapper, fun)
         return _mode.mode_aware_jit(_single_device_wrapper, donate_argnums=donate_argnums)
@@ -87,7 +86,7 @@ def unpmap(v):
         A pytree where each leaf is the first replica.
 
     """
-    return jax.tree_util.tree_map(lambda x: x[0], v)
+    return jax.tree.map(lambda x: x[0], v)
 
 
 def flatten_tree(v):
@@ -100,13 +99,18 @@ def flatten_tree(v):
         A pytree with each array flattened.
 
     """
-    return jax.tree_util.tree_map(lambda x: x.flatten(), v)
+    return jax.tree.map(lambda x: x.flatten(), v)
 
 
 def bcast_local_devices(value, local_devices_to_use=1):
     """Broadcast a value to a subset of local devices using modern JAX sharding."""
     devices = jax.local_devices()[:local_devices_to_use]
-    mesh = jax.sharding.Mesh(np.array(devices), ("_bcast_dev",))
+    mesh = jax.make_mesh(
+        (len(devices),),
+        ("_bcast_dev",),
+        axis_types=(jax.sharding.AxisType.Auto,),
+        devices=devices,
+    )
     sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("_bcast_dev"))
 
     def _replicate_leaf(x):
@@ -139,8 +143,8 @@ def _fingerprint(x: Any) -> float:
         The computed fingerprint as a float.
 
     """
-    sums = jax.tree_util.tree_map(jnp.sum, x)
-    return jax.tree_util.tree_reduce(lambda x, y: x + y, sums)
+    sums = jax.tree.map(jnp.sum, x)
+    return jax.tree.reduce(lambda x, y: x + y, sums)
 
 
 def is_replicated(x: Any, axis_name: str) -> jax.Array:

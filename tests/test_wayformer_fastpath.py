@@ -70,7 +70,7 @@ def test_wayformer_fastpath_matches_reference_forward_and_gradients(fusion_type:
                 return jax.random.uniform(k_scale, leaf.shape, minval=0.1, maxval=0.9, dtype=leaf.dtype)
             return leaf
 
-        variables = jax.tree_util.tree_map_with_path(_nonzero_rezero, variables)
+        variables = jax.tree.map_with_path(_nonzero_rezero, variables)
 
         # capture_intermediates=True forces the reference Flax module path cleanly.
         def ref_loss(v):
@@ -151,7 +151,7 @@ def test_standalone_wayformer_attention_bf16_float32_input_parity():
                 return jax.random.uniform(k_scale, leaf.shape, minval=0.2, maxval=0.8, dtype=leaf.dtype)
             return leaf
 
-        variables = jax.tree_util.tree_map_with_path(_nonzero_rezero, variables)
+        variables = jax.tree.map_with_path(_nonzero_rezero, variables)
 
         with jax.default_matmul_precision("highest"):
             y_ref_f32, _ = attn.apply(variables, x_f32, mask, capture_intermediates=True)
@@ -229,7 +229,7 @@ def test_wayformer_reassociation_and_fallback_branches_parity(
     k_init, k_obs, k_scale = jax.random.split(jax.random.PRNGKey(19), 3)
     obs = jax.random.normal(k_obs, (4, obs_dim), dtype=jnp.float32)
     variables = enc.init(k_init, obs)
-    variables = jax.tree_util.tree_map_with_path(
+    variables = jax.tree.map_with_path(
         lambda path, leaf: (
             jax.random.uniform(k_scale, leaf.shape, minval=0.2, maxval=0.8, dtype=leaf.dtype)
             if any(getattr(p, "key", None) == "scale" for p in path)
@@ -241,3 +241,51 @@ def test_wayformer_reassociation_and_fallback_branches_parity(
         y_ref, _ = enc.apply(variables, obs, capture_intermediates=True)
         y_fast = enc.apply(variables, obs)
         assert float(jnp.max(jnp.abs(y_ref - y_fast))) < 1e-6
+
+
+@pytest.mark.parametrize("use_mask_q", [False, True])
+@pytest.mark.parametrize("use_mask_k", [False, True])
+def test_local_attention_layer_dot_product_attention_parity(use_mask_q: bool, use_mask_k: bool):
+    """LocalAttentionLayer using jax.nn.dot_product_attention matches reference einsum+softmax forward & grad."""
+    layer = attention_utils.LocalAttentionLayer(heads=4, head_features=8, dropout=0.0)
+    k1, k2, k3, k4 = jax.random.split(jax.random.PRNGKey(29), 4)
+    bs, nq, nk, k_nbr = 3, 6, 12, 5
+    x = jax.random.normal(k1, (bs, nq, 32), dtype=jnp.float32)
+    ctx = jax.random.normal(k2, (bs, nk, 32), dtype=jnp.float32)
+    index_pairs = jax.random.randint(k3, (bs, nq, k_nbr), 0, nk)
+    mask_k = (jnp.arange(nk)[None, :] < jnp.array([[0], [4], [12]])) if use_mask_k else None
+    mask_q = (jnp.arange(nq)[None, :] < jnp.array([[0], [3], [6]])) if use_mask_q else None
+
+    variables = layer.init(k4, x, ctx, index_pairs, mask_q=mask_q, mask_k=mask_k, deterministic=True)
+
+    def ref_apply(p, x_in):
+        q = (jnp.dot(x_in, p["Dense_0"]["kernel"]) + p["Dense_0"]["bias"]).reshape(bs, nq, 4, 8)
+        k = jnp.dot(ctx, p["Dense_1"]["kernel"])
+        v = jnp.dot(ctx, p["Dense_2"]["kernel"])
+        k = jnp.take_along_axis(k[:, :, None, :], index_pairs[:, :, :, None], axis=1).reshape(bs, nq, k_nbr, 4, 8)
+        v = jnp.take_along_axis(v[:, :, None, :], index_pairs[:, :, :, None], axis=1).reshape(bs, nq, k_nbr, 4, 8)
+        sim = jnp.einsum("b i h d, b i k h d -> b i k h", q, k) * jnp.asarray(8**-0.5, jnp.float32)
+        big_neg = jnp.finfo(jnp.float32).min
+        if mask_q is not None:
+            sim = jnp.where(mask_q[:, :, None, None], sim, big_neg)
+        if mask_k is not None:
+            mk = jnp.take_along_axis(mask_k[:, :, None], index_pairs[:, :, :], axis=1)
+            sim = jnp.where(mk[:, :, :, None], sim, big_neg)
+        attn = jax.nn.softmax(sim, axis=-2)
+        out = jnp.einsum("b i k h, b i k h d -> b i h d", attn, v).reshape(bs, nq, 32)
+        return jnp.dot(out, p["Dense_3"]["kernel"]) + p["Dense_3"]["bias"]
+
+    with vmax.compute_dtype("float32"), jax.default_matmul_precision("highest"):
+        y = layer.apply(variables, x, ctx, index_pairs, mask_q=mask_q, mask_k=mask_k, deterministic=True)
+        y_ref = ref_apply(variables["params"], x)
+        assert jnp.all(jnp.isfinite(y))
+        assert float(jnp.max(jnp.abs(y - y_ref))) < 1e-5
+
+        g = jax.grad(
+            lambda x_in: jnp.mean(
+                layer.apply(variables, x_in, ctx, index_pairs, mask_q=mask_q, mask_k=mask_k, deterministic=True) ** 2,
+            ),
+        )(x)
+        g_ref = jax.grad(lambda x_in: jnp.mean(ref_apply(variables["params"], x_in) ** 2))(x)
+        assert jnp.all(jnp.isfinite(g))
+        assert float(jnp.max(jnp.abs(g - g_ref))) < 1e-5

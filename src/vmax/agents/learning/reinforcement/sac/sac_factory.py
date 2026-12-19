@@ -221,10 +221,10 @@ def make_sgd_step(sac_network: SACNetworks, alpha: float, discount: float, tau: 
             optimizer_state=training_state.policy_optimizer_state,
         )
 
-        new_target_value_params = jax.tree_util.tree_map(
-            lambda x, y: x * (1 - tau) + y * tau,
-            training_state.params.target_value,
+        new_target_value_params = optax.incremental_update(
             value_params,
+            training_state.params.target_value,
+            tau,
         )
 
         sgd_metrics = {"policy_loss": policy_loss, "value_loss": value_loss}

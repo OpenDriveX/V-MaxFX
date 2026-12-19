@@ -231,7 +231,7 @@ def train(
     prefill_keys = jax.random.split(prefill_key, num_devices)
 
     rl_buffer_state = prefill_replay_buffer(next(data_generator), rl_buffer_state, prefill_keys)
-    jax.tree_util.tree_map(lambda x: x.block_until_ready(), rl_buffer_state)
+    jax.block_until_ready(rl_buffer_state)
 
     # Prefill replay buffer Imitation
     prefill_replay_buffer = pmap.compile_data_parallel(
@@ -251,7 +251,7 @@ def train(
     prefill_keys = jax.random.split(prefill_key, num_devices)
     imitation_buffer_state = prefill_replay_buffer(next(data_generator), imitation_buffer_state, prefill_keys)
 
-    jax.tree_util.tree_map(lambda x: x.block_until_ready(), imitation_buffer_state)
+    jax.block_until_ready(imitation_buffer_state)
     print("-> Prefilling replay buffer... Done.")
 
     time_training = perf_counter()
@@ -287,7 +287,7 @@ def train(
             buffer_state,
             iter_keys,
         )
-        jax.tree_util.tree_map(lambda x: x.block_until_ready(), training_metrics)
+        jax.block_until_ready(training_metrics)
 
         epoch_training_time = perf_counter() - t
 
@@ -321,7 +321,7 @@ def train(
         if do_evaluation and not iter % eval_freq:
             with _mode.compute_dtype("float32"):
                 eval_metrics = run_evaluation(eval_scenario, training_state)
-            jax.tree_util.tree_map(lambda x: x.block_until_ready(), eval_metrics)
+            jax.block_until_ready(eval_metrics)
             eval_metrics = pmap.flatten_tree(eval_metrics)
             eval_metrics = _metrics.collect(eval_metrics, "ep_len_mean")
             progress_fn(current_step, eval_metrics)

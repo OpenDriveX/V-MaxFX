@@ -28,13 +28,13 @@ def apply_random_masking(sdc_observation: datatypes.Observation, key: jax.Array)
     scale = 200.0  # Using 200 as the scaling factor
 
     # Update mask for objects: closer objects have higher probability to remain valid
-    obj_distance = jnp.linalg.norm(objects.xy[:, -1, :], axis=-1)
+    obj_distance = jnp.linalg.vector_norm(objects.xy[:, -1, :], axis=-1)
     obj_prob = jnp.exp(-obj_distance / scale)
     obj_random = jax.random.uniform(key_obj, shape=obj_prob.shape)
     new_obj_valid = objects.valid.at[:, -1].set(objects.valid[:, -1] & (obj_random < obj_prob))
 
     # Update mask for traffic lights: closer lights have higher probability to remain valid
-    tl_distance = jnp.linalg.norm(traffic_lights.xy[:, -1], axis=-1)
+    tl_distance = jnp.linalg.vector_norm(traffic_lights.xy[:, -1], axis=-1)
     tl_prob = jnp.exp(-tl_distance / scale)
     tl_random = jax.random.uniform(key_tl, shape=tl_prob.shape)
     new_tl_valid = traffic_lights.valid.at[:, -1].set(traffic_lights.valid[:, -1] & (tl_random < tl_prob))

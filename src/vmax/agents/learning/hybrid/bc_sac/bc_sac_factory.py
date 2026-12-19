@@ -233,10 +233,10 @@ def make_rl_sgd_step(bc_sac_network: BCSACNetworks, alpha: float, discount: floa
             optimizer_state=training_state.rl_policy_optimizer_state,
         )
 
-        new_target_value_params = jax.tree_util.tree_map(
-            lambda x, y: x * (1 - tau) + y * tau,
-            training_state.params.target_value,
+        new_target_value_params = optax.incremental_update(
             value_params,
+            training_state.params.target_value,
+            tau,
         )
 
         metrics = {"policy_loss": policy_loss, "value_loss": value_loss}

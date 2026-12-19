@@ -433,7 +433,7 @@ def generate_offset_path(target_path: jax.Array, offset: float = 1.0):
         path_directions,
     )
 
-    path_directions /= jnp.linalg.norm(path_directions, axis=1)[:, None]
+    path_directions /= jnp.linalg.vector_norm(path_directions, axis=1)[:, None]
 
     rot_matrix = jnp.array([[0, 1], [-1, 0]])
 

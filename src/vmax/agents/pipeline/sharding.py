@@ -13,8 +13,7 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 import jax
-import numpy as np
-from jax.sharding import Mesh, NamedSharding
+from jax.sharding import AxisType, Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
 from vmax import mode as _mode
@@ -23,7 +22,7 @@ from vmax import mode as _mode
 def make_data_parallel_mesh(axis_name: str = "batch", devices: list | None = None) -> Mesh:
     """Create a 1D data-parallel device mesh over available local accelerators."""
     devs = list(jax.local_devices() if devices is None else devices)
-    return Mesh(np.array(devs), (axis_name,))
+    return jax.make_mesh((len(devs),), (axis_name,), axis_types=(AxisType.Auto,), devices=devs)
 
 
 def shard_batch(tree: Any, mesh: Mesh, axis_name: str = "batch") -> Any:

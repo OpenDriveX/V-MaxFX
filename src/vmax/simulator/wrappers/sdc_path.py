@@ -83,7 +83,7 @@ def get_sdc_lane(
     mask_lane = jnp.logical_and(mask_lane, jnp.abs(roadgraph_yaw - sdc_yaw) < 0.1)
 
     centerlane_xy = jnp.where(mask_lane[:, None], roadgraph_xy, jnp.inf)
-    centerlane_dist = jnp.linalg.norm(centerlane_xy - sdc_xy, axis=-1)
+    centerlane_dist = jnp.linalg.vector_norm(centerlane_xy - sdc_xy, axis=-1)
     closest_idx_centerlane = jnp.argmin(centerlane_dist)
 
     closest_id_centerlane = roadgraph_ids[closest_idx_centerlane]
@@ -93,7 +93,7 @@ def get_sdc_lane(
     def cond_fun(carry):
         i = carry
         in_bounds = i < num_points
-        diff = jnp.linalg.norm(roadgraph_xy[i] - roadgraph_xy[i - 1])
+        diff = jnp.linalg.vector_norm(roadgraph_xy[i] - roadgraph_xy[i - 1])
         same_lane = jnp.logical_and(roadgraph_ids[i] == closest_id_centerlane, diff < 1.001)
 
         return jnp.logical_and(in_bounds, same_lane)
@@ -136,7 +136,7 @@ def get_next_lane(
     masked_xy = jnp.where(mask[:, None], lanes_xy, jnp.inf)
 
     # Get the index of the lane center points that are the same as the lane center
-    dist = jnp.round(jnp.linalg.norm(masked_xy - previous_lane_point, axis=-1), decimals=4)
+    dist = jnp.round(jnp.linalg.vector_norm(masked_xy - previous_lane_point, axis=-1), decimals=4)
     all_idx = jnp.argwhere(dist == 0, size=3, fill_value=-1)[:, 0]
 
     # Add an offset of 4 to get the next point
@@ -144,7 +144,7 @@ def get_next_lane(
     next_point_idx = jnp.where(next_point_idx >= roadgraph.ids.shape[0], -1, next_point_idx)
 
     # Get the closest point to the sdc trajectory in the next lane
-    dist_sdc_traj = jnp.linalg.norm(masked_xy[next_point_idx] - sdc_trajectory[-1], axis=-1)
+    dist_sdc_traj = jnp.linalg.vector_norm(masked_xy[next_point_idx] - sdc_trajectory[-1], axis=-1)
     closest_idx_sdc_traj = all_idx[jnp.argmin(dist_sdc_traj)]
     closest_id_sdc_traj = roadgraph.ids[closest_idx_sdc_traj]
 
@@ -258,7 +258,7 @@ def add_sdc_path_to_simulator_state(state: datatypes.SimulatorState) -> datatype
     # (1, 300)
     valid = valids[None, :].astype(jnp.bool_)
     # (299)
-    arc_length = jnp.cumsum(jnp.linalg.norm(path_target[1:] - path_target[:-1], axis=1))
+    arc_length = jnp.cumsum(jnp.linalg.vector_norm(path_target[1:] - path_target[:-1], axis=1))
     # (1, 300)
     arc_length = jnp.concatenate([jnp.array([0]), arc_length])[None, :]
     # (1, 1)

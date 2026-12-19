@@ -86,12 +86,13 @@ def generate_unroll(observation: jax.Array, time_horizon: float = 4.0):
     # Red light handling
     # There was a major bug here for cases with red ligh but no cars
 
-    is_red_light_dangerous = (red_light_status == 1) & ~((lead_dist < jnp.linalg.norm(red_light_xy)) & is_colliding)
-    lead_dist = jnp.where(is_red_light_dangerous, jnp.linalg.norm(red_light_xy), lead_dist)
+    red_light_dist = jnp.linalg.vector_norm(red_light_xy)
+    is_red_light_dangerous = (red_light_status == 1) & ~((lead_dist < red_light_dist) & is_colliding)
+    lead_dist = jnp.where(is_red_light_dangerous, red_light_dist, lead_dist)
     is_colliding = is_colliding + is_red_light_dangerous
 
     lead_velocity = other_agents_vel_xy[leading_vehicle_idx]
-    lead_speed = jnp.linalg.norm(lead_velocity) * (1 - is_red_light_dangerous)
+    lead_speed = jnp.linalg.vector_norm(lead_velocity) * (1 - is_red_light_dangerous)
 
     s_star = _MIN_SPACING + jnp.maximum(
         0,
@@ -216,7 +217,7 @@ def identify_leading_agent(
 
     is_colliding = leading_vehicle_indices[leading_vehicle_idx] != jnp.inf
 
-    arc_lengths = jnp.linalg.norm(target[1:] - target[:-1], axis=-1)
+    arc_lengths = jnp.linalg.vector_norm(target[1:] - target[:-1], axis=-1)
     cumulative_arc_lenghts = jnp.concatenate([jnp.zeros(2), jnp.cumsum(arc_lengths)])
 
     lead_distance = cumulative_arc_lenghts[first_collision_points[leading_vehicle_idx]]
@@ -260,12 +261,12 @@ def generate_smooth_trajectory(
         target_directions,
     )
 
-    target_direction_idx = jnp.argmin(jnp.linalg.norm(target_directions, axis=1))
+    target_direction_idx = jnp.argmin(jnp.linalg.vector_norm(target_directions, axis=1))
     target_direction = target_directions[target_direction_idx]
 
-    target_direction /= jnp.linalg.norm(target_direction)
+    target_direction /= jnp.linalg.vector_norm(target_direction)
     vel_direction = jnp.hstack([vel_x, vel_y])
-    vel_direction /= jnp.linalg.norm(vel_direction)
+    vel_direction /= jnp.linalg.vector_norm(vel_direction)
 
     alignment = jnp.dot(target_direction, vel_direction)
     alignment_scaling = 1 - alignment_factor * alignment
@@ -282,7 +283,7 @@ def generate_smooth_trajectory(
         delta_theta + 2 * jnp.pi,
         delta_theta,
     )
-    delta_s = jnp.linalg.norm(delta_pos[1:], axis=1)
+    delta_s = jnp.linalg.vector_norm(delta_pos[1:], axis=1)
 
     curvature = jnp.abs(delta_theta / delta_s)
 
@@ -299,7 +300,7 @@ def generate_smooth_trajectory(
     # Find the blending point on the target path
     path_distances = jnp.zeros(target.shape[0])
     path_distances = path_distances.at[1:].set(
-        jnp.cumsum(jnp.linalg.norm(target[1:] - target[:-1], axis=1)),
+        jnp.cumsum(jnp.linalg.vector_norm(target[1:] - target[:-1], axis=1)),
     )
     blending_index = jnp.searchsorted(path_distances, d_merge)
     blending_point = target[blending_index]
@@ -350,7 +351,7 @@ def interpolate_path(path, speed, timestamps):
     """Interpolate a trajectory along a smooth path based on the given speed and timestamps."""
     arc_lengths = jnp.zeros(path.shape[0])
     arc_lengths = arc_lengths.at[1:].set(
-        jnp.cumsum(jnp.linalg.norm(path[1:] - path[:-1], axis=1)),
+        jnp.cumsum(jnp.linalg.vector_norm(path[1:] - path[:-1], axis=1)),
     )
 
     desired_distances = speed * timestamps
