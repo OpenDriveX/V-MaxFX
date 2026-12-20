@@ -68,7 +68,7 @@ where = ["src"]
 include = ["vmax*"]
 
 [tool.setuptools.package-data]
-vmax = ["config/**/*.yaml"]
+vmax = ["py.typed", "config/**/*.yaml"]
 
 [tool.pytest.ini_options]
 python_files = ["*_test.py", "test_*.py"]
