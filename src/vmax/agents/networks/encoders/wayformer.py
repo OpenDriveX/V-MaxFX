@@ -39,6 +39,14 @@ def _ff_apply(x: jax.Array, params: dict, dtype: jnp.dtype) -> jax.Array:
     return _dense_apply(x, params["Dense_1"], dtype)
 
 
+def _use_mvo_reassoc(n_k: int, d_ctx: int, num_latents: int, heads: int, head_features: int, d_out: int) -> bool:
+    """Return True when ((attn @ ctx) @ (W_v @ W_o)) strictly cuts FLOPs and eliminates V materialization."""
+    dim = heads * head_features
+    old_flops = (n_k * d_ctx + num_latents * n_k + num_latents * d_out) * dim
+    new_flops = (n_k + d_out) * num_latents * heads * d_ctx
+    return new_flops < old_flops
+
+
 def _cross_attn_unbatched_q(
     latents: jax.Array,
     ctx: jax.Array,
@@ -48,10 +56,11 @@ def _cross_attn_unbatched_q(
     head_features: int,
     dtype: jnp.dtype,
 ) -> jax.Array:
-    """Cross-attention with unbatched latent Q and optimal K/Q reassociation without concat copies."""
+    """Cross-attention with unbatched latent Q and optimal K/Q and V/O algebraic reassociation."""
     bs, n_k, d_ctx = ctx.shape[0], ctx.shape[1], ctx.shape[2]
     num_latents = latents.shape[0]
     dim = heads * head_features
+    d_out = params["Dense_3"]["kernel"].shape[-1]
     scale = jnp.asarray(head_features**-0.5, dtype)
 
     latents = latents.astype(dtype)
@@ -76,6 +85,26 @@ def _cross_attn_unbatched_q(
     if mask_k is not None:
         sim = jnp.where(mask_k[:, None, None, :], sim, jnp.finfo(jnp.float32).min)
     attn = nn.softmax(sim, axis=-1).astype(dtype)
+
+    # Exact algebraic reassociation: (attn @ (ctx @ W_v)) @ W_o == (attn @ ctx) @ (W_v @ W_o).
+    # Eliminates materializing and transposing (B, n_k, H*D_h) V when n_k is large (e.g. rg=200, early=280).
+    if _use_mvo_reassoc(n_k, d_ctx, num_latents, heads, head_features, d_out):
+        w_o = params["Dense_3"]["kernel"].astype(dtype).reshape(heads, head_features, d_out)
+        m_vo = jnp.einsum("d h c, h c o -> h d o", w_v.reshape(d_ctx, heads, head_features), w_o).reshape(
+            heads * d_ctx,
+            d_out,
+        )
+        agg = jax.lax.batch_matmul(attn.reshape(bs, heads * num_latents, n_k), ctx).reshape(
+            bs,
+            heads,
+            num_latents,
+            d_ctx,
+        )
+        y = jnp.dot(jnp.swapaxes(agg, 1, 2).reshape(bs, num_latents, heads * d_ctx), m_vo)
+        if "bias" in params["Dense_3"]:
+            y = y + params["Dense_3"]["bias"].astype(dtype)
+        return y
+
     v = jnp.dot(ctx, w_v).reshape(bs, n_k, heads, head_features)
     out = jnp.einsum("b h i j, b j h d -> b i h d", attn, v).reshape(bs, num_latents, dim)
     return _dense_apply(out, params["Dense_3"], dtype)
@@ -88,15 +117,25 @@ def _self_attn_direct(
     head_features: int,
     dtype: jnp.dtype,
 ) -> jax.Array:
-    """Self-attention with direct contiguous Q/K/V GEMMs (no QKV concat/slice copies)."""
+    """Self-attention with fused FP32 QKV GEMM (0-ULP) and separate BF16 GEMMs."""
     bs, seq_len = x.shape[0], x.shape[1]
     dim = heads * head_features
     scale = jnp.asarray(head_features**-0.5, dtype)
 
     x = x.astype(dtype)
-    q = jnp.dot(x, params["Dense_0"]["kernel"].astype(dtype)).reshape(bs, seq_len, heads, head_features) * scale
-    k = jnp.dot(x, params["Dense_1"]["kernel"].astype(dtype)).reshape(bs, seq_len, heads, head_features)
-    v = jnp.dot(x, params["Dense_2"]["kernel"].astype(dtype)).reshape(bs, seq_len, heads, head_features)
+    if dtype == jnp.float32:
+        wqkv = jnp.concatenate(
+            [params["Dense_0"]["kernel"], params["Dense_1"]["kernel"], params["Dense_2"]["kernel"]],
+            axis=-1,
+        ).astype(dtype)
+        q, k, v = jnp.split(jnp.dot(x, wqkv), 3, axis=-1)
+        q = q.reshape(bs, seq_len, heads, head_features) * scale
+        k = k.reshape(bs, seq_len, heads, head_features)
+        v = v.reshape(bs, seq_len, heads, head_features)
+    else:
+        q = jnp.dot(x, params["Dense_0"]["kernel"].astype(dtype)).reshape(bs, seq_len, heads, head_features) * scale
+        k = jnp.dot(x, params["Dense_1"]["kernel"].astype(dtype)).reshape(bs, seq_len, heads, head_features)
+        v = jnp.dot(x, params["Dense_2"]["kernel"].astype(dtype)).reshape(bs, seq_len, heads, head_features)
 
     sim = jnp.einsum("b i h d, b j h d -> b h i j", q, k).astype(jnp.float32)
     attn = nn.softmax(sim, axis=-1).astype(dtype)
@@ -169,30 +208,41 @@ def _batched_self_attn(
     dim = heads * head_features
     scale = jnp.asarray(head_features**-0.5, dtype)
     x = x.astype(dtype)
-    q = (
-        jax.lax.dot_general(x, params["Dense_0"]["kernel"].astype(dtype), (((3,), (1,)), ((0,), (0,)))).reshape(
+    if dtype == jnp.float32:
+        wqkv = jnp.concatenate(
+            [params["Dense_0"]["kernel"], params["Dense_1"]["kernel"], params["Dense_2"]["kernel"]],
+            axis=-1,
+        ).astype(dtype)
+        qkv = jax.lax.dot_general(x, wqkv, (((3,), (1,)), ((0,), (0,))))
+        q, k, v = jnp.split(qkv, 3, axis=-1)
+        q = q.reshape(num_mod, bs, seq_len, heads, head_features) * scale
+        k = k.reshape(num_mod, bs, seq_len, heads, head_features)
+        v = v.reshape(num_mod, bs, seq_len, heads, head_features)
+    else:
+        q = (
+            jax.lax.dot_general(x, params["Dense_0"]["kernel"].astype(dtype), (((3,), (1,)), ((0,), (0,)))).reshape(
+                num_mod,
+                bs,
+                seq_len,
+                heads,
+                head_features,
+            )
+            * scale
+        )
+        k = jax.lax.dot_general(x, params["Dense_1"]["kernel"].astype(dtype), (((3,), (1,)), ((0,), (0,)))).reshape(
             num_mod,
             bs,
             seq_len,
             heads,
             head_features,
         )
-        * scale
-    )
-    k = jax.lax.dot_general(x, params["Dense_1"]["kernel"].astype(dtype), (((3,), (1,)), ((0,), (0,)))).reshape(
-        num_mod,
-        bs,
-        seq_len,
-        heads,
-        head_features,
-    )
-    v = jax.lax.dot_general(x, params["Dense_2"]["kernel"].astype(dtype), (((3,), (1,)), ((0,), (0,)))).reshape(
-        num_mod,
-        bs,
-        seq_len,
-        heads,
-        head_features,
-    )
+        v = jax.lax.dot_general(x, params["Dense_2"]["kernel"].astype(dtype), (((3,), (1,)), ((0,), (0,)))).reshape(
+            num_mod,
+            bs,
+            seq_len,
+            heads,
+            head_features,
+        )
     sim = jnp.einsum("m b i h d, m b j h d -> m b h i j", q, k).astype(jnp.float32)
     attn = nn.softmax(sim, axis=-1).astype(dtype)
     ao = jnp.einsum("m b h i j, m b j h d -> m b i h d", attn, v).reshape(num_mod, bs, seq_len, dim)
@@ -208,10 +258,11 @@ def _run_batched_modality_attentions(
     head_features: int,
     dtype: jnp.dtype,
 ) -> jax.Array:
-    """Batch latent Q/K reassociation, output projections, and FF/self-attn blocks across all 5 modalities."""
+    """Batch latent Q/K reassociation, V/O reassociation, output projections, and FF/self-attn blocks."""
     bs = encs[0].shape[0]
     d_ctx = encs[0].reshape(bs, encs[0].shape[1], -1).shape[-1]
     dim = heads * head_features
+    d_out = mod_params[0]["attn_0"]["Dense_3"]["kernel"].shape[-1]
     scale = jnp.asarray(head_features**-0.5, dtype)
     num_mod = len(mod_params)
 
@@ -237,7 +288,9 @@ def _run_batched_modality_attentions(
         else None
     )
 
-    attn_raw_outs = []
+    projected_outs: dict[int, jax.Array] = {}
+    std_indices: list[int] = []
+    std_raw_outs: list[jax.Array] = []
     for m_idx, (enc, m) in enumerate(zip(encs, masks, strict=True)):
         ctx = enc.reshape(bs, enc.shape[1], -1).astype(dtype)
         n_k = ctx.shape[1]
@@ -252,13 +305,36 @@ def _run_batched_modality_attentions(
         if m is not None:
             sim = jnp.where(m[:, None, None, :], sim, jnp.finfo(jnp.float32).min)
         attn = nn.softmax(sim, axis=-1).astype(dtype)
-        v = jnp.dot(ctx, wv_stack[m_idx]).reshape(bs, n_k, heads, head_features)
-        attn_raw_outs.append(jnp.einsum("b h i j, b j h d -> b i h d", attn, v).reshape(bs, num_latents, dim))
 
-    # Single batched Dense_3 output projection + FF + self-attn via direct dot_general.
-    attn_raw_stack = jnp.stack(attn_raw_outs, axis=0)  # [5, B, L, dim]
-    out_proj_params = _stack_param_trees([p["attn_0"]["Dense_3"] for p in mod_params])
-    cross_stack = _batched_dense(attn_raw_stack, out_proj_params, dtype)
+        if _use_mvo_reassoc(n_k, d_ctx, num_latents, heads, head_features, d_out):
+            d3 = mod_params[m_idx]["attn_0"]["Dense_3"]
+            w_o = d3["kernel"].astype(dtype).reshape(heads, head_features, d_out)
+            m_vo = jnp.einsum("d h c, h c o -> h d o", wv_stack[m_idx].reshape(d_ctx, heads, head_features), w_o)
+            agg = jax.lax.batch_matmul(attn.reshape(bs, heads * num_latents, n_k), ctx).reshape(
+                bs,
+                heads,
+                num_latents,
+                d_ctx,
+            )
+            y = jnp.dot(
+                jnp.swapaxes(agg, 1, 2).reshape(bs, num_latents, heads * d_ctx),
+                m_vo.reshape(heads * d_ctx, d_out),
+            )
+            if "bias" in d3:
+                y = y + d3["bias"].astype(dtype)
+            projected_outs[m_idx] = y
+        else:
+            v = jnp.dot(ctx, wv_stack[m_idx]).reshape(bs, n_k, heads, head_features)
+            std_indices.append(m_idx)
+            std_raw_outs.append(jnp.einsum("b h i j, b j h d -> b i h d", attn, v).reshape(bs, num_latents, dim))
+
+    if std_indices:
+        std_out_params = _stack_param_trees([mod_params[i]["attn_0"]["Dense_3"] for i in std_indices])
+        std_proj = _batched_dense(jnp.stack(std_raw_outs, axis=0), std_out_params, dtype)
+        for pos, m_idx in enumerate(std_indices):
+            projected_outs[m_idx] = std_proj[pos]
+
+    cross_stack = jnp.stack([projected_outs[i] for i in range(num_mod)], axis=0)  # [5, B, L, D]
 
     rz0 = jnp.stack([p["rezero_0"]["scale"].astype(dtype) for p in mod_params], axis=0)  # [5, 1]
     lat_b = lat_stack[:, None, :, :] + rz0[:, None, None, :] * cross_stack  # [5, B, L, D]

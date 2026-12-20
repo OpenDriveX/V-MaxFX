@@ -58,17 +58,14 @@ def get_id_red_for_sdc(sdc_obs: datatypes.Observation) -> jax.Array:
     return jnp.where(jnp.sum(mask_traffic_lights_ids) == 0, -1, tf)
 
 
-def get_closest_rg_id_on_selected_path(
-    state: datatypes.SimulatorState,
+def _closest_rg_id_on_path_arrays(
+    path_x: jax.Array,
+    path_y: jax.Array,
+    path_valid: jax.Array,
+    path_ids: jax.Array,
     reference_point: jax.Array,
-    idx_selected_path: int,
 ) -> jax.Array:
-    """Return the closest roadgraph point identifier on the selected path to a reference point."""
-    path_x = state.sdc_paths.x[idx_selected_path]
-    path_y = state.sdc_paths.y[idx_selected_path]
-    path_valid = state.sdc_paths.valid[idx_selected_path]
-    path_ids = state.sdc_paths.ids[idx_selected_path]
-
+    """Return the closest roadgraph point identifier on pre-indexed path arrays."""
     if _mode.is_math_exact():
         # Continuous projection onto consecutive valid path segments.
         p0x, p0y = path_x[:-1], path_y[:-1]
@@ -110,6 +107,19 @@ def get_closest_rg_id_on_selected_path(
     return closest_rg_id.flatten()
 
 
+def get_closest_rg_id_on_selected_path(
+    state: datatypes.SimulatorState,
+    reference_point: jax.Array,
+    idx_selected_path: int,
+) -> jax.Array:
+    """Return the closest roadgraph point identifier on the selected path to a reference point."""
+    path_x = state.sdc_paths.x[idx_selected_path]
+    path_y = state.sdc_paths.y[idx_selected_path]
+    path_valid = state.sdc_paths.valid[idx_selected_path]
+    path_ids = state.sdc_paths.ids[idx_selected_path]
+    return _closest_rg_id_on_path_arrays(path_x, path_y, path_valid, path_ids, reference_point)
+
+
 def _closed_line_time_t(state: datatypes.SimulatorState) -> jax.Array:
     """Get IDs of lanes with a current red traffic light at the current time step."""
     time_step = state.timestep
@@ -143,12 +153,17 @@ def _get_current_and_last_lane_id(
     sdc_idx: int,
     idx_selected_path: int,
 ) -> tuple[jax.Array, jax.Array]:
-    """Retrieve the current and previous lane identifiers for the ego vehicle."""
+    """Retrieve the current and previous lane identifiers for the ego vehicle in one path slice."""
     sdc_xy_t = _get_front_position_sdc(state.sim_trajectory, sdc_idx, state.timestep)
     sdc_xy_t_minus_1 = _get_front_position_sdc(state.sim_trajectory, sdc_idx, state.timestep - 1)
 
-    last_rg_id = get_closest_rg_id_on_selected_path(state, sdc_xy_t_minus_1, idx_selected_path)
-    current_rg_id = get_closest_rg_id_on_selected_path(state, sdc_xy_t, idx_selected_path)
+    path_x = state.sdc_paths.x[idx_selected_path]
+    path_y = state.sdc_paths.y[idx_selected_path]
+    path_valid = state.sdc_paths.valid[idx_selected_path]
+    path_ids = state.sdc_paths.ids[idx_selected_path]
+
+    last_rg_id = _closest_rg_id_on_path_arrays(path_x, path_y, path_valid, path_ids, sdc_xy_t_minus_1)
+    current_rg_id = _closest_rg_id_on_path_arrays(path_x, path_y, path_valid, path_ids, sdc_xy_t)
 
     return last_rg_id, current_rg_id
 

@@ -52,23 +52,50 @@ class AtFaultCollisionMetric(abstract_metric.AbstractMetric):
         self,
         simulator_state: datatypes.SimulatorState,
         ego_on_multiple_lanes: jax.Array | None = None,
+        *,
+        precomputed_overlaps: jax.Array | None = None,
+        cur_fields: tuple[jax.Array, ...] | None = None,
     ) -> abstract_metric.MetricResult:
-        """Compute at-fault collision, optionally reusing precomputed ``ego_on_multiple_lanes``."""
-        current_object_state = datatypes.dynamic_slice(
-            simulator_state.sim_trajectory,
-            simulator_state.timestep,
-            1,
-            -1,
-        )
-
+        """Compute at-fault collision, optionally reusing precomputed lane flag and OBB overlaps."""
         sdc_index = operations.get_index(simulator_state.object_metadata.is_sdc)
-        traj_5dof = current_object_state.stack_fields(["x", "y", "length", "width", "yaw"])[..., 0, :]
+        if cur_fields is not None:
+            cur_x, cur_y, cur_vx, cur_vy, cur_l, cur_w, cur_yaw, valid = cur_fields
+            traj_5dof = jnp.stack([cur_x, cur_y, cur_l, cur_w, cur_yaw], axis=-1)
+            positions = jnp.stack([cur_x, cur_y], axis=-1)
+            ego_yaw = cur_yaw[sdc_index]
+            ego_length = cur_l[sdc_index]
+            ego_width = cur_w[sdc_index]
+            stopped_all = (cur_vx * cur_vx + cur_vy * cur_vy) < (5e-2 * 5e-2)
+        else:
+            current_object_state = datatypes.dynamic_slice(
+                simulator_state.sim_trajectory,
+                simulator_state.timestep,
+                1,
+                -1,
+            )
+            traj_5dof = current_object_state.stack_fields(["x", "y", "length", "width", "yaw"])[..., 0, :]
+            positions = current_object_state.xy[:, 0, :]
+            ego_yaw = current_object_state.yaw[sdc_index, 0]
+            ego_length = current_object_state.length[sdc_index, 0]
+            ego_width = current_object_state.width[sdc_index, 0]
+            valid = current_object_state.valid[..., 0]
+            stopped_all = self._is_vehicle_stopped(current_object_state)
 
-        collisions, valid = self._collides_with_ego(current_object_state, sdc_index, traj_5dof=traj_5dof)
-        rear_collisions, front_collisions, lateral_collisions = self._classify_collision(
-            current_object_state,
+        not_self = jnp.arange(traj_5dof.shape[0]) != sdc_index
+        if precomputed_overlaps is not None:
+            collisions = precomputed_overlaps & not_self & valid
+        else:
+            ego_5dof = traj_5dof[sdc_index]
+            collisions = geometry.compute_one_to_all_overlaps(ego_5dof, traj_5dof) & not_self & valid
+
+        rear_collisions, front_collisions, lateral_collisions = self._classify_collision_arrays(
+            positions,
+            ego_yaw,
+            ego_length,
+            ego_width,
             sdc_index,
-            traj_5dof=traj_5dof,
+            traj_5dof,
+            not_self,
         )
 
         obj_types = simulator_state.object_metadata.object_types
@@ -79,9 +106,8 @@ class AtFaultCollisionMetric(abstract_metric.AbstractMetric):
         front_collisions = front_collisions & collisions
         lateral_collisions = lateral_collisions & collisions
 
-        stopped = self._is_vehicle_stopped(current_object_state)
-        ego_stopped = stopped[sdc_index]
-        stopped = stopped & collisions
+        ego_stopped = stopped_all[sdc_index]
+        stopped = stopped_all & collisions
 
         if ego_on_multiple_lanes is None:
             ego_on_multiple_lanes = on_multiple_lanes.is_ego_on_multiple_lanes(simulator_state)
@@ -89,14 +115,48 @@ class AtFaultCollisionMetric(abstract_metric.AbstractMetric):
         at_fault = is_vru + stopped + (~ego_stopped) * (front_collisions + lateral_collisions * ego_on_multiple_lanes)
 
         if _mode.is_math_exact():
-            not_self = jnp.arange(at_fault.shape[0]) != sdc_index
             value = jnp.sum(jnp.where(not_self, at_fault, 0).astype(jnp.float32))
         else:
             # Preserve exact upstream slice [1:] in algo_exact.
             value = jnp.sum((at_fault[1:]).astype(jnp.float32))
-        valid = jnp.ones_like(value, dtype=bool)
+        valid_out = jnp.ones_like(value, dtype=bool)
 
-        return abstract_metric.MetricResult.create_and_validate(value, valid)
+        return abstract_metric.MetricResult.create_and_validate(value, valid_out)
+
+    def _classify_collision_arrays(
+        self,
+        positions: jax.Array,
+        ego_yaw: jax.Array,
+        ego_length: jax.Array,
+        ego_width: jax.Array,
+        sdc_index: int | jax.Array,
+        traj_5dof: jax.Array,
+        not_self: jax.Array,
+    ):
+        """Classify collisions as rear, front, or lateral from pre-sliced current-step arrays."""
+        ego_direction = jnp.array([jnp.cos(ego_yaw), jnp.sin(ego_yaw)])
+
+        # Rear collisions, nuPlan definition is behind axle (~0.8 of car length)
+        ego_rear_axle = positions[sdc_index] - (ego_length * 0.4) * ego_direction
+        rear_collisions = utils.is_agent_behind(ego_rear_axle, ego_yaw, positions)
+
+        # Front collisions, nuPlan definition using ego's front bumper (length = 0)
+        ego_front_bumper = positions[sdc_index] + (ego_length * 0.5) * ego_direction
+        bumper_5dof = jnp.array([ego_front_bumper[0], ego_front_bumper[1], 0.0, ego_width, ego_yaw])
+
+        if _mode.is_math_exact():
+            # Rotation-invariant exact line-segment vs OBB intersection.
+            front_collisions = (
+                geometry.compute_one_to_all_overlaps(bumper_5dof, traj_5dof, allow_degenerate=True) & not_self
+            )
+        else:
+            # Exact O(N) replica of upstream corner-projection SAT on zero-length bumper.
+            front_collisions = _upstream_corner_overlap_one_to_all(bumper_5dof, traj_5dof) & not_self
+
+        # Lateral collisions = remaining
+        lateral_collisions = ~(rear_collisions + front_collisions)
+
+        return rear_collisions, front_collisions, lateral_collisions
 
     def _collides_with_ego(
         self,

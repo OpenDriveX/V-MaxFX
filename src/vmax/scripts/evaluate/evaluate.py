@@ -241,11 +241,17 @@ def run_evaluation(
             render_pov=render_pov,
         )
     else:
-        # Pass unwrapped step_fn/reset into the single outer mode-aware JIT
-        # so XLA can inline and fuse across reset, cond_fn, and while_loop body.
-        _run_scenario = partial(utils.run_scenario_jit, step_fn=step_fn, reset_fn=env.reset)
-        _run_scenario = jax.vmap(_run_scenario)
-        _run_scenario = _mode.mode_aware_jit(_run_scenario)
+        # Use in-place batched evaluation loop for standard VmapWrapper + pipeline
+        # step functions (avoids vmap(while_loop) full sim_trajectory copies),
+        # falling back transparently to vmap(run_scenario_jit) for custom callables.
+        if utils.can_run_scenarios_batched(env, step_fn):
+            _run_scenario = _mode.mode_aware_jit(
+                partial(utils.run_scenarios_batched, env=env, step_fn=step_fn),
+            )
+        else:
+            _run_scenario = partial(utils.run_scenario_jit, step_fn=step_fn, reset_fn=env.reset)
+            _run_scenario = jax.vmap(_run_scenario)
+            _run_scenario = _mode.mode_aware_jit(_run_scenario)
 
     total_scenarios = 0
 

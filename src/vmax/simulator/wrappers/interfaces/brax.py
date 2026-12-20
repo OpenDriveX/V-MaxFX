@@ -255,23 +255,31 @@ class AutoResetWrapper(Wrapper):
 
         next_env_transition = self.env.step(env_transition, action)
 
-        def where_done(x, y):
-            done = next_env_transition.done
-            if done.shape:
-                done = jnp.reshape(done, [x.shape[0]] + [1] * (len(x.shape) - 1))
-
-            return jnp.where(done, x, y)
-
+        done = next_env_transition.done
         scenario_id = self._increment_scenario_id(next_env_transition, self._total_scenarios)
-
-        next_buf_state, next_buf_obs = operations.dynamic_index(
-            (self._scenario_buffer.state, self._scenario_buffer.observation),
-            scenario_id,
-            keepdims=False,
-        )
-        updated_state = jax.tree.map(where_done, next_buf_state, next_env_transition.state)
-        updated_obs = jax.tree.map(where_done, next_buf_obs, next_env_transition.observation)
         next_env_transition.info["scenario_id"] = scenario_id
+
+        def _do_reset(_):
+            def where_done(x, y):
+                d = jnp.reshape(done, [x.shape[0]] + [1] * (len(x.shape) - 1)) if done.shape else done
+                return jnp.where(d, x, y)
+
+            next_buf_state, next_buf_obs = operations.dynamic_index(
+                (self._scenario_buffer.state, self._scenario_buffer.observation),
+                scenario_id,
+                keepdims=False,
+            )
+            return (
+                jax.tree.map(where_done, next_buf_state, next_env_transition.state),
+                jax.tree.map(where_done, next_buf_obs, next_env_transition.observation),
+            )
+
+        updated_state, updated_obs = jax.lax.cond(
+            jnp.any(done),
+            _do_reset,
+            lambda _: (next_env_transition.state, next_env_transition.observation),
+            None,
+        )
 
         return next_env_transition.replace(
             state=updated_state,

@@ -11,6 +11,7 @@ from waymax import datatypes
 from waymax import env as waymax_env
 from waymax.metrics import abstract_metric
 from waymax.metrics import metric_factory as _wm_metric_factory
+from waymax.metrics import overlap as _wm_overlap_metrics
 from waymax.metrics import roadgraph as _wm_rg_metrics
 from waymax.metrics import route as _wm_route_metrics
 from waymax.utils import geometry
@@ -70,6 +71,7 @@ _SHARED_VMAX_CLASSES = {
     "at_fault_collision": AtFaultCollisionMetric,
     "driving_direction_compliance": DrivingDirectionComplianceMetric,
     "comfort": ComfortMetric,
+    "ttc": TimeToCollisionMetric,
 }
 
 
@@ -107,11 +109,92 @@ def _partition_shared_metrics(
     return shared_objs, other_names
 
 
+def _eval_shared_kinematic_metrics(
+    state: datatypes.SimulatorState,
+    shared_objs: dict[str, abstract_metric.AbstractMetric],
+    sdc_index: jax.Array,
+    *,
+    fuse_overlap: bool,
+    ego_on_ml: jax.Array | None,
+) -> dict[str, abstract_metric.MetricResult]:
+    """Compute overlap, at_fault_collision, and ttc sharing current-step slice, trig, and SAT."""
+    out: dict[str, abstract_metric.MetricResult] = {}
+    need_afc = "at_fault_collision" in shared_objs
+    need_ttc = "ttc" in shared_objs
+    if not (fuse_overlap or need_afc or need_ttc):
+        return out
+
+    sim_t = state.sim_trajectory
+    cur_x, cur_y, cur_vx, cur_vy, cur_l, cur_w, cur_yaw, cur_v = datatypes.dynamic_slice(
+        (sim_t.x, sim_t.y, sim_t.vel_x, sim_t.vel_y, sim_t.length, sim_t.width, sim_t.yaw, sim_t.valid),
+        state.timestep,
+        1,
+        axis=-1,
+    )
+    x = cur_x[..., 0]
+    y = cur_y[..., 0]
+    vx = cur_vx[..., 0]
+    vy = cur_vy[..., 0]
+    length = cur_l[..., 0]
+    width = cur_w[..., 0]
+    yaw = cur_yaw[..., 0]
+    valid = cur_v[..., 0]
+    hl = 0.5 * jnp.abs(length)
+    hw = 0.5 * jnp.abs(width)
+    cb = jnp.cos(yaw)
+    sb = jnp.sin(yaw)
+
+    precomputed_overlaps = None
+    if fuse_overlap or need_afc:
+        is_sdc = state.object_metadata.is_sdc
+        has_sdc = jnp.any(is_sdc)
+        # Matches select_by_onehot identically even when no SDC is flagged.
+        sdc_x = jnp.where(has_sdc, x[sdc_index], jnp.zeros_like(x[sdc_index]))
+        sdc_y = jnp.where(has_sdc, y[sdc_index], jnp.zeros_like(y[sdc_index]))
+        sdc_hl = jnp.where(has_sdc, hl[sdc_index], jnp.zeros_like(hl[sdc_index]))
+        sdc_hw = jnp.where(has_sdc, hw[sdc_index], jnp.zeros_like(hw[sdc_index]))
+        sdc_ca = jnp.where(has_sdc, cb[sdc_index], jnp.ones_like(cb[sdc_index]))
+        sdc_sa = jnp.where(has_sdc, sb[sdc_index], jnp.zeros_like(sb[sdc_index]))
+        precomputed_overlaps = geometry._sat_overlap_from_precomputed(
+            sdc_x[jnp.newaxis],
+            sdc_y[jnp.newaxis],
+            sdc_hl[jnp.newaxis],
+            sdc_hw[jnp.newaxis],
+            sdc_ca[jnp.newaxis],
+            sdc_sa[jnp.newaxis],
+            x,
+            y,
+            hl,
+            hw,
+            cb,
+            sb,
+        )
+        if fuse_overlap:
+            sdc_valid = jnp.where(has_sdc, valid[sdc_index], jnp.bool_(False))
+            ov_ind = jnp.any(precomputed_overlaps & (~is_sdc) & valid, axis=-1).astype(jnp.float32)
+            out["overlap"] = abstract_metric.MetricResult.create_and_validate(ov_ind, sdc_valid)
+
+    if need_afc:
+        out["at_fault_collision"] = shared_objs["at_fault_collision"]._compute_with_shared(
+            state,
+            ego_on_multiple_lanes=ego_on_ml,
+            precomputed_overlaps=precomputed_overlaps,
+            cur_fields=(x, y, vx, vy, length, width, yaw, valid),
+        )
+    if need_ttc:
+        out["ttc"] = shared_objs["ttc"]._compute_from_arrays(
+            x, y, vx, vy, yaw, length, hl, hw, cb, sb, valid, sdc_index,
+        )
+    return out
+
+
 def _eval_shared_lane_and_comfort_metrics(
     state: datatypes.SimulatorState,
     shared_objs: dict[str, abstract_metric.AbstractMetric],
     *,
     need_comfort_reward: bool,
+    fuse_offroad: bool = False,
+    fuse_overlap: bool = False,
 ) -> tuple[dict[str, abstract_metric.MetricResult], dict[str, jax.Array]]:
     metric_dict: dict[str, abstract_metric.MetricResult] = {}
     extras: dict[str, jax.Array] = {}
@@ -125,17 +208,48 @@ def _eval_shared_lane_and_comfort_metrics(
     ego_yaw = sim_traj.yaw[sdc_index, t]
     ego_speed = jnp.hypot(sim_traj.vel_x[sdc_index, t], sim_traj.vel_y[sdc_index, t])
 
+    need_lane_idx = any(k in shared_objs for k in ("speed_limit", "on_multiple_lanes", "at_fault_collision"))
+    need_ddc = "driving_direction_compliance" in shared_objs
+    need_corners = fuse_offroad or need_ddc or "on_multiple_lanes" in shared_objs or "at_fault_collision" in shared_objs
+
     ego_corners_xy = None
-    if any(k in shared_objs for k in ("on_multiple_lanes", "at_fault_collision", "driving_direction_compliance")):
+    if need_corners:
         ego_5dof = jnp.array(
             [ego_x, ego_y, sim_traj.length[sdc_index, t], sim_traj.width[sdc_index, t], ego_yaw],
         )
         ego_corners_xy = geometry.corners_from_bbox(ego_5dof)
 
     nearest_lane_idx = None
-    if any(k in shared_objs for k in ("speed_limit", "on_multiple_lanes", "at_fault_collision")):
-        ego_xyz = jnp.array([ego_x, ego_y, ego_z])
-        nearest_lane_idx = _metric_utils.get_closest_lane_center_idx(ego_xyz, state.roadgraph_points)
+    ego_wrongway = None
+    num_rg_scans = int(need_lane_idx) + int(need_ddc) + int(fuse_offroad)
+    if num_rg_scans >= 2 and state.shape == ():
+        nearest_lane_idx, ego_wrongway, offroad_val = _ddc_mod._fused_roadgraph_scan_1d(
+            ego_x,
+            ego_y,
+            ego_z,
+            ego_yaw,
+            ego_corners_xy,
+            state.roadgraph_points,
+            need_lane_idx=need_lane_idx,
+            need_ddc=need_ddc,
+            need_offroad=fuse_offroad,
+        )
+        if fuse_offroad:
+            metric_dict["offroad"] = abstract_metric.MetricResult.create_and_validate(
+                offroad_val,
+                jnp.ones_like(offroad_val, dtype=jnp.bool_),
+            )
+    else:
+        if need_lane_idx:
+            ego_xyz = jnp.array([ego_x, ego_y, ego_z])
+            nearest_lane_idx = _metric_utils.get_closest_lane_center_idx(ego_xyz, state.roadgraph_points)
+        if need_ddc:
+            ego_wrongway = _ddc_mod._is_ego_driving_into_oncoming_from_ego(
+                ego_corners_xy,
+                ego_z,
+                ego_yaw,
+                state.roadgraph_points,
+            )
 
     ego_on_ml = None
     if "on_multiple_lanes" in shared_objs or "at_fault_collision" in shared_objs:
@@ -153,22 +267,22 @@ def _eval_shared_lane_and_comfort_metrics(
         )
     if "on_multiple_lanes" in shared_objs:
         metric_dict["on_multiple_lanes"] = shared_objs["on_multiple_lanes"]._from_ego_flag(ego_speed, ego_on_ml)
-    if "at_fault_collision" in shared_objs:
-        metric_dict["at_fault_collision"] = shared_objs["at_fault_collision"]._compute_with_shared(
-            state,
-            ego_on_multiple_lanes=ego_on_ml,
-        )
-    if "driving_direction_compliance" in shared_objs:
-        ego_wrongway = _ddc_mod._is_ego_driving_into_oncoming_from_ego(
-            ego_corners_xy,
-            ego_z,
-            ego_yaw,
-            state.roadgraph_points,
-        )
+    if need_ddc:
         metric_dict["driving_direction_compliance"] = shared_objs["driving_direction_compliance"]._from_ego_wrongway(
             ego_speed,
             ego_wrongway,
         )
+
+    metric_dict.update(
+        _eval_shared_kinematic_metrics(
+            state,
+            shared_objs,
+            sdc_index,
+            fuse_overlap=fuse_overlap,
+            ego_on_ml=ego_on_ml,
+        ),
+    )
+
     if "comfort" in shared_objs:
         sdc_past = _comfort_mod._extract_sdc_past_traj(state)
         kin = _comfort_mod._compute_comfort_kinematics(sdc_past, constants.TIME_DELTA)
@@ -205,6 +319,8 @@ def _eval_shared_route_metrics_with_prev(
 
     q2x = jnp.stack((cur_x, prev_x), axis=0)
     q2y = jnp.stack((cur_y, prev_y), axis=0)
+    cur_pidx = None
+    prev_pidx = None
     if _mode.is_math_exact():
         num_paths = sdc_paths.num_paths
         q2x_b = jnp.broadcast_to(q2x[:, jnp.newaxis], (2, num_paths))
@@ -220,7 +336,11 @@ def _eval_shared_route_metrics_with_prev(
     else:
         dx = sdc_paths.x[jnp.newaxis, :, :] - q2x[:, jnp.newaxis, jnp.newaxis]
         dy = sdc_paths.y[jnp.newaxis, :, :] - q2y[:, jnp.newaxis, jnp.newaxis]
-        min_sq_2 = jnp.min(jnp.where(sdc_paths.valid[jnp.newaxis, :, :], dx * dx + dy * dy, jnp.inf), axis=-1)
+        sq_2 = jnp.where(sdc_paths.valid[jnp.newaxis, :, :], dx * dx + dy * dy, jnp.inf)
+        pidx_2 = jnp.argmin(sq_2, axis=-1)
+        min_sq_2 = jnp.take_along_axis(sq_2, pidx_2[..., jnp.newaxis], axis=-1)[..., 0]
+        cur_pidx = pidx_2[0]
+        prev_pidx = pidx_2[1]
 
     cur_min_sq = min_sq_2[0]
     prev_min_sq = min_sq_2[1]
@@ -237,14 +357,26 @@ def _eval_shared_route_metrics_with_prev(
             out[name] = _wm_metric_factory._METRICS_REGISTRY[name]._compute_from_min_sq(cur_min_sq)
         elif name == "sdc_progression":
             out[name] = prog_obj._compute_from_min_sq(
-                state, cur_x, cur_y, cur_v, cur_min_sq, sdc_start_end_xy=start_end_xy,
+                state,
+                cur_x,
+                cur_y,
+                cur_v,
+                cur_min_sq,
+                sdc_start_end_xy=start_end_xy,
+                curr_pidx_per_path=cur_pidx,
             )
         elif name == "sdc_off_route":
             out[name] = _wm_metric_factory._METRICS_REGISTRY[name]._compute_from_min_sq(
                 sdc_paths, cur_v, cur_min_sq,
             )
     prev_prog = prog_obj._compute_from_min_sq(
-        state, prev_x, prev_y, prev_v, prev_min_sq, sdc_start_end_xy=start_end_xy,
+        state,
+        prev_x,
+        prev_y,
+        prev_v,
+        prev_min_sq,
+        sdc_start_end_xy=start_end_xy,
+        curr_pidx_per_path=prev_pidx,
     ).value
     return out, prev_prog
 
@@ -293,6 +425,30 @@ def compute_shared_metrics(
         other_names = remaining_other
 
     with _mode.precision_mode(_mode.get_precision_mode(base_env.config.precision_mode)):
+        has_rg_shared = any(
+            k in shared_objs
+            for k in ("speed_limit", "on_multiple_lanes", "at_fault_collision", "driving_direction_compliance")
+        )
+        fuse_offroad = (
+            not _mode.is_math_exact()
+            and state.shape == ()
+            and has_rg_shared
+            and "offroad" in other_names
+            and isinstance(_wm_metric_factory._METRICS_REGISTRY.get("offroad"), _wm_rg_metrics.OffroadMetric)
+        )
+        fuse_overlap = (
+            state.shape == ()
+            and ("at_fault_collision" in shared_objs or "ttc" in shared_objs)
+            and "overlap" in other_names
+            and isinstance(_wm_metric_factory._METRICS_REGISTRY.get("overlap"), _wm_overlap_metrics.OverlapMetric)
+        )
+        if fuse_offroad or fuse_overlap:
+            other_names = [
+                n
+                for n in other_names
+                if not ((fuse_offroad and n == "offroad") or (fuse_overlap and n == "overlap"))
+            ]
+
         metric_dict: dict[str, abstract_metric.MetricResult] = {}
         extras: dict[str, jax.Array] = {}
         if other_names:
@@ -301,11 +457,13 @@ def compute_shared_metrics(
             route_dict, prev_prog = _eval_shared_route_metrics_with_prev(state, route_names)
             metric_dict.update(route_dict)
             extras["prev_progression"] = prev_prog
-        if shared_objs:
+        if shared_objs or fuse_offroad or fuse_overlap:
             shared_dict, shared_extras = _eval_shared_lane_and_comfort_metrics(
                 state,
                 shared_objs,
                 need_comfort_reward=need_comfort_reward,
+                fuse_offroad=fuse_offroad,
+                fuse_overlap=fuse_overlap,
             )
             metric_dict.update(shared_dict)
             extras.update(shared_extras)

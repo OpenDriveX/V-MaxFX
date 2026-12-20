@@ -3,6 +3,7 @@
 
 """Utility functions for evaluation script."""
 
+import inspect
 import io
 import os
 import pickle
@@ -15,9 +16,13 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import yaml
+from waymax import datatypes as wm_datatypes
 from waymax import dynamics
 
 from vmax.agents import pipeline
+from vmax.agents.pipeline import inference as _inference
+from vmax.agents.rule_based import idm as _idm
+from vmax.agents.rule_based import pdm as _pdm
 from vmax.scripts.evaluate.reporting import (
     _check_episode_success,
     _process_metric,
@@ -26,7 +31,7 @@ from vmax.scripts.evaluate.reporting import (
     write_generator_result,
     write_video,
 )
-from vmax.simulator import make_env_for_evaluation
+from vmax.simulator import make_env_for_evaluation, wrappers
 
 
 _YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
@@ -44,6 +49,7 @@ __all__ = [
     "plot_scene",
     "run_scenario_jit",
     "run_scenario_render",
+    "run_scenarios_batched",
     "setup_evaluation",
     "write_generator_result",
     "write_video",
@@ -88,6 +94,171 @@ def run_scenario_jit(scenario, rng_key: jax.Array, step_fn, reset_fn):
     )
 
     return episode_metrics, env_transition.info["steps"]
+
+
+_BATCHED_STEP_FNS = (
+    _inference.expert_step,
+    _inference.policy_step,
+    _inference.constant_step,
+    _inference.random_step,
+    _inference.idm_step,
+    _inference.pdm_step,
+)
+
+
+def _is_policy_deterministic(policy_fn: Any) -> bool:
+    if getattr(policy_fn, "_deterministic", False):
+        return True
+    try:
+        cv = inspect.getclosurevars(policy_fn)
+        return bool(cv.nonlocals.get("deterministic", False))
+    except (TypeError, AttributeError):
+        return False
+
+
+def can_run_scenarios_batched(env: Any, step_fn: Any) -> bool:
+    """Return True if ``(env, step_fn)`` supports the in-place batched evaluation loop."""
+    if not isinstance(env, wrappers.VmapWrapper):
+        return False
+    if not isinstance(step_fn, partial) or step_fn.func not in _BATCHED_STEP_FNS:
+        return False
+    bound_env = step_fn.keywords.get("env") if step_fn.keywords else None
+    if bound_env is None and step_fn.args:
+        bound_env = step_fn.args[0]
+    return bound_env is env
+
+
+def _batched_action_data(
+    step_fn: partial,
+    env: Any,
+    state_now: wm_datatypes.SimulatorState,
+    obs_now: Any,
+    step_keys: jax.Array,
+    batch_size: int,
+) -> jax.Array:
+    """Compute per-step batched action data matching ``vmap(run_scenario_jit)`` bit-for-bit."""
+    func = step_fn.func
+    if func is _inference.expert_step:
+        return _inference._infer_sdc_expert_action_data(state_now, env.dynamics_model)
+    if func is _inference.policy_step:
+        policy_fn = step_fn.keywords.get("policy_fn") if step_fn.keywords else None
+        if _is_policy_deterministic(policy_fn):
+            act_data, _ = policy_fn(obs_now, None)
+            return act_data
+        return jax.vmap(lambda o, k: policy_fn(o[jnp.newaxis], k)[0][0])(obs_now, step_keys)
+    if func is _inference.constant_step:
+        return jnp.zeros((batch_size, 2), dtype=jnp.float32)
+    if func is _inference.random_step:
+        kw = step_fn.keywords or {}
+        action_shape = kw.get("action_shape", (2,))
+        bounds = kw.get("action_bounds", (-1.0, 1.0))
+        return jax.vmap(lambda k: jax.random.uniform(key=k, shape=action_shape, minval=bounds[0], maxval=bounds[1]))(
+            step_keys,
+        )
+    if func is _inference.idm_step:
+        return jax.vmap(_idm.select_action)(obs_now)
+    if func is _inference.pdm_step:
+        return jax.vmap(_pdm.select_action)(obs_now)
+    raise ValueError(f"Unsupported step function for batched evaluation: {func!r}")
+
+
+def run_scenarios_batched(scenarios, rng_keys: jax.Array, env, step_fn: partial):
+    """Run a batch of ``(B, 1)`` scenarios in-place without ``vmap(while_loop)`` trajectory copies.
+
+    Hoists static ``SimulatorState`` buffers out of the ``while_loop`` carry and
+    updates ``sim_trajectory`` in-place while freezing ``steps``, ``done``, and
+    ``episode_metrics`` for already-terminated scenarios. Produces 0-ULP
+    bit-identical ``(episode_metrics, steps)`` to ``jax.vmap(run_scenario_jit)``.
+    """
+    batch_size = scenarios.shape[0]
+    sc = jax.tree.map(lambda x: x[:, 0], scenarios)
+    # Match exact per-scenario key splitting of vmap(run_scenario_jit).
+    splits = jax.vmap(lambda k: jax.random.split(k, 2))(rng_keys)
+    rng_carry = splits[:, 0]
+    reset_keys = jax.vmap(lambda k: jax.random.split(k, 1)[0])(splits[:, 1])
+    tr0 = env.reset(sc, reset_keys)
+
+    # Hoist immutable per-scenario buffers out of the while_loop carry.
+    static_rg = tr0.state.roadgraph_points
+    static_log_traj = tr0.state.log_trajectory
+    static_log_tl = tr0.state.log_traffic_light
+    static_obj_meta = tr0.state.object_metadata
+    static_sdc_paths = tr0.state.sdc_paths
+    max_t = tr0.state.sim_trajectory.x.shape[-1] - 1
+
+    need_obs = step_fn.func in (_inference.policy_step, _inference.idm_step, _inference.pdm_step)
+    need_rng = step_fn.func in (_inference.policy_step, _inference.random_step)
+    init_obs = tr0.observation if need_obs else jnp.zeros((), dtype=jnp.float32)
+
+    episode_metrics = {key: jnp.full((batch_size, 80), -2.0, dtype=jnp.float32) for key in tr0.metrics}
+    b_idx = jnp.arange(batch_size, dtype=jnp.int32)
+
+    def cond_fn(carry):
+        return jnp.any(jnp.logical_not(carry[5]))
+
+    def body_fn(carry):
+        c_sim_traj, c_ts, c_obs, c_steps, c_rew, c_done, c_rng, c_ep = carry
+        active = jnp.logical_not(c_done)
+        if need_rng:
+            step_splits = jax.vmap(lambda k: jax.random.split(k, 2))(c_rng)
+            next_rng, step_keys = step_splits[:, 0], step_splits[:, 1]
+        else:
+            next_rng, step_keys = c_rng, c_rng
+
+        state_now = tr0.state.replace(
+            sim_trajectory=c_sim_traj,
+            timestep=c_ts,
+            roadgraph_points=static_rg,
+            log_trajectory=static_log_traj,
+            log_traffic_light=static_log_tl,
+            object_metadata=static_obj_meta,
+            sdc_paths=static_sdc_paths,
+        )
+        act_data = _batched_action_data(step_fn, env, state_now, c_obs, step_keys, batch_size)
+        actions = _inference._create_valid_action(act_data)
+        tr_in = tr0.replace(
+            state=state_now,
+            observation=c_obs if need_obs else tr0.observation,
+            done=c_done,
+            info={
+                "steps": c_steps,
+                "rewards": c_rew,
+                "truncation": tr0.info["truncation"],
+                "scenario_id": tr0.info["scenario_id"],
+            },
+        )
+        tr_next = env.step(tr_in, actions)
+
+        # Avoid full (B, N, 91) sim_trajectory jnp.where copy; clamp timestep for done envs.
+        n_done = jnp.logical_or(c_done, tr_next.done)
+        n_ts = jnp.where(n_done, jnp.minimum(c_ts, max_t - 1), tr_next.state.timestep)
+        n_steps = jnp.where(active, tr_next.info["steps"], c_steps)
+        n_rew = jnp.where(active, tr_next.info["rewards"], c_rew)
+        n_obs = tr_next.observation if need_obs else c_obs
+
+        step_idx = jnp.minimum(c_steps, 79)
+        n_ep = {}
+        for key, value in tr_next.metrics.items():
+            old_val = c_ep[key][b_idx, step_idx]
+            n_ep[key] = c_ep[key].at[b_idx, step_idx].set(jnp.where(active, value, old_val))
+
+        return (tr_next.state.sim_trajectory, n_ts, n_obs, n_steps, n_rew, n_done, next_rng, n_ep)
+
+    _, _, _, final_steps, _, _, _, final_ep = jax.lax.while_loop(
+        cond_fn,
+        body_fn,
+        (
+            tr0.state.sim_trajectory,
+            tr0.state.timestep,
+            init_obs,
+            tr0.info["steps"],
+            tr0.info["rewards"],
+            tr0.done,
+            rng_carry,
+            episode_metrics,
+        ),
+    )
+    return final_ep, final_steps[:, jnp.newaxis]
 
 
 def run_scenario_render(scenario, rng_key: jax.Array, env, step_fn, reset_fn, render_pov: bool = False):

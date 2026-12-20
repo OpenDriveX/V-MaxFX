@@ -12,7 +12,7 @@ from waymax.agents import expert
 
 from vmax.agents import datatypes
 from vmax.agents.rule_based import idm, pdm
-from vmax.simulator import operations, wrappers
+from vmax.simulator import wrappers
 
 
 def _create_valid_action(action_data: jnp.ndarray) -> waymax_datatypes.Action:
@@ -168,6 +168,22 @@ def random_step(
     return next_env_transition, rl_transition
 
 
+def _infer_sdc_expert_action_data(
+    state: waymax_datatypes.SimulatorState,
+    dynamics_model: Any,
+) -> jax.Array:
+    """Infer expert action for the SDC only (1 object instead of all N objects, 0-ULP bit-exact)."""
+    sdc_idx = jnp.argmax(state.object_metadata.is_sdc, axis=-1)
+    idx_traj = sdc_idx[..., jnp.newaxis, jnp.newaxis]
+    idx_meta = sdc_idx[..., jnp.newaxis]
+    s_sdc = state.replace(
+        sim_trajectory=jax.tree.map(lambda x: jnp.take_along_axis(x, idx_traj, axis=-2), state.sim_trajectory),
+        log_trajectory=jax.tree.map(lambda x: jnp.take_along_axis(x, idx_traj, axis=-2), state.log_trajectory),
+        object_metadata=jax.tree.map(lambda x: jnp.take_along_axis(x, idx_meta, axis=-1), state.object_metadata),
+    )
+    return expert.infer_expert_action(s_sdc, dynamics_model).data[..., 0, :]
+
+
 def expert_step(
     env_transition: wrappers.EnvTransition,
     env: wrappers.BraxWrapper,
@@ -187,16 +203,7 @@ def expert_step(
     Returns:
         Tuple containing the next environment transition and the generated RL transition.
     """
-    # (num_envs, num_agents, 2)
-    actions = expert.infer_expert_action(env_transition.state, env.dynamics_model).data
-    # (num_envs,)
-    sdc_idx = operations.get_index(env_transition.state.object_metadata.is_sdc)
-    # (1, 1, 1)
-    sdc_idx = jnp.expand_dims(sdc_idx, axis=(0, 1, 2))
-    # (num_envs, 1, 2)
-    action_sdc = jnp.take_along_axis(actions, sdc_idx, axis=-2)
-    # (num_envs, 2)
-    action_sdc = jnp.squeeze(action_sdc, axis=-2)
+    action_sdc = _infer_sdc_expert_action_data(env_transition.state, env.dynamics_model)
 
     action_sdc = _create_valid_action(action_sdc)
     next_env_transition = env.step(env_transition, action_sdc)
