@@ -3,19 +3,19 @@ revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform == 'win32'",
+    "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform == 'emscripten'",
+    "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform == 'win32'",
     "python_full_version >= '3.14' and platform_python_implementation == 'PyPy' and sys_platform == 'win32'",
-    "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform == 'emscripten'",
     "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform == 'emscripten'",
     "python_full_version >= '3.14' and platform_python_implementation == 'PyPy' and sys_platform == 'emscripten'",
-    "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version >= '3.14' and platform_python_implementation == 'PyPy' and sys_platform != 'emscripten' and sys_platform != 'win32'",
     "python_full_version == '3.13.*' and sys_platform == 'win32'",
-    "python_full_version < '3.13' and sys_platform == 'win32'",
     "python_full_version == '3.13.*' and sys_platform == 'emscripten'",
-    "python_full_version < '3.13' and sys_platform == 'emscripten'",
     "python_full_version == '3.13.*' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version < '3.13' and sys_platform == 'win32'",
+    "python_full_version < '3.13' and sys_platform == 'emscripten'",
     "python_full_version < '3.13' and sys_platform != 'emscripten' and sys_platform != 'win32'",
 ]
 
@@ -3332,7 +3332,7 @@ wheels = [
 
 [[package]]
 name = "v-maxfx"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "av" },
@@ -3388,7 +3388,7 @@ requires-dist = [
     { name = "scipy", specifier = ">=1.14" },
     { name = "tqdm", specifier = ">=4.66" },
     { name = "trackio", specifier = ">=0.46.0" },
-    { name = "waymaxfx", specifier = ">=0.1.0" },
+    { name = "waymaxfx", specifier = ">=0.2.0" },
 ]
 provides-extras = ["cuda13", "dev"]
 
@@ -3433,7 +3433,7 @@ wheels = [
 
 [[package]]
 name = "waymaxfx"
-version = "0.1.0"
+version = "0.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "dm-env" },
@@ -3444,16 +3444,16 @@ dependencies = [
     { name = "pillow" },
     { name = "scipy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1a/58/12106cef34521644e23dfc4a445813192b846aff3b92f0e259cfe7ce3874/waymaxfx-0.1.0.tar.gz", hash = "sha256:9b3e4bbec6f2338eb0555002f8f1b546c94758f60d45d19e60093932b299b900", size = 6342477, upload-time = "2026-12-15T14:20:33.753Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/7b/05/a1705a4093e41379e488361d2449a8e6f373d446cf16d78beac82c425d0d/waymaxfx-0.2.0.tar.gz", hash = "sha256:ab997de55b442e23711caa4d4507450fcb96de90b659c30d7d2f6903d45f2e80", size = 6378726, upload-time = "2026-12-20T04:45:43.186Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d6/1e/2762a3b569736614fa74bdd3094f1f59b2d05fd38e22d260c9a2ed411ec1/waymaxfx-0.1.0-cp312-cp312-macosx_13_0_arm64.whl", hash = "sha256:5f34d632973d5f9b399851d56e501a3e7a614ea4c63779a4c9f386b9040b9c58", size = 6411076, upload-time = "2026-12-15T14:20:15.822Z" },
-    { url = "https://files.pythonhosted.org/packages/16/08/8168b7e0b379ebdee43bce83e460ca9caba7eb6dbe2f02688169f6656ee9/waymaxfx-0.1.0-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:e0146e0cc1d19ddd36c148236e9131d614b3926089002eeb60a64a8538b61953", size = 6411690, upload-time = "2026-12-15T14:20:18.214Z" },
-    { url = "https://files.pythonhosted.org/packages/b1/3e/2b511c234bb9aa638122794d2425d1cd50611741200113c017510a062632/waymaxfx-0.1.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:1f795e29fbc338645fa248f33b5de34f8c762f33ae809fff02bd131e3f63c9df", size = 6411840, upload-time = "2026-12-15T14:20:20.062Z" },
-    { url = "https://files.pythonhosted.org/packages/6f/0f/f1d458794ba7d252be514c94af0be8325e4a307d57e83f6cf6d53f2e55fc/waymaxfx-0.1.0-cp312-cp312-win_amd64.whl", hash = "sha256:a14a8539dcc4fcc45509262c0e8ed0219e0b2df3a449ca6d56c7bc7416b8321c", size = 6412676, upload-time = "2026-12-15T14:20:22.178Z" },
-    { url = "https://files.pythonhosted.org/packages/ba/57/8d350a98be81cef73c3d9001fa824c97ce35b0175f0e0c2a2092542618e5/waymaxfx-0.1.0-cp313-cp313-macosx_13_0_arm64.whl", hash = "sha256:f17a54691a3209ac9297928c8de191a84b9825b3802182658ba4b5dd05bace2d", size = 6411075, upload-time = "2026-12-15T14:20:24.076Z" },
-    { url = "https://files.pythonhosted.org/packages/b4/c3/b9f28deb33e3e87201705d8df7d4e472973298bec8d40a79190346837c4e/waymaxfx-0.1.0-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:6012fb3f1e677dd4f9922e53dc5f30eb0b1ef3fedb813a97d61760920c4e4137", size = 6411690, upload-time = "2026-12-15T14:20:28.093Z" },
-    { url = "https://files.pythonhosted.org/packages/91/fb/b020ee04598eaea0df54630212ca42e664b668fdc7e45b53363f196a9925/waymaxfx-0.1.0-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:4f255cd057563437abcdbd4a6486284a1227c2020a600e603c9d6565f5b4faf6", size = 6411831, upload-time = "2026-12-15T14:20:29.962Z" },
-    { url = "https://files.pythonhosted.org/packages/3b/2b/0ce193ebae13f19b3245a38a81664ca458f681c9f82374516e7e3641c352/waymaxfx-0.1.0-cp313-cp313-win_amd64.whl", hash = "sha256:5145d0d07bcdca70e7da32c241a887fd267475805c3e920451d616cbeb946757", size = 6412671, upload-time = "2026-12-15T14:20:31.894Z" },
+    { url = "https://files.pythonhosted.org/packages/6c/ea/59491cdba58b830bbea4ca6ff2fc4b5a4aec2c4b5f82286e39439f178867/waymaxfx-0.2.0-cp312-cp312-macosx_13_0_arm64.whl", hash = "sha256:6388602649c0478cbc6da1a3ed3666fc70b63b67cffc84f96782cb8101b01c89", size = 6457973, upload-time = "2026-12-20T04:45:26.211Z" },
+    { url = "https://files.pythonhosted.org/packages/8f/2c/eb084a24d047f740ab6c980048099e58ac69ddaaab19120aa314294b3d52/waymaxfx-0.2.0-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:4e1b643b9707ea1ddbbdca4cea0399b2ddf9eb439502017d1fe6926cb161c69c", size = 6457611, upload-time = "2026-12-20T04:45:28.899Z" },
+    { url = "https://files.pythonhosted.org/packages/78/31/0b0f65a7b758c8e8d3863a6660132b734a90cddb050dd6c0a1d0c7296d76/waymaxfx-0.2.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:e176cbd01389626e430e96b97f80777065c1f339a4759854dc0db49e2b6ef08a", size = 6461303, upload-time = "2026-12-20T04:45:30.996Z" },
+    { url = "https://files.pythonhosted.org/packages/0d/9d/75685e3b50aaf646d9e4d2be2da3cebe460417b298a96e63093ef15fc97a/waymaxfx-0.2.0-cp312-cp312-win_amd64.whl", hash = "sha256:8a2ad54488ebc95488319f59b7cd06e46ce165da77e26bd268b6ee3fbac001a6", size = 6458610, upload-time = "2026-12-20T04:45:32.715Z" },
+    { url = "https://files.pythonhosted.org/packages/9c/f6/6339fbc3ea29b00b5aa26906916ea251c8b97b6ed018806a35249b410e64/waymaxfx-0.2.0-cp313-cp313-macosx_13_0_arm64.whl", hash = "sha256:f5f1a366d083fb237ef7269bbe4f63571889412e34a351b6ff370ff6298030d6", size = 6457971, upload-time = "2026-12-20T04:45:34.839Z" },
+    { url = "https://files.pythonhosted.org/packages/98/8d/02846792f7b82da206a45233fe092ae31472da097b6214737093c88c017a/waymaxfx-0.2.0-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:c7093313df4f4661d2950045c99fa146316f5ef96285118bc24ba475b8b1b0b0", size = 6457616, upload-time = "2026-12-20T04:45:36.789Z" },
+    { url = "https://files.pythonhosted.org/packages/2f/d3/251ff056d13fc68103a8670a504997a8d31a79ec3b76dd67d29007ad7784/waymaxfx-0.2.0-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:3bba8cce21072ecdab5ddd454408ad41be2ea08260136cd13fa26bba50c305ce", size = 6461305, upload-time = "2026-12-20T04:45:39.185Z" },
+    { url = "https://files.pythonhosted.org/packages/81/a8/a2a9e47c5f32bb2095b4f2bc9b92c9d3a8354e4e9255384685118e532e99/waymaxfx-0.2.0-cp313-cp313-win_amd64.whl", hash = "sha256:ba10343e9ce6c8303ef5cb8b526ea4aba07673da2a1ff41d4ef362cd56a75ae1", size = 6458609, upload-time = "2026-12-20T04:45:41.309Z" },
 ]
 
 [[package]]

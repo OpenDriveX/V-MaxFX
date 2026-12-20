@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "V-MaxFX"
-version = "0.1.0"
+version = "0.2.0"
 description = "Fast, drop-in fork of V-Max for RL and IL autonomous driving in JAX."
 readme = "README.md"
 license = "MIT"
@@ -30,7 +30,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    "waymaxFX>=0.1.0",
+    "waymaxFX>=0.2.0",
     "jax>=0.12.1",
     "flax>=0.12.12",
     "optax>=0.2.9",
