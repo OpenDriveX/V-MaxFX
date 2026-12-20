@@ -130,3 +130,34 @@ class ObservationWrapper(Wrapper):
             [sdc_traj_matrix, other_traj_matrix, rg_matrix, tl_matrix, gps_path_matrix],
             axis=len(simulator_state.batch_dims),
         )
+
+    def _observe_with_max_rg_sq(
+        self,
+        simulator_state: datatypes.SimulatorState,
+    ) -> tuple[jax.Array, jax.Array]:
+        """Compute observation alongside the max squared roadgraph distance used for certification."""
+        from vmax.simulator.features.extractor.vec_extractor import VecFeaturesExtractor
+
+        if type(self._features_extractor) is not VecFeaturesExtractor or simulator_state.shape != ():
+            return self.observe(simulator_state), jnp.float32(jnp.inf)
+
+        with _mode.precision_mode(_mode.get_precision_mode(self._precision_mode)):
+            features, max_rg_sq = self._features_extractor._extract_features_direct(
+                simulator_state,
+                return_max_rg_sq=True,
+            )
+
+        if not self._flatten_observation:
+            return features, max_rg_sq
+
+        sdc_traj_matrix, other_traj_matrix, rg_matrix, tl_matrix, gps_path_matrix = features
+        sdc_traj_matrix = jnp.reshape(sdc_traj_matrix, (*simulator_state.batch_dims, -1))
+        other_traj_matrix = jnp.reshape(other_traj_matrix, (*simulator_state.batch_dims, -1))
+        rg_matrix = jnp.reshape(rg_matrix, (*simulator_state.batch_dims, -1))
+        tl_matrix = jnp.reshape(tl_matrix, (*simulator_state.batch_dims, -1))
+        gps_path_matrix = jnp.reshape(gps_path_matrix, (*simulator_state.batch_dims, -1))
+        obs = jnp.concatenate(
+            [sdc_traj_matrix, other_traj_matrix, rg_matrix, tl_matrix, gps_path_matrix],
+            axis=len(simulator_state.batch_dims),
+        )
+        return obs, max_rg_sq

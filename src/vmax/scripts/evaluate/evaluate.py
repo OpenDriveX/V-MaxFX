@@ -142,6 +142,13 @@ def parse_eval_args(
         action="store_true",
         help="Plot failed scenarios (accuracy=0) from previously run evaluation",
     )
+    parser.add_argument(
+        "--compute_dtype",
+        type=str,
+        choices=["float32", "float16", "bfloat16"],
+        default="float32",
+        help="Neural-network compute dtype for standalone evaluation (default: float32; opt-in: float16, bfloat16)",
+    )
 
     args = parser.parse_args(argv)
 
@@ -183,6 +190,7 @@ def run_evaluation(
     seed: int = 0,
     batch_size: int = 1,
     plot_failures: bool = False,
+    compute_dtype: str = "float32",
 ):
     """Evaluate the model over multiple episodes and store the results.
 
@@ -254,8 +262,9 @@ def run_evaluation(
             _run_scenario = _mode.mode_aware_jit(_run_scenario)
 
     total_scenarios = 0
+    pending_batch: tuple[dict, jax.Array] | None = None
 
-    with _mode.compute_dtype("float32"):
+    with _mode.compute_dtype(compute_dtype):
         for scenario in data_generator:
             # Skip scenarios if scenario_indexes is provided.
             if scenario_indexes is not None and total_scenarios not in scenario_indexes:
@@ -265,24 +274,39 @@ def run_evaluation(
             rng_key, scenario_key = jax.random.split(rng_key)
 
             if rendering:
-                images, steps_done = _run_scenario(scenario, scenario_key)
+                images, _steps_done = _run_scenario(scenario, scenario_key)
                 utils.write_video(run_path, images, total_scenarios)
                 images.clear()
+                progress_bar.update(batch_size)
+                total_scenarios += batch_size
             else:
                 scenario_key = jax.random.split(scenario_key, batch_size)
-                episode_metrics, steps_done = _run_scenario(scenario, scenario_key)
+                # Double-buffer: dispatch current batch asynchronously on GPU while
+                # draining D2H transfer + NumPy aggregation of the previous batch.
+                next_pending = _run_scenario(scenario, scenario_key)
+                if pending_batch is not None:
+                    prev_ep_metrics, prev_steps_done = pending_batch
+                    eval_metrics = utils.append_episode_metrics(
+                        prev_steps_done,
+                        eval_metrics,
+                        prev_ep_metrics,
+                        termination_keys,
+                        batch_size,
+                    )
+                    progress_bar.update(batch_size)
+                pending_batch = next_pending
+                total_scenarios += batch_size
 
-                # Aggregate metrics for the episode.
-                eval_metrics = utils.append_episode_metrics(
-                    steps_done,
-                    eval_metrics,
-                    episode_metrics,
-                    termination_keys,
-                    batch_size,
-                )
-
-            progress_bar.update(batch_size)
-            total_scenarios += batch_size
+    if pending_batch is not None:
+        prev_ep_metrics, prev_steps_done = pending_batch
+        eval_metrics = utils.append_episode_metrics(
+            prev_steps_done,
+            eval_metrics,
+            prev_ep_metrics,
+            termination_keys,
+            batch_size,
+        )
+        progress_bar.update(batch_size)
 
     progress_bar.close()
 
@@ -353,6 +377,7 @@ def main():
         eval_args.seed,
         eval_args.batch_size,
         eval_args.plot_failures,
+        compute_dtype=eval_args.compute_dtype,
     )
 
     if eval_metrics is not None:

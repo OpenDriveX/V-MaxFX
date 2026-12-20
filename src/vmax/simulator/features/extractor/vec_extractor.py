@@ -2,6 +2,7 @@
 
 """Base class for feature extractors."""
 
+import math
 from typing import Any
 
 import jax
@@ -14,6 +15,7 @@ from waymax.datatypes import operations as _wm_ops
 from waymax.datatypes import roadgraph as _wm_rg
 from waymax.utils import geometry as _wm_geometry
 
+from vmax import _cuda_kernels as _ck
 from vmax import mode as _mode
 from vmax.simulator import features, operations, overrides
 from vmax.simulator.features import extractor
@@ -227,7 +229,9 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
     def _extract_features_direct(
         self,
         state: datatypes.SimulatorState,
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        *,
+        return_max_rg_sq: bool = False,
+    ) -> tuple[jax.Array, ...] | tuple[tuple[jax.Array, ...], jax.Array]:
         """Direct deterministic feature extraction avoiding unused whole-scene transforms."""
         t = state.timestep
         sdc_i = jnp.argmax(state.object_metadata.is_sdc)
@@ -239,7 +243,17 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
         pose2d = _wm_obs.ObjectPose2D.from_center_and_yaw(xy=sdc_xy, yaw=sdc_yaw, valid=sdc_valid)
 
         objects_features = self._build_objects_features_direct(state, pose2d)
-        roadgraphs_features = self._build_roadgraph_features_direct(state, sdc_xy, sdc_yaw, pose2d)
+        if return_max_rg_sq:
+            roadgraphs_features, max_rg_sq = self._build_roadgraph_features_direct(
+                state,
+                sdc_xy,
+                sdc_yaw,
+                pose2d,
+                return_max_sq=True,
+            )
+        else:
+            roadgraphs_features = self._build_roadgraph_features_direct(state, sdc_xy, sdc_yaw, pose2d)
+            max_rg_sq = None
         traffic_lights_features = self._build_traffic_lights_features_direct(state, pose2d)
         if state.sdc_paths is not None:
             path_target_features = self._build_target_features_direct(state, pose2d, sdc_i=sdc_i)
@@ -249,13 +263,16 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
         stack_object_features = objects_features.stack_fields()
         sdc_object_features = stack_object_features[0, :, :]
         other_objects_features = stack_object_features[1:, :, :]
-        return (
+        result = (
             sdc_object_features,
             other_objects_features,
             roadgraphs_features.stack_fields(),
             traffic_lights_features.stack_fields(),
             path_target_features.data,
         )
+        if return_max_rg_sq:
+            return result, max_rg_sq
+        return result
 
     def _build_empty_target_features(self) -> features.PathTargetFeatures:
         if not self._path_target_features_key:
@@ -340,7 +357,9 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
         rg: datatypes.RoadgraphPoints,
         sdc_xy: jax.Array,
         sdc_yaw: jax.Array,
-    ) -> tuple[jax.Array, jax.Array]:
+        *,
+        return_max_sq: bool = False,
+    ) -> tuple[jax.Array, ...]:
         """Select sorted prefilter indices and validity mask from global roadgraph points."""
         prefilter_k = (
             min(self._roadgraph_top_k, self._roadgraph_top_k_prefilter)
@@ -359,20 +378,54 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
                 self._meters_box,
             )
             new_valid = new_valid_1[0]
+            box_rad = math.hypot(
+                max(float(self._meters_box["front"]), float(self._meters_box["back"])),
+                max(float(self._meters_box["left"]), float(self._meters_box["right"])),
+            )
+            max_sq = jnp.float32(box_rad * box_rad)
             if prefilter_k < rg.num_points:
                 top_idx = _wm_rg._topk_smallest_indices(
                     jnp.where(new_valid, sq_d_1[0], jnp.inf),
                     prefilter_k,
                 )
-                return jnp.sort(top_idx, axis=-1), new_valid
-            return jnp.arange(rg.num_points, dtype=jnp.int32), new_valid
+                sorted_idx = jnp.sort(top_idx, axis=-1)
+            else:
+                sorted_idx = jnp.arange(rg.num_points, dtype=jnp.int32)
+            return (sorted_idx, new_valid, max_sq) if return_max_sq else (sorted_idx, new_valid)
 
         if prefilter_k < rg.num_points:
+            if (
+                rg.x.ndim == 1
+                and rg.num_points > 4096
+                and rg.x.dtype == jnp.float32
+                and rg.y.dtype == jnp.float32
+                and rg.z.dtype == jnp.float32
+                and rg.valid.dtype == jnp.bool_
+                and sdc_xy.dtype == jnp.float32
+                and _ck.can_use_cuda_ffi(rg.x, rg.y, rg.z, sdc_xy)
+            ):
+                sorted_idx, kth_sq = _ck.rg_topk_sorted_cuda(
+                    rg.x,
+                    rg.y,
+                    rg.z,
+                    rg.valid,
+                    sdc_xy[0],
+                    sdc_xy[1],
+                    k=prefilter_k,
+                    pull_z_nan=False,
+                    return_kplus1=False,
+                )
+                return (sorted_idx, rg.valid, kth_sq) if return_max_sq else (sorted_idx, rg.valid)
             dx = sdc_xy[0] - rg.x
             dy = sdc_xy[1] - rg.y
-            top_idx = _wm_rg._topk_smallest_indices(jnp.where(rg.valid, dx * dx + dy * dy, jnp.inf), prefilter_k)
+            sq = jnp.where(rg.valid, dx * dx + dy * dy, jnp.inf)
+            if return_max_sq:
+                vals, top_idx = jax.lax.top_k(-sq, prefilter_k)
+                return jnp.sort(top_idx, axis=-1), rg.valid, -vals[-1]
+            top_idx = _wm_rg._topk_smallest_indices(sq, prefilter_k)
             return jnp.sort(top_idx, axis=-1), rg.valid
-        return jnp.arange(rg.num_points, dtype=jnp.int32), rg.valid
+        sorted_idx = jnp.arange(rg.num_points, dtype=jnp.int32)
+        return (sorted_idx, rg.valid, jnp.float32(jnp.inf)) if return_max_sq else (sorted_idx, rg.valid)
 
     def _build_roadgraph_features_direct(
         self,
@@ -380,13 +433,19 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
         sdc_xy: jax.Array,
         sdc_yaw: jax.Array,
         pose2d: _wm_obs.ObjectPose2D,
-    ) -> features.RoadgraphFeatures:
+        *,
+        return_max_sq: bool = False,
+    ) -> features.RoadgraphFeatures | tuple[features.RoadgraphFeatures, jax.Array]:
         roadgraph_features = features.RoadgraphFeatures(field_names=self._roadgraph_features_key)
         if not self._roadgraph_features_key:
-            return roadgraph_features
+            return (roadgraph_features, jnp.float32(0.0)) if return_max_sq else roadgraph_features
 
         rg = state.roadgraph_points
-        top_idx, new_valid = self._prefilter_roadgraph_indices(rg, sdc_xy, sdc_yaw)
+        if return_max_sq:
+            top_idx, new_valid, max_sq = self._prefilter_roadgraph_indices(rg, sdc_xy, sdc_yaw, return_max_sq=True)
+        else:
+            top_idx, new_valid = self._prefilter_roadgraph_indices(rg, sdc_xy, sdc_yaw)
+            max_sq = None
 
         sub_valid = new_valid[top_idx] & pose2d.valid
         sub_types = rg.types[top_idx]
@@ -427,6 +486,8 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
             if feature.ndim == 1:
                 feature = jnp.expand_dims(feature, axis=-1)
             setattr(roadgraph_features, key, feature)
+        if return_max_sq:
+            return roadgraph_features, max_sq
         return roadgraph_features
 
     def unflatten_features(self, vectorized_obs: jax.Array) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:

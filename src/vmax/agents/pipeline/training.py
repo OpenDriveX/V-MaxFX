@@ -83,11 +83,18 @@ def run_training_off_policy(
             transitions,
         )
 
-        (training_state, _), sgd_metrics = jax.lax.scan(
-            learning_fn,
-            (training_state, training_key),
-            transitions,
-        )
+        scan_sgd_fn = getattr(learning_fn, "_scan_sgd_steps", None)
+        if scan_sgd_fn is not None:
+            (training_state, _), sgd_metrics = scan_sgd_fn(
+                (training_state, training_key),
+                transitions,
+            )
+        else:
+            (training_state, _), sgd_metrics = jax.lax.scan(
+                learning_fn,
+                (training_state, training_key),
+                transitions,
+            )
 
         return (training_state, next_state, buffer_state, _key), (rollout_metrics, sgd_metrics)
 

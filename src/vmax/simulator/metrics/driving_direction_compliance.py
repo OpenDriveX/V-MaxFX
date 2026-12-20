@@ -9,6 +9,7 @@ from waymax import datatypes
 from waymax.metrics import abstract_metric
 from waymax.utils import geometry
 
+from vmax import _cuda_kernels as _ck
 from vmax.simulator import constants, operations
 from vmax.simulator.metrics import utils
 
@@ -98,21 +99,29 @@ def _offroad_algo_exact_from_edge_indices(
     ego_corners_xy: jax.Array,
     roadgraph_points: datatypes.RoadgraphPoints,
     nearest_indices: jax.Array,
+    *,
+    rg_prior: tuple[jax.Array, jax.Array, jax.Array] | None = None,
 ) -> jax.Array:
     """Exact replica of waymax algo_exact OffroadMetric signed-distance test from nearest edge indices."""
-    prior_indices = jnp.maximum(0, nearest_indices - 1)
     nearest_x = roadgraph_points.x[nearest_indices]
     nearest_y = roadgraph_points.y[nearest_indices]
     nearest_vx = roadgraph_points.dir_x[nearest_indices]
     nearest_vy = roadgraph_points.dir_y[nearest_indices]
-    prior_vx = roadgraph_points.dir_x[prior_indices]
-    prior_vy = roadgraph_points.dir_y[prior_indices]
+    if rg_prior is None:
+        prior_indices = jnp.maximum(0, nearest_indices - 1)
+        prior_vx = roadgraph_points.dir_x[prior_indices]
+        prior_vy = roadgraph_points.dir_y[prior_indices]
+        prior_same = roadgraph_points.ids[nearest_indices] == roadgraph_points.ids[prior_indices]
+    else:
+        prior_dir_x, prior_dir_y, prior_same_arr = rg_prior
+        prior_vx = prior_dir_x[nearest_indices]
+        prior_vy = prior_dir_y[nearest_indices]
+        prior_same = prior_same_arr[nearest_indices]
 
     to_edge_x = ego_corners_xy[:, 0] - nearest_x
     to_edge_y = ego_corners_xy[:, 1] - nearest_y
     cross_product = to_edge_x * nearest_vy - to_edge_y * nearest_vx
     cross_product_prior = to_edge_x * prior_vy - to_edge_y * prior_vx
-    prior_same = roadgraph_points.ids[nearest_indices] == roadgraph_points.ids[prior_indices]
     offroad_sign = jnp.sign(
         jnp.where(
             prior_same & (cross_product_prior < cross_product),
@@ -126,6 +135,156 @@ def _offroad_algo_exact_from_edge_indices(
     return jnp.any(signed_dist > 0.0).astype(jnp.float32)
 
 
+def _can_use_fused_rg_scan_cuda(
+    ego_x: jax.Array,
+    ego_y: jax.Array,
+    ego_z: jax.Array,
+    ego_yaw: jax.Array,
+    ego_corners_xy: jax.Array | None,
+    roadgraph_points: datatypes.RoadgraphPoints,
+) -> bool:
+    """Return True if the fused CUDA roadgraph scan kernel can execute safely and bit-exactly."""
+    rg_x = roadgraph_points.x
+    if rg_x.ndim != 1 or rg_x.shape[0] <= 0 or ego_corners_xy is None:
+        return False
+    if (
+        ego_x.dtype != jnp.float32
+        or ego_y.dtype != jnp.float32
+        or ego_z.dtype != jnp.float32
+        or ego_yaw.dtype != jnp.float32
+        or ego_corners_xy.dtype != jnp.float32
+        or rg_x.dtype != jnp.float32
+        or roadgraph_points.y.dtype != jnp.float32
+        or roadgraph_points.z.dtype != jnp.float32
+        or roadgraph_points.dir_x.dtype != jnp.float32
+        or roadgraph_points.dir_y.dtype != jnp.float32
+        or roadgraph_points.types.dtype != jnp.int32
+        or roadgraph_points.valid.dtype != jnp.bool_
+    ):
+        return False
+    return _ck.can_use_cuda_ffi(
+        ego_x,
+        ego_y,
+        ego_z,
+        ego_yaw,
+        ego_corners_xy,
+        rg_x,
+        roadgraph_points.y,
+        roadgraph_points.z,
+        roadgraph_points.dir_x,
+        roadgraph_points.dir_y,
+    )
+
+
+def _fused_roadgraph_scan_1d_cuda(
+    ego_x: jax.Array,
+    ego_y: jax.Array,
+    ego_z: jax.Array,
+    ego_yaw: jax.Array,
+    ego_corners_xy: jax.Array,
+    roadgraph_points: datatypes.RoadgraphPoints,
+    *,
+    need_lane_idx: bool,
+    need_ddc: bool,
+    need_offroad: bool,
+    rg_prior: tuple[jax.Array, jax.Array, jax.Array] | None,
+    return_max_sq: bool,
+) -> tuple[jax.Array | None, ...]:
+    c_lane_idx, c_idx_al, c_idx_mi, c_idx_ed, max_win_sq = _ck.fused_rg_scan_cuda(
+        ego_x,
+        ego_y,
+        ego_z,
+        jnp.cos(ego_yaw),
+        jnp.sin(ego_yaw),
+        ego_corners_xy,
+        roadgraph_points.x,
+        roadgraph_points.y,
+        roadgraph_points.z,
+        roadgraph_points.dir_x,
+        roadgraph_points.dir_y,
+        roadgraph_points.types,
+        roadgraph_points.valid,
+        need_lane_idx=need_lane_idx,
+        need_ddc=need_ddc,
+        need_offroad=need_offroad,
+    )
+    lane_idx = c_lane_idx if need_lane_idx else None
+    ego_wrongway = (
+        _ddc_wrongway_from_indices(ego_corners_xy, roadgraph_points, c_idx_al, c_idx_mi) if need_ddc else None
+    )
+    offroad_val = (
+        _offroad_algo_exact_from_edge_indices(
+            ego_corners_xy,
+            roadgraph_points,
+            c_idx_ed,
+            rg_prior=rg_prior,
+        )
+        if need_offroad
+        else None
+    )
+    if return_max_sq:
+        return lane_idx, ego_wrongway, offroad_val, max_win_sq
+    return lane_idx, ego_wrongway, offroad_val
+
+
+def _reduce_argmin_slots(
+    inputs: list[jax.Array],
+    inits: list[jax.Array],
+    use_ad_safe: bool,
+) -> tuple[jax.Array, ...]:
+    if not use_ad_safe:
+        return jax.lax.reduce(tuple(inputs), tuple(inits), _argmin_tuple_canon, dimensions=(0,))
+    reduced_list: list[jax.Array] = []
+    for k in range(0, len(inputs), 2):
+        d_arr = inputs[k]
+        win_i = jnp.argmin(d_arr).astype(jnp.int32)
+        reduced_list.extend((d_arr[win_i], win_i))
+    return tuple(reduced_list)
+
+
+def _unpack_fused_scan_results(
+    reduced: tuple[jax.Array, ...],
+    ego_corners_xy: jax.Array,
+    roadgraph_points: datatypes.RoadgraphPoints,
+    *,
+    lane_slot: int,
+    ddc_slots: list[tuple[int, int]],
+    offroad_slots: list[int],
+    need_lane_idx: bool,
+    need_ddc: bool,
+    need_offroad: bool,
+    rg_prior: tuple[jax.Array, jax.Array, jax.Array] | None,
+    return_max_sq: bool,
+    sq_dtype: jnp.dtype,
+    max_idx: jax.Array,
+) -> tuple[jax.Array | None, ...]:
+    def _safe_idx(raw_i: jax.Array) -> jax.Array:
+        return jnp.where(raw_i == max_idx, jnp.int32(0), raw_i)
+
+    lane_idx = _safe_idx(reduced[lane_slot + 1]) if need_lane_idx else None
+    if need_ddc:
+        idx_al = _safe_idx(jnp.stack([reduced[s_al + 1] for s_al, _ in ddc_slots], axis=0))
+        idx_mi = _safe_idx(jnp.stack([reduced[s_mi + 1] for _, s_mi in ddc_slots], axis=0))
+        ego_wrongway = _ddc_wrongway_from_indices(ego_corners_xy, roadgraph_points, idx_al, idx_mi)
+    else:
+        ego_wrongway = None
+    if need_offroad:
+        idx_ed = _safe_idx(jnp.stack([reduced[s_ed + 1] for s_ed in offroad_slots], axis=0))
+        offroad_val = _offroad_algo_exact_from_edge_indices(
+            ego_corners_xy,
+            roadgraph_points,
+            idx_ed,
+            rg_prior=rg_prior,
+        )
+    else:
+        offroad_val = None
+    if return_max_sq:
+        win_sqs = [reduced[k] for k in range(0, len(reduced), 2)]
+        max_win_sq = jnp.max(jnp.stack(win_sqs, axis=0)) if win_sqs else jnp.asarray(0.0, dtype=sq_dtype)
+        return lane_idx, ego_wrongway, offroad_val, max_win_sq
+    return lane_idx, ego_wrongway, offroad_val
+
+
 def _fused_roadgraph_scan_1d(
     ego_x: jax.Array,
     ego_y: jax.Array,
@@ -137,12 +296,29 @@ def _fused_roadgraph_scan_1d(
     need_lane_idx: bool,
     need_ddc: bool,
     need_offroad: bool,
-) -> tuple[jax.Array | None, jax.Array | None, jax.Array | None]:
+    rg_prior: tuple[jax.Array, jax.Array, jax.Array] | None = None,
+    return_max_sq: bool = False,
+) -> tuple[jax.Array | None, ...]:
     """Single-pass 1D roadgraph scan fusing lane-center lookup, DDC, and algo_exact offroad.
 
     Reads ``roadgraph_points`` once across ``P`` points with 0-ULP bit-exact NaN
     and tie-breaking parity against the standalone metrics.
     """
+    if _can_use_fused_rg_scan_cuda(ego_x, ego_y, ego_z, ego_yaw, ego_corners_xy, roadgraph_points):
+        return _fused_roadgraph_scan_1d_cuda(
+            ego_x,
+            ego_y,
+            ego_z,
+            ego_yaw,
+            ego_corners_xy,
+            roadgraph_points,
+            need_lane_idx=need_lane_idx,
+            need_ddc=need_ddc,
+            need_offroad=need_offroad,
+            rg_prior=rg_prior,
+            return_max_sq=return_max_sq,
+        )
+
     rg_x = roadgraph_points.x
     rg_y = roadgraph_points.y
     rg_z = roadgraph_points.z
@@ -204,21 +380,36 @@ def _fused_roadgraph_scan_1d(
                 inits.extend((inf_val, max_idx))
                 offroad_slots.append(s_ed)
 
-    reduced = jax.lax.reduce(tuple(inputs), tuple(inits), _argmin_tuple_canon, dimensions=(0,))
-
-    lane_idx = reduced[lane_slot + 1] if need_lane_idx else None
-    if need_ddc:
-        idx_al = jnp.stack([reduced[s_al + 1] for s_al, _ in ddc_slots], axis=0)
-        idx_mi = jnp.stack([reduced[s_mi + 1] for _, s_mi in ddc_slots], axis=0)
-        ego_wrongway = _ddc_wrongway_from_indices(ego_corners_xy, roadgraph_points, idx_al, idx_mi)
-    else:
-        ego_wrongway = None
-    if need_offroad:
-        idx_ed = jnp.stack([reduced[s_ed + 1] for s_ed in offroad_slots], axis=0)
-        offroad_val = _offroad_algo_exact_from_edge_indices(ego_corners_xy, roadgraph_points, idx_ed)
-    else:
-        offroad_val = None
-    return lane_idx, ego_wrongway, offroad_val
+    use_ad_safe = _ck._has_ad_tracer(
+        (
+            ego_x,
+            ego_y,
+            ego_z,
+            ego_yaw,
+            ego_corners_xy,
+            rg_x,
+            rg_y,
+            rg_z,
+            roadgraph_points.dir_x,
+            roadgraph_points.dir_y,
+        ),
+    )
+    reduced = _reduce_argmin_slots(inputs, inits, use_ad_safe)
+    return _unpack_fused_scan_results(
+        reduced,
+        ego_corners_xy,
+        roadgraph_points,
+        lane_slot=lane_slot,
+        ddc_slots=ddc_slots,
+        offroad_slots=offroad_slots,
+        need_lane_idx=need_lane_idx,
+        need_ddc=need_ddc,
+        need_offroad=need_offroad,
+        rg_prior=rg_prior,
+        return_max_sq=return_max_sq,
+        sq_dtype=dz2.dtype,
+        max_idx=max_idx,
+    )
 
 
 def _is_ego_driving_into_oncoming_from_ego(
@@ -250,10 +441,32 @@ def _is_ego_driving_into_oncoming_from_ego(
         d_al.shape,
     )
 
-    inf_val = jnp.asarray(jnp.inf, dtype=d_al.dtype)
-    max_idx = jnp.int32(jnp.iinfo(jnp.int32).max)
-    init = (inf_val, max_idx, inf_val, max_idx)
-    _, idx_al, _, idx_mi = jax.lax.reduce((d_al, idx_grid, d_mi, idx_grid), init, _argmin_2way_canon, dimensions=(1,))
+    if _ck._has_ad_tracer(
+        (
+            ego_corners_xy,
+            ego_z,
+            ego_yaw,
+            roadgraph_points.x,
+            roadgraph_points.y,
+            roadgraph_points.z,
+            roadgraph_points.dir_x,
+            roadgraph_points.dir_y,
+        ),
+    ):
+        idx_al = jnp.argmin(d_al, axis=1).astype(jnp.int32)
+        idx_mi = jnp.argmin(d_mi, axis=1).astype(jnp.int32)
+    else:
+        inf_val = jnp.asarray(jnp.inf, dtype=d_al.dtype)
+        max_idx = jnp.int32(jnp.iinfo(jnp.int32).max)
+        init = (inf_val, max_idx, inf_val, max_idx)
+        _, idx_al, _, idx_mi = jax.lax.reduce(
+            (d_al, idx_grid, d_mi, idx_grid),
+            init,
+            _argmin_2way_canon,
+            dimensions=(1,),
+        )
+        idx_al = jnp.where(idx_al == max_idx, jnp.int32(0), idx_al)
+        idx_mi = jnp.where(idx_mi == max_idx, jnp.int32(0), idx_mi)
 
     return _ddc_wrongway_from_indices(ego_corners_xy, roadgraph_points, idx_al, idx_mi)
 

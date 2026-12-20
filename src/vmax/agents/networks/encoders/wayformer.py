@@ -117,25 +117,20 @@ def _self_attn_direct(
     head_features: int,
     dtype: jnp.dtype,
 ) -> jax.Array:
-    """Self-attention with fused FP32 QKV GEMM (0-ULP) and separate BF16 GEMMs."""
+    """Self-attention with single fused QKV GEMM across FP32, FP16, and BF16."""
     bs, seq_len = x.shape[0], x.shape[1]
     dim = heads * head_features
     scale = jnp.asarray(head_features**-0.5, dtype)
 
     x = x.astype(dtype)
-    if dtype == jnp.float32:
-        wqkv = jnp.concatenate(
-            [params["Dense_0"]["kernel"], params["Dense_1"]["kernel"], params["Dense_2"]["kernel"]],
-            axis=-1,
-        ).astype(dtype)
-        q, k, v = jnp.split(jnp.dot(x, wqkv), 3, axis=-1)
-        q = q.reshape(bs, seq_len, heads, head_features) * scale
-        k = k.reshape(bs, seq_len, heads, head_features)
-        v = v.reshape(bs, seq_len, heads, head_features)
-    else:
-        q = jnp.dot(x, params["Dense_0"]["kernel"].astype(dtype)).reshape(bs, seq_len, heads, head_features) * scale
-        k = jnp.dot(x, params["Dense_1"]["kernel"].astype(dtype)).reshape(bs, seq_len, heads, head_features)
-        v = jnp.dot(x, params["Dense_2"]["kernel"].astype(dtype)).reshape(bs, seq_len, heads, head_features)
+    wqkv = jnp.concatenate(
+        [params["Dense_0"]["kernel"], params["Dense_1"]["kernel"], params["Dense_2"]["kernel"]],
+        axis=-1,
+    ).astype(dtype)
+    q, k, v = jnp.split(jnp.dot(x, wqkv), 3, axis=-1)
+    q = q.reshape(bs, seq_len, heads, head_features) * scale
+    k = k.reshape(bs, seq_len, heads, head_features)
+    v = v.reshape(bs, seq_len, heads, head_features)
 
     sim = jnp.einsum("b i h d, b j h d -> b h i j", q, k).astype(jnp.float32)
     attn = nn.softmax(sim, axis=-1).astype(dtype)
@@ -208,41 +203,15 @@ def _batched_self_attn(
     dim = heads * head_features
     scale = jnp.asarray(head_features**-0.5, dtype)
     x = x.astype(dtype)
-    if dtype == jnp.float32:
-        wqkv = jnp.concatenate(
-            [params["Dense_0"]["kernel"], params["Dense_1"]["kernel"], params["Dense_2"]["kernel"]],
-            axis=-1,
-        ).astype(dtype)
-        qkv = jax.lax.dot_general(x, wqkv, (((3,), (1,)), ((0,), (0,))))
-        q, k, v = jnp.split(qkv, 3, axis=-1)
-        q = q.reshape(num_mod, bs, seq_len, heads, head_features) * scale
-        k = k.reshape(num_mod, bs, seq_len, heads, head_features)
-        v = v.reshape(num_mod, bs, seq_len, heads, head_features)
-    else:
-        q = (
-            jax.lax.dot_general(x, params["Dense_0"]["kernel"].astype(dtype), (((3,), (1,)), ((0,), (0,)))).reshape(
-                num_mod,
-                bs,
-                seq_len,
-                heads,
-                head_features,
-            )
-            * scale
-        )
-        k = jax.lax.dot_general(x, params["Dense_1"]["kernel"].astype(dtype), (((3,), (1,)), ((0,), (0,)))).reshape(
-            num_mod,
-            bs,
-            seq_len,
-            heads,
-            head_features,
-        )
-        v = jax.lax.dot_general(x, params["Dense_2"]["kernel"].astype(dtype), (((3,), (1,)), ((0,), (0,)))).reshape(
-            num_mod,
-            bs,
-            seq_len,
-            heads,
-            head_features,
-        )
+    wqkv = jnp.concatenate(
+        [params["Dense_0"]["kernel"], params["Dense_1"]["kernel"], params["Dense_2"]["kernel"]],
+        axis=-1,
+    ).astype(dtype)
+    qkv = jax.lax.dot_general(x, wqkv, (((3,), (1,)), ((0,), (0,))))
+    q, k, v = jnp.split(qkv, 3, axis=-1)
+    q = q.reshape(num_mod, bs, seq_len, heads, head_features) * scale
+    k = k.reshape(num_mod, bs, seq_len, heads, head_features)
+    v = v.reshape(num_mod, bs, seq_len, heads, head_features)
     sim = jnp.einsum("m b i h d, m b j h d -> m b h i j", q, k).astype(jnp.float32)
     attn = nn.softmax(sim, axis=-1).astype(dtype)
     ao = jnp.einsum("m b h i j, m b j h d -> m b i h d", attn, v).reshape(num_mod, bs, seq_len, dim)

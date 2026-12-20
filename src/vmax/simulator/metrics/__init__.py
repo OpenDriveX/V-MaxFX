@@ -12,12 +12,14 @@ import jax.numpy as jnp
 from waymax import datatypes
 from waymax import env as waymax_env
 from waymax.metrics import abstract_metric
+from waymax.metrics import imitation as _wm_imitation_metrics
 from waymax.metrics import metric_factory as _wm_metric_factory
 from waymax.metrics import overlap as _wm_overlap_metrics
 from waymax.metrics import roadgraph as _wm_rg_metrics
 from waymax.metrics import route as _wm_route_metrics
 from waymax.utils import geometry
 
+from vmax import _cuda_kernels as _ck
 from vmax import mode as _mode
 from vmax.simulator import constants, operations
 from vmax.simulator.metrics import comfort as _comfort_mod
@@ -190,6 +192,53 @@ def _eval_shared_kinematic_metrics(
     return out
 
 
+def _run_shared_rg_metrics(
+    state: datatypes.SimulatorState,
+    ego_x: jax.Array,
+    ego_y: jax.Array,
+    ego_z: jax.Array,
+    ego_yaw: jax.Array,
+    ego_corners_xy: jax.Array | None,
+    *,
+    need_lane_idx: bool,
+    need_ddc: bool,
+    fuse_offroad: bool,
+    rg_prior: tuple[jax.Array, jax.Array, jax.Array] | None,
+    return_max_rg_sq: bool,
+) -> tuple[jax.Array | None, jax.Array | None, jax.Array | None, jax.Array | None]:
+    num_rg_scans = int(need_lane_idx) + int(need_ddc) + int(fuse_offroad)
+    if num_rg_scans >= 2 and state.shape == ():
+        scan_out = _ddc_mod._fused_roadgraph_scan_1d(
+            ego_x,
+            ego_y,
+            ego_z,
+            ego_yaw,
+            ego_corners_xy,
+            state.roadgraph_points,
+            need_lane_idx=need_lane_idx,
+            need_ddc=need_ddc,
+            need_offroad=fuse_offroad,
+            rg_prior=rg_prior,
+            return_max_sq=return_max_rg_sq,
+        )
+        if return_max_rg_sq:
+            return scan_out
+        return (*scan_out, None)
+
+    max_rg_sq = jnp.float32(jnp.inf if num_rg_scans > 0 else 0.0) if return_max_rg_sq else None
+    nearest_lane_idx = (
+        _metric_utils.get_closest_lane_center_idx(jnp.array([ego_x, ego_y, ego_z]), state.roadgraph_points)
+        if need_lane_idx
+        else None
+    )
+    ego_wrongway = (
+        _ddc_mod._is_ego_driving_into_oncoming_from_ego(ego_corners_xy, ego_z, ego_yaw, state.roadgraph_points)
+        if need_ddc
+        else None
+    )
+    return nearest_lane_idx, ego_wrongway, None, max_rg_sq
+
+
 def _eval_shared_lane_and_comfort_metrics(
     state: datatypes.SimulatorState,
     shared_objs: dict[str, abstract_metric.AbstractMetric],
@@ -197,6 +246,8 @@ def _eval_shared_lane_and_comfort_metrics(
     need_comfort_reward: bool,
     fuse_offroad: bool = False,
     fuse_overlap: bool = False,
+    rg_prior: tuple[jax.Array, jax.Array, jax.Array] | None = None,
+    return_max_rg_sq: bool = False,
 ) -> tuple[dict[str, abstract_metric.MetricResult], dict[str, jax.Array]]:
     metric_dict: dict[str, abstract_metric.MetricResult] = {}
     extras: dict[str, jax.Array] = {}
@@ -221,37 +272,26 @@ def _eval_shared_lane_and_comfort_metrics(
         )
         ego_corners_xy = geometry.corners_from_bbox(ego_5dof)
 
-    nearest_lane_idx = None
-    ego_wrongway = None
-    num_rg_scans = int(need_lane_idx) + int(need_ddc) + int(fuse_offroad)
-    if num_rg_scans >= 2 and state.shape == ():
-        nearest_lane_idx, ego_wrongway, offroad_val = _ddc_mod._fused_roadgraph_scan_1d(
-            ego_x,
-            ego_y,
-            ego_z,
-            ego_yaw,
-            ego_corners_xy,
-            state.roadgraph_points,
-            need_lane_idx=need_lane_idx,
-            need_ddc=need_ddc,
-            need_offroad=fuse_offroad,
+    nearest_lane_idx, ego_wrongway, offroad_val, max_rg_sq = _run_shared_rg_metrics(
+        state,
+        ego_x,
+        ego_y,
+        ego_z,
+        ego_yaw,
+        ego_corners_xy,
+        need_lane_idx=need_lane_idx,
+        need_ddc=need_ddc,
+        fuse_offroad=fuse_offroad,
+        rg_prior=rg_prior,
+        return_max_rg_sq=return_max_rg_sq,
+    )
+    if max_rg_sq is not None:
+        extras["max_rg_sq"] = max_rg_sq
+    if offroad_val is not None:
+        metric_dict["offroad"] = abstract_metric.MetricResult.create_and_validate(
+            offroad_val,
+            jnp.ones_like(offroad_val, dtype=jnp.bool_),
         )
-        if fuse_offroad:
-            metric_dict["offroad"] = abstract_metric.MetricResult.create_and_validate(
-                offroad_val,
-                jnp.ones_like(offroad_val, dtype=jnp.bool_),
-            )
-    else:
-        if need_lane_idx:
-            ego_xyz = jnp.array([ego_x, ego_y, ego_z])
-            nearest_lane_idx = _metric_utils.get_closest_lane_center_idx(ego_xyz, state.roadgraph_points)
-        if need_ddc:
-            ego_wrongway = _ddc_mod._is_ego_driving_into_oncoming_from_ego(
-                ego_corners_xy,
-                ego_z,
-                ego_yaw,
-                state.roadgraph_points,
-            )
 
     ego_on_ml = None
     if "on_multiple_lanes" in shared_objs or "at_fault_collision" in shared_objs:
@@ -397,12 +437,191 @@ def _eval_shared_route_metrics_with_prev(
     return out, prev_prog
 
 
+_ALL14_METRIC_CLASSES = {
+    "log_divergence": _wm_imitation_metrics.LogDivergenceMetric,
+    "overlap": _wm_overlap_metrics.OverlapMetric,
+    "offroad": _wm_rg_metrics.OffroadMetric,
+    "sdc_wrongway": _wm_rg_metrics.WrongWayMetric,
+    "sdc_progression": _wm_route_metrics.ProgressionMetric,
+    "sdc_off_route": _wm_route_metrics.OffRouteMetric,
+    "run_red_light": RunRedLightMetric,
+    "ttc": TimeToCollisionMetric,
+    "at_fault_collision": AtFaultCollisionMetric,
+    "comfort": ComfortMetric,
+    "speed_limit": SpeedLimitViolationMetric,
+    "on_multiple_lanes": OnMultipleLanesMetric,
+    "driving_direction_compliance": DrivingDirectionComplianceMetric,
+    "progress_ratio_nuplan": ProgressRatioMetric,
+}
+
+
+def _can_use_all14_metrics_cuda(
+    state: datatypes.SimulatorState,
+    metrics_to_run: tuple[str, ...],
+    rg_prior: tuple[jax.Array, jax.Array, jax.Array] | None,
+) -> tuple[bool, list[str]]:
+    """Return ``(ok, extra_metric_names)`` if the single-CTA all-14 CUDA kernel applies."""
+    if _mode.is_math_exact() or state.shape != () or state.sdc_paths is None or state.log_traffic_light is None:
+        return False, []
+    std_hits = 0
+    extra_names: list[str] = []
+    for name in metrics_to_run:
+        exp_cls = _ALL14_METRIC_CLASSES.get(name)
+        if exp_cls is not None and type(_wm_metric_factory._METRICS_REGISTRY.get(name)) is exp_cls:
+            std_hits += 1
+        else:
+            extra_names.append(name)
+    if std_hits < 6:
+        return False, []
+
+    st, lt, rg, sp, tl = (
+        state.sim_trajectory,
+        state.log_trajectory,
+        state.roadgraph_points,
+        state.sdc_paths,
+        state.log_traffic_light,
+    )
+    if (
+        st.x.ndim != 2
+        or st.x.shape[0] < 1
+        or not (11 <= st.x.shape[1] <= 128)
+        or rg.x.ndim != 1
+        or rg.x.shape[0] < 1
+        or sp.x.ndim != 2
+        or not (1 <= sp.x.shape[0] <= 128)
+        or sp.x.shape[1] < 1
+        or tl.state.ndim != 2
+        or tl.state.shape[0] < 1
+    ):
+        return False, []
+
+    f32_arrays = (
+        st.x, st.y, st.z, st.vel_x, st.vel_y, st.yaw, st.length, st.width,
+        lt.x, lt.y, lt.vel_x, lt.vel_y,
+        rg.x, rg.y, rg.z, rg.dir_x, rg.dir_y,
+        sp.x, sp.y, sp.arc_length,
+    )
+    if rg_prior is not None:
+        f32_arrays = (*f32_arrays, rg_prior[0], rg_prior[1])
+        if rg_prior[2].dtype != jnp.bool_:
+            return False, []
+    if any(a.dtype != jnp.float32 for a in f32_arrays):
+        return False, []
+    i32_arrays = (
+        state.object_metadata.object_types, state.timestep,
+        rg.ids, rg.types, sp.ids, tl.state, tl.lane_ids,
+    )
+    if any(a.dtype != jnp.int32 for a in i32_arrays):
+        return False, []
+    b8_arrays = (st.valid, lt.valid, state.object_metadata.is_sdc, rg.valid, sp.valid, sp.on_route)
+    if any(a.dtype != jnp.bool_ for a in b8_arrays):
+        return False, []
+    if not _ck.can_use_cuda_ffi(*f32_arrays):
+        return False, []
+    return True, extra_names
+
+
+def _compute_all14_metrics_cuda(
+    state: datatypes.SimulatorState,
+    metrics_to_run: tuple[str, ...],
+    *,
+    rg_prior: tuple[jax.Array, jax.Array, jax.Array] | None,
+    need_comfort_reward: bool,
+    need_prev_progression: bool,
+    return_max_rg_sq: bool,
+) -> tuple[dict[str, abstract_metric.MetricResult], dict[str, jax.Array]]:
+    st, lt, rg, sp, tl = (
+        state.sim_trajectory,
+        state.log_trajectory,
+        state.roadgraph_points,
+        state.sdc_paths,
+        state.log_traffic_light,
+    )
+    use_prior = rg_prior is not None
+    p_dx, p_dy, p_same = rg_prior if use_prior else (rg.dir_x, rg.dir_y, rg.valid)
+    sp_on_route_1d = sp.on_route[:, 0] if sp.on_route.ndim == 2 else sp.on_route
+    outs = _ck.all14_metrics_algo_cuda(
+        st.x, st.y, st.z, st.vel_x, st.vel_y, st.yaw, st.length, st.width, st.valid,
+        lt.x, lt.y, lt.vel_x, lt.vel_y, lt.valid,
+        state.object_metadata.is_sdc, state.object_metadata.object_types, state.timestep,
+        rg.x, rg.y, rg.z, rg.dir_x, rg.dir_y, rg.ids, rg.types, rg.valid,
+        p_dx, p_dy, p_same,
+        sp.x, sp.y, sp.arc_length, sp.ids, sp.valid, sp_on_route_1d,
+        tl.state, tl.lane_ids,
+        use_rg_prior=use_prior,
+        need_comfort_reward=need_comfort_reward,
+        need_prev_prog=need_prev_progression,
+    )
+    (
+        ld_v, ld_m, ov_v, ov_m, off_v, ww_v, ww_m, pr_v, pr_m, or_v, or_m,
+        rl_v, ttc_v, afc_v, cmf_v, cmf_m, sl_v, oml_v, ddc_v, prn_v,
+        cmf_rew, prev_prog, max_rg_sq,
+    ) = outs
+    true_b = jnp.bool_(True)
+    true_f = jnp.float32(1.0)
+    all_res = {
+        "log_divergence": abstract_metric.MetricResult.create_and_validate(ld_v, ld_m),
+        "overlap": abstract_metric.MetricResult.create_and_validate(ov_v, ov_m),
+        "offroad": abstract_metric.MetricResult.create_and_validate(off_v, true_b),
+        "sdc_wrongway": abstract_metric.MetricResult.create_and_validate(ww_v, ww_m),
+        "sdc_progression": abstract_metric.MetricResult.create_and_validate(pr_v, pr_m),
+        "sdc_off_route": abstract_metric.MetricResult.create_and_validate(or_v, or_m),
+        "run_red_light": abstract_metric.MetricResult.create_and_validate(rl_v, true_b),
+        "ttc": abstract_metric.MetricResult.create_and_validate(ttc_v, true_b),
+        "at_fault_collision": abstract_metric.MetricResult.create_and_validate(afc_v, true_b),
+        "comfort": abstract_metric.MetricResult.create_and_validate(cmf_v, cmf_m),
+        "speed_limit": abstract_metric.MetricResult.create_and_validate(sl_v, true_b),
+        "on_multiple_lanes": abstract_metric.MetricResult.create_and_validate(oml_v, true_b),
+        "driving_direction_compliance": abstract_metric.MetricResult(value=ddc_v, valid=true_f),
+        "progress_ratio_nuplan": abstract_metric.MetricResult.create_and_validate(prn_v, true_b),
+    }
+    wanted = set(metrics_to_run)
+    metric_dict = {k: v for k, v in all_res.items() if k in wanted}
+    extras: dict[str, jax.Array] = {}
+    if need_comfort_reward:
+        extras["comfort_reward"] = cmf_rew
+    if need_prev_progression:
+        extras["prev_progression"] = prev_prog
+    if return_max_rg_sq:
+        extras["max_rg_sq"] = max_rg_sq
+    return metric_dict, extras
+
+
+def _try_all14_metrics_cuda(
+    base_env: waymax_env.PlanningAgentEnvironment,
+    state: datatypes.SimulatorState,
+    metrics_tuple: tuple[str, ...],
+    *,
+    rg_prior: tuple[jax.Array, jax.Array, jax.Array] | None,
+    need_comfort_reward: bool,
+    need_prev_progression: bool,
+    return_max_rg_sq: bool,
+) -> tuple[dict[str, abstract_metric.MetricResult], dict[str, jax.Array]] | None:
+    with _mode.precision_mode(_mode.get_precision_mode(base_env.config.precision_mode)):
+        use_all14_cuda, extra_names = _can_use_all14_metrics_cuda(state, metrics_tuple, rg_prior)
+        if not use_all14_cuda:
+            return None
+        metric_dict, extras = _compute_all14_metrics_cuda(
+            state,
+            metrics_tuple,
+            rg_prior=rg_prior,
+            need_comfort_reward=need_comfort_reward,
+            need_prev_progression=need_prev_progression,
+            return_max_rg_sq=return_max_rg_sq,
+        )
+        if extra_names:
+            metric_dict.update(base_env._compute_metrics_impl(state, metrics_to_run=extra_names))
+        return metric_dict, extras
+
+
 def compute_shared_metrics(
     env: Any,
     state: datatypes.SimulatorState,
     *,
     need_comfort_reward: bool = False,
     need_prev_progression: bool = False,
+    rg_prior: tuple[jax.Array, jax.Array, jax.Array] | None = None,
+    return_max_rg_sq: bool = False,
 ) -> tuple[dict[str, abstract_metric.MetricResult], dict[str, jax.Array]]:
     """Compute environment metrics sharing ego state, lane-center lookup, route scans, and SavGol kinematics.
 
@@ -414,7 +633,20 @@ def compute_shared_metrics(
     if base_env is None:
         return env.metrics(state), {}
 
-    shared_objs, other_names = _partition_shared_metrics(tuple(base_env.config.metrics.metrics_to_run))
+    metrics_tuple = tuple(base_env.config.metrics.metrics_to_run)
+    cuda_res = _try_all14_metrics_cuda(
+        base_env,
+        state,
+        metrics_tuple,
+        rg_prior=rg_prior,
+        need_comfort_reward=need_comfort_reward,
+        need_prev_progression=need_prev_progression,
+        return_max_rg_sq=return_max_rg_sq,
+    )
+    if cuda_res is not None:
+        return cuda_res
+
+    shared_objs, other_names = _partition_shared_metrics(metrics_tuple)
     can_fuse_prev_prog = (
         need_prev_progression
         and state.shape == ()
@@ -480,9 +712,13 @@ def compute_shared_metrics(
                 need_comfort_reward=need_comfort_reward,
                 fuse_offroad=fuse_offroad,
                 fuse_overlap=fuse_overlap,
+                rg_prior=rg_prior,
+                return_max_rg_sq=return_max_rg_sq,
             )
             metric_dict.update(shared_dict)
             extras.update(shared_extras)
+        if return_max_rg_sq and "max_rg_sq" not in extras:
+            extras["max_rg_sq"] = jnp.float32(jnp.inf if ("offroad" in other_names) else 0.0)
         return metric_dict, extras
 
 

@@ -10,9 +10,9 @@ Precision modes (``algo_exact`` vs ``math_exact``) synchronize directly with
 environment variables, context managers, and runtime setters always stay aligned
 across both libraries without coupling V-Max logic into waymaxFX.
 
-Compute dtype (``float32`` default, ``bfloat16`` opt-in) is strictly orthogonal
-to ``precision_mode`` so BF16 training acceleration never pollutes ``algo_exact``
-evaluation. ``mode_aware_jit`` and ``mode_aware_pmap`` isolate compiled XLA
+Compute dtype (``float32`` default, ``bfloat16`` / ``float16`` opt-in) is strictly orthogonal
+to ``precision_mode`` so mixed-precision acceleration never pollutes ``algo_exact``
+FP32 evaluation. ``mode_aware_jit`` and ``mode_aware_pmap`` isolate compiled XLA
 executables across ``(precision_mode, compute_dtype)`` and support both free
 functions and bound class methods.
 """
@@ -64,10 +64,12 @@ def _parse_dtype(dtype: Any) -> jnp.dtype:
             return jnp.dtype(jnp.float32)
         if key in ("bf16", "bfloat16"):
             return jnp.dtype(jnp.bfloat16)
-        raise ValueError(f"Unsupported compute dtype {dtype!r}; expected 'float32' or 'bfloat16'.")
+        if key in ("fp16", "float16", "f16"):
+            return jnp.dtype(jnp.float16)
+        raise ValueError(f"Unsupported compute dtype {dtype!r}; expected 'float32', 'bfloat16', or 'float16'.")
     dt = jnp.dtype(dtype)
-    if dt not in (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16)):
-        raise ValueError(f"Unsupported compute dtype {dt}; expected float32 or bfloat16.")
+    if dt not in (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16)):
+        raise ValueError(f"Unsupported compute dtype {dt}; expected float32, bfloat16, or float16.")
     return dt
 
 
@@ -90,7 +92,7 @@ def get_compute_dtype() -> jnp.dtype:
 
 
 def set_compute_dtype(dtype: str | Any | None) -> jnp.dtype:
-    """Sets process-level default opt-in compute dtype (``float32`` or ``bfloat16``)."""
+    """Sets process-level default opt-in compute dtype (``float32``, ``bfloat16``, or ``float16``)."""
     global _EXPLICIT_DEFAULT_DTYPE
     _EXPLICIT_DEFAULT_DTYPE = None if dtype is None else _parse_dtype(dtype)
     return get_compute_dtype()

@@ -89,31 +89,31 @@ class BraxWrapper(Wrapper):
             metrics = self.env.metrics(state) if raw_metrics is None else raw_metrics
             return {key: metric.value for key, metric in metrics.items()}
 
-    def reset(self, state: datatypes.SimulatorState, rng: jax.Array | None = None) -> EnvTransition:
-        """Reset the environment and initializes the simulation state.
-
-        This initializer sets the initial env_transition and fills the initial simulation
-        trajectory with invalid values.
-
-        Args:
-            state: An uninitialized state.
-            rng: Random key for initializing the state.
-
-        Returns:
-            The initialized simulation state.
-
-        """
+    def _reset_impl(
+        self,
+        state: datatypes.SimulatorState,
+        rng: jax.Array | None = None,
+        *,
+        need_obs: bool = True,
+        need_metrics: bool = True,
+        metric_keys: tuple[str, ...] | None = None,
+    ) -> EnvTransition:
+        """Internal reset that can skip unused initial observation and metric scans."""
         _wm_checks.assert_equal(state.shape, ())
 
         with _mode.precision_mode(_mode.get_precision_mode(self._precision_mode)):
             state = self.env.reset(state, rng)
 
-            obs = self.observe(state)
+            obs = self.observe(state) if need_obs else jnp.zeros((), dtype=jnp.float32)
             reward = jnp.zeros(state.shape + self.discount_spec().shape, dtype=jnp.float32)
             flag = jnp.ones(state.shape + self.discount_spec().shape, dtype=jnp.bool_)
             done = jnp.zeros(state.shape + self.discount_spec().shape, dtype=jnp.bool_)
-            raw_metrics, _ = _vmax_metrics.compute_shared_metrics(self.env, state)
-            metric_dict = self.metrics(state, raw_metrics=raw_metrics)
+            if need_metrics or metric_keys is None:
+                raw_metrics, _ = _vmax_metrics.compute_shared_metrics(self.env, state)
+                metric_dict = self.metrics(state, raw_metrics=raw_metrics)
+            else:
+                zero_f32 = jnp.zeros(state.shape, dtype=jnp.float32)
+                metric_dict = {key: zero_f32 for key in metric_keys}
 
         info = {
             "steps": jnp.zeros(state.shape, dtype=jnp.int32),
@@ -132,23 +132,46 @@ class BraxWrapper(Wrapper):
             info=info,
         )
 
-    def step(self, env_transition: EnvTransition, action: datatypes.Action) -> EnvTransition:
-        """Advance simulation by one timestep using the dynamics model.
+    def reset(self, state: datatypes.SimulatorState, rng: jax.Array | None = None) -> EnvTransition:
+        """Reset the environment and initializes the simulation state.
+
+        This initializer sets the initial env_transition and fills the initial simulation
+        trajectory with invalid values.
 
         Args:
-            env_transition: The env_transition containing the current state.
-            action: The action to apply to the current state.
+            state: An uninitialized state.
+            rng: Random key for initializing the state.
 
         Returns:
-            The next_env_transition corresponding to the transition taken.
+            The initialized simulation state.
 
         """
+        return self._reset_impl(state, rng)
+
+    def _step_impl(
+        self,
+        env_transition: EnvTransition,
+        action: datatypes.Action,
+        *,
+        rg_prior: tuple[jax.Array, jax.Array, jax.Array] | None = None,
+        return_max_rg_sq: bool = False,
+        need_obs: bool = True,
+    ) -> EnvTransition | tuple[EnvTransition, jax.Array]:
+        """Internal step supporting roadgraph predecessor info and exact distance certificates."""
         _wm_checks.assert_equal(env_transition.state.shape, ())
 
         with _mode.precision_mode(_mode.get_precision_mode(self._precision_mode)):
             next_state = self.env.step(env_transition.state, action)
 
-            obs = self.observe(next_state)
+            if not need_obs:
+                obs = env_transition.observation
+                obs_max_rg_sq = jnp.float32(0.0)
+            elif return_max_rg_sq and hasattr(self.env, "_observe_with_max_rg_sq"):
+                obs, obs_max_rg_sq = self.env._observe_with_max_rg_sq(next_state)
+            else:
+                obs = self.observe(next_state)
+                obs_max_rg_sq = jnp.float32(jnp.inf) if return_max_rg_sq else jnp.float32(0.0)
+
             # Compute all environment metrics ONCE (sharing lane lookup, sdc_paths
             # cur/prev route scans, and SavGol kinematics) and reuse across reward,
             # termination, and logging.
@@ -160,6 +183,8 @@ class BraxWrapper(Wrapper):
                 next_state,
                 need_comfort_reward=need_comfort_reward,
                 need_prev_progression=need_prev_progression,
+                rg_prior=rg_prior,
+                return_max_rg_sq=return_max_rg_sq,
             )
             reward = self.reward_from_metrics(
                 next_state,
@@ -181,7 +206,7 @@ class BraxWrapper(Wrapper):
             "scenario_id": env_transition.info["scenario_id"],
         }
 
-        return EnvTransition(
+        next_tr = EnvTransition(
             state=next_state,
             reward=reward,
             observation=obs,
@@ -190,6 +215,23 @@ class BraxWrapper(Wrapper):
             metrics=metric_dict,
             info=info,
         )
+        if return_max_rg_sq:
+            met_max_rg_sq = metric_extras.get("max_rg_sq", jnp.float32(jnp.inf))
+            return next_tr, jnp.maximum(met_max_rg_sq, obs_max_rg_sq)
+        return next_tr
+
+    def step(self, env_transition: EnvTransition, action: datatypes.Action) -> EnvTransition:
+        """Advance simulation by one timestep using the dynamics model.
+
+        Args:
+            env_transition: The env_transition containing the current state.
+            action: The action to apply to the current state.
+
+        Returns:
+            The next_env_transition corresponding to the transition taken.
+
+        """
+        return self._step_impl(env_transition, action)
 
 
 class VmapWrapper(Wrapper):
