@@ -4,11 +4,23 @@ Full-scale validation speed, training step throughput, and 27-metric parity comp
 
 ## Setup
 
-- Hardware: single NVIDIA GeForce RTX 4090 (same-card comparison under identical memory limits)
-- Dataset: full **Waymo Open Motion Dataset (WOMD)** validation split — 44,097 scenarios (3,527,760 frames)
-- Protocol: full 44,097-scenario closed-loop evaluation plus 3-repeat rollout and SAC + Wayformer SGD step microbenchmarks
+- Hardware: single exclusive NVIDIA GeForce RTX 4090 (24 GiB, zero co-resident GPU processes)
+- Dataset: full **Waymo Open Motion Dataset (WOMD) v1.3.1** validation split — 150 shards, 44,097 scenarios (3,527,760 frames), all 27 V-Max / nuPlan metrics
+- Protocol: full 44,097-scenario closed-loop evaluation (hardware-adaptive `--batch_size auto` vs. unmodified upstream defaults and `batch_size=16`) plus 3-repeat rollout and SAC + Wayformer SGD step microbenchmarks
 
-## Full Validation Speed (44,097 Scenarios)
+## Full Validation Speed (44,097 Scenarios, Exclusive RTX 4090)
+
+| Implementation / Actor | Batch | Workers | Compile (s) | Wall Time (s) | Wall Speedup vs. Default (vs. bs=16) | GPU Compute (s) | GPU Speedup vs. Default (vs. bs=16) | GPU Throughput |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Upstream `V-Max` (`expert`, 100% default) | 1 | 4 shards | 36.97 | 3,571.69 | 1.00× | 2,391.58 | 1.00× | 18.4 sc/s |
+| Upstream `V-Max` (`expert`, tuned `bs=16`) | 16 | 8 | — | 645.69 | 5.53× (1.00×) | 519.68 | 4.60× (1.00×) | 84.9 sc/s |
+| **`V-MaxFX` (`expert`, `algo_exact`, `auto`)** | **512** | **6** | **10.49** | **74.69** | **47.82× (8.65×)** | **12.67** | **188.71× (41.01×)** | **3,479.5 sc/s** |
+| **`V-MaxFX` (`ai` Wayformer SAC, `auto`)** | **384** | **6** | **29.82** | **84.83** | — | **21.05** | — | **2,094.6 sc/s** |
+
+- Full-44,097 `expert` parity (`V-MaxFX` `auto` `bs=512` vs. upstream default `bs=1`, `max_num_rg_points=30,000`): `nuplan_aggregate_score` abs diff `2.26e-05` (`0.94191` vs. `0.94193`), `vmax_aggregate_score` abs diff `2.45e-05`, `log_divergence` abs diff `1.81e-07`, `offroad` abs diff `4.81e-11`, `overlap` abs diff `2.27e-05`; all 25 trajectory/score metrics match `bs=64` to `0.0` bit-exact.
+- `V-MaxFX` `ai` Wayformer SAC policy (`1.35M` params, FP32, `auto` `bs=384`) delivers **1.96×** wall and **2.96×** GPU compute speedup over the earlier `bs=32` auto configuration.
+
+### Earlier Dual-Mode Sweep (`batch=64` vs. `batch=16`, 44,097 Scenarios)
 
 | Implementation / Mode | Batch | Compile (s) | Wall Time (s) | Wall Speedup | GPU Compute (s) | GPU Speedup | GPU Throughput |
 |---|---:|---:|---:|---:|---:|---:|---:|

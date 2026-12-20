@@ -19,12 +19,11 @@
 
 ## V-MaxFX: Accelerated RL and IL Framework for Autonomous Driving
 
-`V-MaxFX` is a drop-in fork of [`valeoai/V-Max`](https://github.com/valeoai/V-Max) built on `waymaxFX` and JAX. Train and evaluate driving policies with existing `vmax` Hydra configs, algorithms (`sac`, `ppo`, `bc`, `bc_sac`), and encoders (`wayformer`, `mtr`, `lq`, `lqh`, `mlp`). Key features are:
+`V-MaxFX` is a drop-in fork of [`valeoai/V-Max`](https://github.com/valeoai/V-Max) built on `waymaxFX` and JAX. Train and evaluate driving policies with existing `vmax` Hydra configs and algorithms.
 
-- **Fast**: [4.2-4.8x faster end-to-end evaluation](benchmarks/README.md) across all 44,097 WOMD validation scenarios (7.4x faster GPU compute) and 10.4-11.8x faster SAC + Wayformer training steps
+- **Fast**: [47.8x faster end-to-end evaluation](benchmarks/README.md) (`188.7x` faster GPU compute) and `10.4-11.8x` faster SAC + Wayformer training steps
 - **Drop-in compatible**: preserves `import vmax`, Hydra configurations, observation extractors, rewards, and evaluation scripts
-- **Dual numerical modes**: matches upstream across all 27 metrics in `algo_exact` (`V-Max` score `0.90093` vs. `0.90090`), or enables exact body-frame comfort kinematics in `math_exact`
-- **Opt-in BF16 training**: accelerates neural updates while keeping master weights and evaluation rollouts in FP32
+- **Dual numerical modes**: matches upstream across all 27 metrics in `algo_exact`, or enables exact body-frame comfort kinematics in `math_exact`
 
 See [configuration](docs/1_config.md), the [training pipeline](docs/2_training_pipeline.md), and [evaluation](docs/6_evaluation.md) for usage details.
 
@@ -32,7 +31,7 @@ See [configuration](docs/1_config.md), the [training pipeline](docs/2_training_p
 
 `V-MaxFX` keeps precision modes synchronized with `waymaxFX` and isolates compiled caches per `(precision_mode, compute_dtype)` under `@vmax.jit` and `@vmax.pmap`:
 
-- `algo_exact` (default): matches upstream `valeoai/V-Max` observations, rewards, and evaluation scores.
+- `algo_exact`: matches upstream `valeoai/V-Max` observations, rewards, and evaluation scores.
 - `math_exact`: enables exact body-frame comfort kinematics, polynomial-boundary Savitzky-Golay derivatives, and analytical bicycle dynamics.
 
 Switch modes via environment variables (`VMAX_PRECISION_MODE`, `VMAX_COMPUTE_DTYPE`) or Python context managers:
@@ -51,10 +50,10 @@ with vmax.compute_dtype("bfloat16"):
 
 ```bash
 # With uv (NVIDIA GPU)
-uv pip install "v-maxfx[cuda13]"
+uv pip install "V-MaxFX[cuda13]"
 
 # Or pip (CPU only)
-pip install v-maxfx
+pip install V-MaxFX
 ```
 
 Preprocessed datasets with SDC paths are available on Hugging Face ([Mini](https://huggingface.co/datasets/vcharraut/V-Max_Mini_Datasets), [Full](https://huggingface.co/datasets/vcharraut/V-Max_Datasets)); pass `waymo_dataset=true` or `--waymo_dataset true` to load raw WOMD TFRecords directly.
@@ -67,8 +66,8 @@ Train policies and run batched evaluation through the standard Hydra CLI scripts
 # Train SAC with Wayformer encoder
 python -m vmax.scripts.training.train algorithm=sac network/encoder=wayformer path_dataset=/path/to/dataset
 
-# Evaluate a trained policy in parallel batches
-python -m vmax.scripts.evaluate.evaluate --sdc_actor ai --path_model <run_dir> --path_dataset /path/to/dataset --batch_size 64
+# Evaluate a trained policy
+python -m vmax.scripts.evaluate.evaluate --sdc_actor ai --path_model <run_dir> --path_dataset /path/to/dataset
 
 # Inspect local Trackio metrics
 TRACKIO_DIR=<run_dir>/trackio trackio show
