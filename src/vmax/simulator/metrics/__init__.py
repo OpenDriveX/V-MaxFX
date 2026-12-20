@@ -3,6 +3,8 @@
 
 """Module for added metrics in the simulator."""
 
+import functools
+import inspect
 from typing import Any
 
 import jax
@@ -295,6 +297,18 @@ def _eval_shared_lane_and_comfort_metrics(
     return metric_dict, extras
 
 
+@functools.lru_cache(maxsize=8)
+def _supports_curr_pidx(cls: type) -> bool:
+    """Return True if ``ProgressionMetric._compute_from_min_sq`` accepts ``curr_pidx_per_path``."""
+    fn = getattr(cls, "_compute_from_min_sq", None)
+    if fn is None:
+        return False
+    try:
+        return "curr_pidx_per_path" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def _eval_shared_route_metrics_with_prev(
     state: datatypes.SimulatorState,
     route_names: list[str],
@@ -317,6 +331,9 @@ def _eval_shared_route_metrics_with_prev(
     cur_x, cur_y, cur_v = cur_x[..., 0], cur_y[..., 0], cur_v[..., 0]
     prev_x, prev_y, prev_v = prev_x[..., 0], prev_y[..., 0], prev_v[..., 0]
 
+    prog_obj = _wm_metric_factory._METRICS_REGISTRY["sdc_progression"]
+    pass_curr_pidx = _supports_curr_pidx(type(prog_obj))
+
     q2x = jnp.stack((cur_x, prev_x), axis=0)
     q2y = jnp.stack((cur_y, prev_y), axis=0)
     cur_pidx = None
@@ -337,10 +354,13 @@ def _eval_shared_route_metrics_with_prev(
         dx = sdc_paths.x[jnp.newaxis, :, :] - q2x[:, jnp.newaxis, jnp.newaxis]
         dy = sdc_paths.y[jnp.newaxis, :, :] - q2y[:, jnp.newaxis, jnp.newaxis]
         sq_2 = jnp.where(sdc_paths.valid[jnp.newaxis, :, :], dx * dx + dy * dy, jnp.inf)
-        pidx_2 = jnp.argmin(sq_2, axis=-1)
-        min_sq_2 = jnp.take_along_axis(sq_2, pidx_2[..., jnp.newaxis], axis=-1)[..., 0]
-        cur_pidx = pidx_2[0]
-        prev_pidx = pidx_2[1]
+        if pass_curr_pidx:
+            pidx_2 = jnp.argmin(sq_2, axis=-1)
+            min_sq_2 = jnp.take_along_axis(sq_2, pidx_2[..., jnp.newaxis], axis=-1)[..., 0]
+            cur_pidx = pidx_2[0]
+            prev_pidx = pidx_2[1]
+        else:
+            min_sq_2 = jnp.min(sq_2, axis=-1)
 
     cur_min_sq = min_sq_2[0]
     prev_min_sq = min_sq_2[1]
@@ -350,34 +370,30 @@ def _eval_shared_route_metrics_with_prev(
     log_y_row = _gather_row(log_t.y)
     start_end_xy = (log_x_row[..., 0], log_y_row[..., 0], log_x_row[..., -1], log_y_row[..., -1])
 
+    def _call_prog(px: jax.Array, py: jax.Array, pv: jax.Array, msq: jax.Array, pidx: jax.Array | None):
+        if pass_curr_pidx:
+            return prog_obj._compute_from_min_sq(
+                state,
+                px,
+                py,
+                pv,
+                msq,
+                sdc_start_end_xy=start_end_xy,
+                curr_pidx_per_path=pidx,
+            )
+        return prog_obj._compute_from_min_sq(state, px, py, pv, msq, sdc_start_end_xy=start_end_xy)
+
     out: dict[str, abstract_metric.MetricResult] = {}
-    prog_obj = _wm_metric_factory._METRICS_REGISTRY["sdc_progression"]
     for name in route_names:
         if name == "sdc_wrongway":
             out[name] = _wm_metric_factory._METRICS_REGISTRY[name]._compute_from_min_sq(cur_min_sq)
         elif name == "sdc_progression":
-            out[name] = prog_obj._compute_from_min_sq(
-                state,
-                cur_x,
-                cur_y,
-                cur_v,
-                cur_min_sq,
-                sdc_start_end_xy=start_end_xy,
-                curr_pidx_per_path=cur_pidx,
-            )
+            out[name] = _call_prog(cur_x, cur_y, cur_v, cur_min_sq, cur_pidx)
         elif name == "sdc_off_route":
             out[name] = _wm_metric_factory._METRICS_REGISTRY[name]._compute_from_min_sq(
                 sdc_paths, cur_v, cur_min_sq,
             )
-    prev_prog = prog_obj._compute_from_min_sq(
-        state,
-        prev_x,
-        prev_y,
-        prev_v,
-        prev_min_sq,
-        sdc_start_end_xy=start_end_xy,
-        curr_pidx_per_path=prev_pidx,
-    ).value
+    prev_prog = _call_prog(prev_x, prev_y, prev_v, prev_min_sq, prev_pidx).value
     return out, prev_prog
 
 

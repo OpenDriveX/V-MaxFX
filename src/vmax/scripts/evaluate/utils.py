@@ -116,16 +116,38 @@ def _is_policy_deterministic(policy_fn: Any) -> bool:
         return False
 
 
+def _bind_step_partial(step_fn: partial) -> dict[str, Any] | None:
+    """Bind keyword args of ``partial(pipeline.*_step, env=..., ...)`` cleanly.
+
+    Any positional ``step_fn.args`` would bind ahead of ``env_transition`` in
+    ``step_fn(env_transition, key=step_key)``, so positional partials are rejected.
+    """
+    if step_fn.args:
+        return None
+    try:
+        bound = inspect.signature(step_fn.func).bind_partial(None, **(step_fn.keywords or {}))
+    except TypeError:
+        return None
+    bound.apply_defaults()
+    return dict(bound.arguments)
+
+
 def can_run_scenarios_batched(env: Any, step_fn: Any) -> bool:
     """Return True if ``(env, step_fn)`` supports the in-place batched evaluation loop."""
     if not isinstance(env, wrappers.VmapWrapper):
         return False
     if not isinstance(step_fn, partial) or step_fn.func not in _BATCHED_STEP_FNS:
         return False
-    bound_env = step_fn.keywords.get("env") if step_fn.keywords else None
-    if bound_env is None and step_fn.args:
-        bound_env = step_fn.args[0]
-    return bound_env is env
+    args = _bind_step_partial(step_fn)
+    if args is None or args.get("env") is not env or args.get("key") is not None:
+        return False
+    if step_fn.func is _inference.policy_step and args.get("policy_fn") is None:
+        return False
+    if step_fn.func is _inference.random_step:
+        action_shape = args.get("action_shape")
+        if not (isinstance(action_shape, tuple) and len(action_shape) == 2 and action_shape[0] == 1):
+            return False
+    return True
 
 
 def _batched_action_data(
@@ -138,10 +160,13 @@ def _batched_action_data(
 ) -> jax.Array:
     """Compute per-step batched action data matching ``vmap(run_scenario_jit)`` bit-for-bit."""
     func = step_fn.func
+    args = _bind_step_partial(step_fn)
+    if args is None:
+        raise ValueError(f"Invalid step_fn partial for batched evaluation: {step_fn!r}")
     if func is _inference.expert_step:
         return _inference._infer_sdc_expert_action_data(state_now, env.dynamics_model)
     if func is _inference.policy_step:
-        policy_fn = step_fn.keywords.get("policy_fn") if step_fn.keywords else None
+        policy_fn = args.get("policy_fn")
         if _is_policy_deterministic(policy_fn):
             act_data, _ = policy_fn(obs_now, None)
             return act_data
@@ -149,12 +174,11 @@ def _batched_action_data(
     if func is _inference.constant_step:
         return jnp.zeros((batch_size, 2), dtype=jnp.float32)
     if func is _inference.random_step:
-        kw = step_fn.keywords or {}
-        action_shape = kw.get("action_shape", (2,))
-        bounds = kw.get("action_bounds", (-1.0, 1.0))
-        return jax.vmap(lambda k: jax.random.uniform(key=k, shape=action_shape, minval=bounds[0], maxval=bounds[1]))(
-            step_keys,
-        )
+        action_shape = args["action_shape"]
+        bounds = args["action_bounds"]
+        return jax.vmap(
+            lambda k: jax.random.uniform(key=k, shape=action_shape, minval=bounds[0], maxval=bounds[1])[0],
+        )(step_keys)
     if func is _inference.idm_step:
         return jax.vmap(_idm.select_action)(obs_now)
     if func is _inference.pdm_step:

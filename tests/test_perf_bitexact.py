@@ -423,3 +423,94 @@ def test_expert_step_sdc_only_matches_full_infer_expert_action():
             ref_sdc = jnp.take_along_axis(full_act, sdc_idx[:, None, None], axis=-2)[:, 0, :]
             fast_sdc = vmax_inf._infer_sdc_expert_action_data(state, dyn)
             np.testing.assert_array_equal(np.asarray(fast_sdc), np.asarray(ref_sdc))
+
+
+@pytest.mark.parametrize("mode", ["algo_exact", "math_exact"])
+def test_shared_route_metrics_compat_without_curr_pidx_kwarg(mode: str, monkeypatch: pytest.MonkeyPatch):
+    """_eval_shared_route_metrics_with_prev works cleanly when waymax ProgressionMetric lacks curr_pidx_per_path."""
+    from waymax.metrics import metric_factory as wm_mf
+    from waymax.metrics import route as wm_route
+
+    orig_prog = wm_mf._METRICS_REGISTRY["sdc_progression"]
+
+    class _LegacyProgMetric(wm_route.ProgressionMetric):
+        def _compute_from_min_sq(self, state, sdc_x, sdc_y, sdc_v, min_sq, sdc_start_end_xy=None):
+            return orig_prog._compute_from_min_sq(state, sdc_x, sdc_y, sdc_v, min_sq, sdc_start_end_xy=sdc_start_end_xy)
+
+    legacy_prog = _LegacyProgMetric()
+    assert not vmax_metrics._supports_curr_pidx(_LegacyProgMetric)
+    monkeypatch.setitem(wm_mf._METRICS_REGISTRY, "sdc_progression", legacy_prog)
+
+    state = _load_padded_state(batch_dims=())
+    with vmax.precision_mode(mode):
+        out_legacy, prev_legacy = vmax_metrics._eval_shared_route_metrics_with_prev(
+            state,
+            ["sdc_wrongway", "sdc_progression", "sdc_off_route"],
+        )
+        assert jnp.isfinite(out_legacy["sdc_progression"].value)
+        assert jnp.isfinite(prev_legacy)
+        ref_prog = orig_prog.compute(state).value
+        np.testing.assert_array_equal(np.asarray(out_legacy["sdc_progression"].value), np.asarray(ref_prog))
+
+
+def test_run_scenarios_batched_partial_validation_and_random_step():
+    """can_run_scenarios_batched rejects positional/bad partials and matches random_step (1, D) 0-ULP."""
+    state_b1 = _load_padded_state(batch_dims=(2, 1))
+    keys = jax.random.split(jax.random.PRNGKey(19), 2)
+
+    with vmax.precision_mode("algo_exact"):
+        env_vec = make_env_for_evaluation(
+            max_num_objects=32,
+            dynamics_model=wm_dyn.InvertibleBicycleModel(normalize_actions=True),
+            sdc_paths_from_data=True,
+            observation_type="vec",
+            observation_config=OBS_CFG,
+            termination_keys=("overlap", "offroad", "run_red_light"),
+            precision_mode="algo_exact",
+        )
+
+        def det_policy(obs, _key=None):
+            return jnp.full((obs.shape[0], 2), 0.15, dtype=jnp.float32), {}
+
+        det_policy._deterministic = True
+
+        # Positional partial(policy_step, env, policy) binds arg0 to env_transition -> must NOT enter batched path
+        pos_step = partial(vmax_inf.policy_step, env_vec, det_policy)
+        assert not eval_utils.can_run_scenarios_batched(env_vec, pos_step)
+
+        # Missing policy_fn in keyword partial -> must NOT enter batched path
+        missing_pol_step = partial(vmax_inf.policy_step, env=env_vec)
+        assert not eval_utils.can_run_scenarios_batched(env_vec, missing_pol_step)
+
+        # Keyword partial(policy_step, env=env, policy_fn=policy) enters batched path and matches 0-ULP
+        kw_step = partial(vmax_inf.policy_step, env=env_vec, policy_fn=det_policy)
+        assert eval_utils.can_run_scenarios_batched(env_vec, kw_step)
+        ep_ref, st_ref = jax.jit(
+            jax.vmap(partial(eval_utils.run_scenario_jit, step_fn=kw_step, reset_fn=env_vec.reset)),
+        )(state_b1, keys)
+        ep_fast, st_fast = jax.jit(partial(eval_utils.run_scenarios_batched, env=env_vec, step_fn=kw_step))(
+            state_b1,
+            keys,
+        )
+        np.testing.assert_array_equal(np.asarray(st_fast), np.asarray(st_ref))
+        for k in ep_ref:
+            np.testing.assert_array_equal(np.asarray(ep_fast[k]), np.asarray(ep_ref[k]))
+
+        # random_step with (1, 2) leading env dim matches vmap(run_scenario_jit) 0-ULP
+        rand_step_ok = partial(vmax_inf.random_step, env=env_vec, action_shape=(1, 2))
+        assert eval_utils.can_run_scenarios_batched(env_vec, rand_step_ok)
+        ep_r_ref, st_r_ref = jax.jit(
+            jax.vmap(partial(eval_utils.run_scenario_jit, step_fn=rand_step_ok, reset_fn=env_vec.reset)),
+        )(state_b1, keys)
+        ep_r_fast, st_r_fast = jax.jit(partial(eval_utils.run_scenarios_batched, env=env_vec, step_fn=rand_step_ok))(
+            state_b1,
+            keys,
+        )
+        np.testing.assert_array_equal(np.asarray(st_r_fast), np.asarray(st_r_ref))
+        for k in ep_r_ref:
+            np.testing.assert_array_equal(np.asarray(ep_r_fast[k]), np.asarray(ep_r_ref[k]))
+
+        # Non-(1, D) random_step action_shape falls back cleanly instead of crashing
+        rand_step_bad = partial(vmax_inf.random_step, env=env_vec, action_shape=(2,))
+        assert not eval_utils.can_run_scenarios_batched(env_vec, rand_step_bad)
+
