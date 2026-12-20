@@ -978,3 +978,170 @@ def test_zero_cond_rg_ball_dense_progress_and_wayformer_fused_qkv_dtypes():
         np.testing.assert_allclose(np.asarray(y_fast, np.float32), np.asarray(y_ref, np.float32), atol=tol, rtol=tol)
 
 
+def test_cuda_nan_propagation_neg_timestep_grad_jit_scan_and_guards(monkeypatch):
+    """Regression tests for NaN max/min propagation, timestep=-1 wrap, grad(jit/scan), and shape guards."""
+    from waymax.utils import geometry
+
+    from vmax.simulator.metrics import driving_direction_compliance as ddc
+
+    st = _load_padded_state(batch_dims=(2,))
+    env = make_env_for_evaluation(
+        max_num_objects=32,
+        dynamics_model=wm_dyn.InvertibleBicycleModel(normalize_actions=True),
+        sdc_paths_from_data=True,
+        observation_type="vec",
+        observation_config=OBS_CFG,
+        reward_type="linear",
+        reward_config=REW_CFG,
+        precision_mode="algo_exact",
+    )
+    rew_env = env.env.env
+    tr = env.reset(st, jax.random.split(jax.random.PRNGKey(41), 2))
+    act = wm_dt.Action(data=jnp.full((2, 2), 0.1, jnp.float32), valid=jnp.ones((2, 1), jnp.bool_))
+    tr = env.step(tr, act)
+    s_base = tr.state
+
+    def _compare_all14(s_in):
+        m_c, e_c = jax.jit(
+            lambda x: jax.vmap(
+                lambda y: vmax_metrics.compute_shared_metrics(
+                    rew_env, y, need_comfort_reward=True, need_prev_progression=True, return_max_rg_sq=True,
+                ),
+            )(x),
+        )(s_in)
+        monkeypatch.setenv("VMAX_DISABLE_CUDA_KERNELS", "1")
+        m_p, e_p = jax.jit(
+            lambda x: jax.vmap(
+                lambda y: vmax_metrics.compute_shared_metrics(
+                    rew_env, y, need_comfort_reward=True, need_prev_progression=True, return_max_rg_sq=True,
+                ),
+            )(x),
+        )(s_in)
+        monkeypatch.delenv("VMAX_DISABLE_CUDA_KERNELS", raising=False)
+        for k in m_p:
+            np.testing.assert_allclose(
+                np.asarray(m_c[k].value), np.asarray(m_p[k].value), rtol=1e-5, atol=1e-5, equal_nan=True,
+            )
+            np.testing.assert_array_equal(np.asarray(m_c[k].valid, bool), np.asarray(m_p[k].valid, bool))
+        for k in ("comfort_reward", "prev_progression", "max_rg_sq"):
+            np.testing.assert_allclose(
+                np.asarray(e_c[k]), np.asarray(e_p[k]), rtol=1e-5, atol=1e-5, equal_nan=True,
+            )
+
+    # 1a. NaN misaligned lane center -> DDC must propagate NaN (not swallow via fmaxf)
+    sdc_i = int(jnp.argmax(s_base.object_metadata.is_sdc[0]))
+    t_now = int(s_base.timestep[0])
+    eyaw = float(s_base.sim_trajectory.yaw[0, sdc_i, t_now])
+    rg = s_base.roadgraph_points
+    s_nan_ddc = s_base.replace(
+        roadgraph_points=rg.replace(
+            x=jnp.where(
+                (jnp.arange(rg.x.shape[-1])[None, :] == 0),
+                jnp.nan,
+                rg.x + 100.0,
+            ),
+            dir_x=rg.dir_x.at[0, 0].set(-np.cos(eyaw)),
+            dir_y=rg.dir_y.at[0, 0].set(-np.sin(eyaw)),
+            types=rg.types.at[0, 0].set(jnp.int32(1)),
+            valid=rg.valid.at[0, 0].set(True),
+        ),
+    )
+    _compare_all14(s_nan_ddc)
+
+    # 1b. NaN sim_vx in comfort window -> comfort=0.0, comfort_reward=NaN
+    nan_vx = s_base.sim_trajectory.vel_x.at[0, sdc_i, t_now].set(jnp.nan)
+    s_nan_cmf = s_base.replace(
+        sim_trajectory=s_base.sim_trajectory.replace(vel_x=nan_vx),
+    )
+    _compare_all14(s_nan_cmf)
+
+    # 1c. NaN log_x at t=15 -> progress_ratio_nuplan=NaN
+    s_nan_pr = s_base.replace(
+        log_trajectory=s_base.log_trajectory.replace(x=s_base.log_trajectory.x.at[0, sdc_i, 15].set(jnp.nan)),
+    )
+    _compare_all14(s_nan_pr)
+
+    # 2. Negative timestep=-1 must wrap to T-1 identically to JAX
+    s_neg_t = st.replace(timestep=jnp.full((2,), -1, dtype=jnp.int32))
+    _compare_all14(s_neg_t)
+
+    # 3. jax.grad(jax.jit(...)) and jax.grad(jax.lax.scan(...)) across all FFI + tuple-reduce paths
+    s0 = jax.tree.map(lambda a: a[0], s_base)
+    g_jit = jax.grad(
+        jax.jit(
+            lambda sx: vmax_metrics.compute_shared_metrics(
+                rew_env, s0.replace(sim_trajectory=s0.sim_trajectory.replace(x=sx)),
+            )[0]["log_divergence"].value,
+        ),
+    )(s0.sim_trajectory.x)
+    assert g_jit.shape == s0.sim_trajectory.x.shape
+    assert bool(jnp.all(jnp.isfinite(g_jit)))
+
+    def _scan_loss(sx):
+        def _body(carry, _):
+            m, _ = vmax_metrics.compute_shared_metrics(
+                rew_env, s0.replace(sim_trajectory=s0.sim_trajectory.replace(x=sx)),
+            )
+            return carry + m["log_divergence"].value, None
+
+        tot, _ = jax.lax.scan(_body, jnp.float32(0.0), None, length=2)
+        return tot
+
+    g_scan = jax.grad(_scan_loss)(s0.sim_trajectory.x)
+    g_jit_scan = jax.grad(jax.jit(_scan_loss))(s0.sim_trajectory.x)
+    assert g_scan.shape == s0.sim_trajectory.x.shape
+    assert bool(jnp.all(jnp.isfinite(g_scan)))
+    np.testing.assert_allclose(np.asarray(g_jit_scan), np.asarray(g_scan), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(g_scan), np.asarray(2.0 * g_jit), rtol=1e-5, atol=1e-5)
+
+    # grad(jit(...)) on _fused_roadgraph_scan_1d and standalone _is_ego_driving_into_oncoming_from_ego
+    ex0 = s0.sim_trajectory.x[sdc_i, t_now]
+    ey0 = s0.sim_trajectory.y[sdc_i, t_now]
+    ez0 = s0.sim_trajectory.z[sdc_i, t_now]
+    eyaw0 = s0.sim_trajectory.yaw[sdc_i, t_now]
+    el0 = s0.sim_trajectory.length[sdc_i, t_now]
+    ew0 = s0.sim_trajectory.width[sdc_i, t_now]
+    c0 = geometry.corners_from_bbox(jnp.array([ex0, ey0, el0, ew0, eyaw0]))
+    rg0 = s0.roadgraph_points
+    g_rg_jit = jax.grad(
+        jax.jit(
+            lambda x_: ddc._fused_roadgraph_scan_1d(
+                x_, ey0, ez0, eyaw0, c0, rg0,
+                need_lane_idx=True, need_ddc=True, need_offroad=True, return_max_sq=True,
+            )[3],
+        ),
+    )(ex0)
+    assert jnp.isfinite(g_rg_jit)
+    monkeypatch.setenv("VMAX_DISABLE_CUDA_KERNELS", "1")
+    g_rg_pure_jit = jax.grad(
+        jax.jit(
+            lambda x_: ddc._fused_roadgraph_scan_1d(
+                x_, ey0, ez0, eyaw0, c0, rg0,
+                need_lane_idx=True, need_ddc=True, need_offroad=True, return_max_sq=True,
+            )[3],
+        ),
+    )(ex0)
+    monkeypatch.delenv("VMAX_DISABLE_CUDA_KERNELS", raising=False)
+    np.testing.assert_allclose(np.asarray(g_rg_jit), np.asarray(g_rg_pure_jit), rtol=1e-5, atol=1e-5)
+    g_ddc_jit = jax.grad(
+        jax.jit(lambda ez_: ddc._is_ego_driving_into_oncoming_from_ego(c0, ez_, eyaw0, rg0).astype(jnp.float32)),
+    )(ez0)
+    assert jnp.isfinite(g_ddc_jit)
+    g_topk_jit = jax.grad(
+        jax.jit(
+            lambda x_: eval_utils._build_rg_ball_batched(
+                s_base.roadgraph_points, x_, jnp.zeros((2,), jnp.float32), 64,
+            )[4].sum(),
+        ),
+    )(jnp.zeros((2,), jnp.float32))
+    assert g_topk_jit.shape == (2,)
+
+    # 4. Defensive shape-mismatch guards in _can_use_all14_metrics_cuda
+    metrics_tuple = tuple(rew_env.env.env.config.metrics.metrics_to_run)
+    bad_lt = s0.replace(log_trajectory=jax.tree.map(lambda a: a[:, :20] if a.ndim == 2 else a, s0.log_trajectory))
+    assert not vmax_metrics._can_use_all14_metrics_cuda(bad_lt, metrics_tuple, None)[0]
+    bad_tl = s0.replace(log_traffic_light=jax.tree.map(lambda a: a[:, :20] if a.ndim == 2 else a, s0.log_traffic_light))
+    assert not vmax_metrics._can_use_all14_metrics_cuda(bad_tl, metrics_tuple, None)[0]
+
+
+

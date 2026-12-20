@@ -227,19 +227,37 @@ def _fused_roadgraph_scan_1d_cuda(
     return lane_idx, ego_wrongway, offroad_val
 
 
+def _reduce_argmin_slots_ad_safe(dists: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
+    reduced_list: list[jax.Array] = []
+    for d_arr in dists:
+        win_i = jnp.argmin(d_arr).astype(jnp.int32)
+        reduced_list.extend((d_arr[win_i], win_i))
+    return tuple(reduced_list)
+
+
 def _reduce_argmin_slots(
     inputs: list[jax.Array],
     inits: list[jax.Array],
     use_ad_safe: bool,
 ) -> tuple[jax.Array, ...]:
-    if not use_ad_safe:
-        return jax.lax.reduce(tuple(inputs), tuple(inits), _argmin_tuple_canon, dimensions=(0,))
-    reduced_list: list[jax.Array] = []
-    for k in range(0, len(inputs), 2):
-        d_arr = inputs[k]
-        win_i = jnp.argmin(d_arr).astype(jnp.int32)
-        reduced_list.extend((d_arr[win_i], win_i))
-    return tuple(reduced_list)
+    dists = tuple(inputs[k] for k in range(0, len(inputs), 2))
+    if use_ad_safe:
+        return _reduce_argmin_slots_ad_safe(dists)
+    idx_arr = inputs[1]
+    init_t = tuple(inits)
+
+    @jax.custom_jvp
+    def _reduce_fast(d_tuple: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
+        flat_in: list[jax.Array] = []
+        for d_arr in d_tuple:
+            flat_in.extend((d_arr, idx_arr))
+        return jax.lax.reduce(tuple(flat_in), init_t, _argmin_tuple_canon, dimensions=(0,))
+
+    @_reduce_fast.defjvp
+    def _reduce_fast_jvp(primals, tangents):
+        return jax.jvp(_reduce_argmin_slots_ad_safe, primals, tangents)
+
+    return _reduce_fast(dists)
 
 
 def _unpack_fused_scan_results(
@@ -459,14 +477,26 @@ def _is_ego_driving_into_oncoming_from_ego(
         inf_val = jnp.asarray(jnp.inf, dtype=d_al.dtype)
         max_idx = jnp.int32(jnp.iinfo(jnp.int32).max)
         init = (inf_val, max_idx, inf_val, max_idx)
-        _, idx_al, _, idx_mi = jax.lax.reduce(
-            (d_al, idx_grid, d_mi, idx_grid),
-            init,
-            _argmin_2way_canon,
-            dimensions=(1,),
-        )
-        idx_al = jnp.where(idx_al == max_idx, jnp.int32(0), idx_al)
-        idx_mi = jnp.where(idx_mi == max_idx, jnp.int32(0), idx_mi)
+
+        @jax.custom_jvp
+        def _reduce_2way(da: jax.Array, dm: jax.Array) -> tuple[jax.Array, jax.Array]:
+            _, i_al, _, i_mi = jax.lax.reduce(
+                (da, idx_grid, dm, idx_grid),
+                init,
+                _argmin_2way_canon,
+                dimensions=(1,),
+            )
+            return jnp.where(i_al == max_idx, jnp.int32(0), i_al), jnp.where(i_mi == max_idx, jnp.int32(0), i_mi)
+
+        @_reduce_2way.defjvp
+        def _reduce_2way_jvp(primals, tangents):
+            return jax.jvp(
+                lambda da, dm: (jnp.argmin(da, axis=1).astype(jnp.int32), jnp.argmin(dm, axis=1).astype(jnp.int32)),
+                primals,
+                tangents,
+            )
+
+        idx_al, idx_mi = _reduce_2way(d_al, d_mi)
 
     return _ddc_wrongway_from_indices(ego_corners_xy, roadgraph_points, idx_al, idx_mi)
 

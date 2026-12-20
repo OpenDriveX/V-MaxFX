@@ -52,13 +52,23 @@ __device__ __forceinline__ float sign_f32(float x) {
   return (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f);
 }
 
-// Exact match to JAX/XLA jnp.hypot(x, y) lowering (0-ULP parity).
+// NaN-propagating max/min matching JAX jnp.max / jnp.min / jnp.maximum semantics.
+__device__ __forceinline__ float fmaxf_nan(float a, float b) {
+  return (isnan(a) || isnan(b)) ? NAN : fmaxf(a, b);
+}
+
+__device__ __forceinline__ float fminf_nan(float a, float b) {
+  return (isnan(a) || isnan(b)) ? NAN : fminf(a, b);
+}
+
+// Exact match to JAX/XLA jnp.hypot(x, y) lowering (0-ULP parity, IEEE-754 Inf/NaN).
 __device__ __forceinline__ float xla_hypot(float x, float y) {
   const float ax = fabsf(x), ay = fabsf(y);
+  if (isinf(ax) || isinf(ay)) return INFINITY;
+  if (isnan(ax) || isnan(ay)) return NAN;
   const float hi = fmaxf(ax, ay);
   const float lo = fminf(ax, ay);
   if (hi == 0.0f) return 0.0f;
-  if (!isfinite(hi)) return (isinf(ax) || isinf(ay)) ? INFINITY : NAN;
   const float r = __fdiv_rn(lo, hi);
   return __fmul_rn(hi, sqrtf(__fadd_rn(1.0f, __fmul_rn(r, r))));
 }
@@ -116,16 +126,16 @@ __device__ __noinline__ bool upstream_corner_overlap_1v1(
     for (int i = 0; i < 4; ++i) {
       float pa0 = __fadd_rn(__fmul_rn(cax[i], c), __fmul_rn(cay[i], s));
       float pa1 = __fadd_rn(__fmul_rn(cax[i], -s), __fmul_rn(cay[i], c));
-      a0_min = fminf(a0_min, pa0); a0_max = fmaxf(a0_max, pa0);
-      a1_min = fminf(a1_min, pa1); a1_max = fmaxf(a1_max, pa1);
+      a0_min = fminf_nan(a0_min, pa0); a0_max = fmaxf_nan(a0_max, pa0);
+      a1_min = fminf_nan(a1_min, pa1); a1_max = fmaxf_nan(a1_max, pa1);
 
       float pb0 = __fadd_rn(__fmul_rn(cbx[i], c), __fmul_rn(cby[i], s));
       float pb1 = __fadd_rn(__fmul_rn(cbx[i], -s), __fmul_rn(cby[i], c));
-      b0_min = fminf(b0_min, pb0); b0_max = fmaxf(b0_max, pb0);
-      b1_min = fminf(b1_min, pb1); b1_max = fmaxf(b1_max, pb1);
+      b0_min = fminf_nan(b0_min, pb0); b0_max = fmaxf_nan(b0_max, pb0);
+      b1_min = fminf_nan(b1_min, pb1); b1_max = fmaxf_nan(b1_max, pb1);
     }
-    return ((fminf(a0_max, b0_max) - fmaxf(a0_min, b0_min)) > 0.0f) &&
-           ((fminf(a1_max, b1_max) - fmaxf(a1_min, b1_min)) > 0.0f);
+    return ((fminf_nan(a0_max, b0_max) - fmaxf_nan(a0_min, b0_min)) > 0.0f) &&
+           ((fminf_nan(a1_max, b1_max) - fmaxf_nan(a1_min, b1_min)) > 0.0f);
   };
   return check_axes(ca, sa) && check_axes(cb, sb);
 }
@@ -484,7 +494,7 @@ __global__ void vmax_all14_metrics_algo_kernel(
 
   if (tid == 0) {
     const int32_t t_raw = ts_is_scalar ? timestep[0] : timestep[b];
-    const int32_t t_cur = clamp_i32(t_raw, 0, T - 1);
+    const int32_t t_cur = clamp_i32((t_raw < 0) ? (t_raw + T) : t_raw, 0, T - 1);
     const int32_t raw_prev = t_raw - 1;
     const int32_t t_prev_ds = clamp_i32((raw_prev < 0) ? (raw_prev + T) : raw_prev, 0, T - 1);
     const int32_t t_prev_rl = t_prev_ds;
@@ -865,23 +875,23 @@ __global__ void vmax_all14_metrics_algo_kernel(
         float jk = d2_p * s_cmf_lvel[k] + d2_m * s_cmf_lvel[k + 1] + d2_c * s_cmf_lvel[k + 2] + d2_m * s_cmf_lvel[k + 3] + d2_p * s_cmf_lvel[k + 4];
         float yr = -2.0f * s_cmf_uyaw[k] - s_cmf_uyaw[k + 1] + d1_c2 * s_cmf_uyaw[k + 2] + s_cmf_uyaw[k + 3] + 2.0f * s_cmf_uyaw[k + 4];
         float ya = d2_p * s_cmf_uyaw[k] + d2_m * s_cmf_uyaw[k + 1] + d2_c * s_cmf_uyaw[k + 2] + d2_m * s_cmf_uyaw[k + 3] + d2_p * s_cmf_uyaw[k + 4];
-        max_abs_lat_a = fmaxf(max_abs_lat_a, fabsf(la));
-        min_lon_a = fminf(min_lon_a, lo);
-        max_lon_a = fmaxf(max_lon_a, lo);
-        max_abs_jerk = fmaxf(max_abs_jerk, fabsf(jk));
-        max_abs_yr = fmaxf(max_abs_yr, fabsf(yr));
-        max_abs_ya = fmaxf(max_abs_ya, fabsf(ya));
+        max_abs_lat_a = fmaxf_nan(max_abs_lat_a, fabsf(la));
+        min_lon_a = fminf_nan(min_lon_a, lo);
+        max_lon_a = fmaxf_nan(max_lon_a, lo);
+        max_abs_jerk = fmaxf_nan(max_abs_jerk, fabsf(jk));
+        max_abs_yr = fmaxf_nan(max_abs_yr, fabsf(yr));
+        max_abs_ya = fmaxf_nan(max_abs_ya, fabsf(ya));
       }
       const bool comf_ok = (max_abs_lat_a <= 2.0f) && (min_lon_a >= -4.05f) && (max_lon_a <= 2.40f) &&
                            (max_abs_jerk <= 8.3f) && (max_abs_ya <= 2.2f) && (max_abs_yr <= 0.95f);
       out_comfort_v[b] = comf_ok ? 1.0f : 0.0f;
       out_comfort_m[b] = ((cmf_v_ballot & 0x3FFu) == 0x3FFu) ? 1 : 0;
       if (need_comfort_reward) {
-        float v0 = expf(-fmaxf(0.0f, max_abs_lat_a - 2.0f));
-        float v1 = expf(-fmaxf(0.0f, -min_lon_a - 4.05f)) * expf(-fmaxf(0.0f, max_lon_a - 2.40f));
-        float v2 = expf(-fmaxf(0.0f, max_abs_jerk - 8.3f));
-        float v3 = expf(-fmaxf(0.0f, max_abs_ya - 2.2f));
-        float v4 = expf(-fmaxf(0.0f, max_abs_yr - 0.95f));
+        float v0 = expf(-fmaxf_nan(0.0f, max_abs_lat_a - 2.0f));
+        float v1 = expf(-fmaxf_nan(0.0f, -min_lon_a - 4.05f)) * expf(-fmaxf_nan(0.0f, max_lon_a - 2.40f));
+        float v2 = expf(-fmaxf_nan(0.0f, max_abs_jerk - 8.3f));
+        float v3 = expf(-fmaxf_nan(0.0f, max_abs_ya - 2.2f));
+        float v4 = expf(-fmaxf_nan(0.0f, max_abs_yr - 0.95f));
         float w0 = expf(-v0), w1 = expf(-v1), w2 = expf(-v2), w3 = expf(-v3), w4 = expf(-v4);
         out_comfort_rew[b] = (v0 * w0 + v1 * w1 + v2 * w2 + v3 * w3 + v4 * w4) / (w0 + w1 + w2 + w3 + w4);
       } else {
@@ -914,11 +924,11 @@ __global__ void vmax_all14_metrics_algo_kernel(
         if (argmin_better(sq, j, bd, bi)) { bd = sq; bi = j; }
       }
       if (bi == INT_MAX) bi = 0;
-      max_p = fmaxf(max_p, s_exp_cum[bi]);
+      max_p = fmaxf_nan(max_p, s_exp_cum[bi]);
     }
     #pragma unroll
     for (int w = 16; w > 0; w >>= 1) {
-      max_p = fmaxf(max_p, __shfl_down_sync(0xFFFFFFFFu, max_p, w));
+      max_p = fmaxf_nan(max_p, __shfl_down_sync(0xFFFFFFFFu, max_p, w));
     }
     if (lane == 0) {
       const float total = s_exp_cum[M - 1];
@@ -978,7 +988,7 @@ __global__ void vmax_all14_metrics_algo_kernel(
       float max_lat_ml = 0.0f;
       #pragma unroll
       for (int c = 0; c < 4; ++c) {
-        max_lat_ml = fmaxf(max_lat_ml, fabsf((s_cx[c] - lcx) * (-lty) + (s_cy[c] - lcy) * ltx));
+        max_lat_ml = fmaxf_nan(max_lat_ml, fabsf((s_cx[c] - lcx) * (-lty) + (s_cy[c] - lcy) * ltx));
       }
       const bool ego_on_ml = (max_lat_ml > kLaneThresh);
       out_oml_v[b] = ego_on_ml ? __fmul_rn(espd, kTimeDelta) : 0.0f;
@@ -990,11 +1000,11 @@ __global__ void vmax_all14_metrics_algo_kernel(
       for (int c = 0; c < 4; ++c) {
         const int32_t ia = s_rg_i[1 + c][0];
         const int32_t im = s_rg_i[5 + c][0];
-        max_lat_al = fmaxf(
+        max_lat_al = fmaxf_nan(
             max_lat_al,
             fabsf((s_cx[c] - rg_x[base_p + ia]) * (-rg_dy[base_p + ia]) +
                   (s_cy[c] - rg_y[base_p + ia]) * rg_dx[base_p + ia]));
-        max_lat_mi = fmaxf(
+        max_lat_mi = fmaxf_nan(
             max_lat_mi,
             fabsf((s_cx[c] - rg_x[base_p + im]) * (-rg_dy[base_p + im]) +
                   (s_cy[c] - rg_y[base_p + im]) * rg_dx[base_p + im]));
@@ -1216,8 +1226,11 @@ ffi::Error VmaxAll14MetricsAlgoImpl(
   auto tld = tl_state.dimensions();
   const int32_t N_tl = static_cast<int32_t>(tld[tld.size() - 2]);
   const int32_t ts_is_scalar = (timestep.element_count() == 1) ? 1 : 0;
-  if (B == 0 || N == 0 || T < 11 || T > 128 || P == 0 || M_paths == 0 || M_paths > 128 || L_pts == 0 || N_tl == 0) {
+  if (B == 0) {
     return ffi::Error::Success();
+  }
+  if (N == 0 || T < 11 || T > 128 || P == 0 || M_paths == 0 || M_paths > 128 || L_pts == 0 || N_tl == 0) {
+    return ffi::Error::InvalidArgument("vmax_all14_metrics_algo_cuda: invalid or unsupported tensor dimensions");
   }
   if (P <= 4096) {
     vmax_all14_metrics_algo_kernel<2><<<B, 256, 0, stream>>>(

@@ -524,7 +524,7 @@ def _run_batched_rg_ball_loop(
             d_move_next = jnp.hypot(next_x - cx, next_y - cy)
             safe_r = r_cert - d_move_next - ego_half_diag - jnp.float32(1e-3)
             cert_ok = (
-                (~jnp.isfinite(r_cert))
+                jnp.isposinf(r_cert)
                 | ((r_cert > 0.0) & (max_rg_sq < 0.0))
                 | ((safe_r > 0.0) & (max_rg_sq < safe_r * safe_r))
             )

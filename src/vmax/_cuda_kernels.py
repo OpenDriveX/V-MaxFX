@@ -109,6 +109,81 @@ def can_use_cuda_ffi(*arrays: Any) -> bool:
     return is_available() and not _has_ad_tracer(arrays)
 
 
+def _fused_rg_scan_pure_ad(
+    ego_x: jax.Array,
+    ego_y: jax.Array,
+    ego_z: jax.Array,
+    ego_dir_x: jax.Array,
+    ego_dir_y: jax.Array,
+    ego_corners_xy: jax.Array,
+    rg_x: jax.Array,
+    rg_y: jax.Array,
+    rg_z: jax.Array,
+    rg_dx: jax.Array,
+    rg_dy: jax.Array,
+    rg_types: jax.Array,
+    rg_valid: jax.Array,
+    *,
+    need_lane_idx: bool,
+    need_ddc: bool,
+    need_offroad: bool,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Pure-JAX AD-safe reference for ``fused_rg_scan_cuda`` supporting arbitrary batch dims."""
+    batch_shape = rg_x.shape[:-1]
+    dz = (rg_z - ego_z[..., None]) * jnp.asarray(2.0, dtype=rg_z.dtype)
+    dz2 = dz * dz
+    inf_val = jnp.asarray(jnp.inf, dtype=dz2.dtype)
+    neg_inf = jnp.asarray(-jnp.inf, dtype=dz2.dtype)
+
+    def _canon(sq_d: jax.Array, mask: jax.Array) -> jax.Array:
+        raw = jnp.where(mask, sq_d, inf_val)
+        return jnp.where(jnp.isnan(raw), neg_inf, raw)
+
+    def _argmin_and_min(d: jax.Array) -> tuple[jax.Array, jax.Array]:
+        idx = jnp.argmin(d, axis=-1).astype(jnp.int32)
+        val = jnp.take_along_axis(d, idx[..., None], axis=-1)[..., 0]
+        return idx, val
+
+    is_lc = ((rg_types == 1) | (rg_types == 2)) & rg_valid
+    is_ed = ((rg_types == 15) | (rg_types == 16)) & rg_valid
+    dot_ge = (rg_dx * ego_dir_x[..., None] + rg_dy * ego_dir_y[..., None]) >= 0.0
+    is_al = is_lc & dot_ge
+    is_mi = is_lc & (~dot_ge)
+
+    win_sqs: list[jax.Array] = []
+    if need_lane_idx:
+        dxc = rg_x - ego_x[..., None]
+        dyc = rg_y - ego_y[..., None]
+        lane_idx, lane_sq = _argmin_and_min(_canon(dxc * dxc + dyc * dyc + dz2, is_lc))
+        win_sqs.append(lane_sq)
+    else:
+        lane_idx = jnp.zeros(batch_shape, dtype=jnp.int32)
+
+    if need_ddc or need_offroad:
+        dxi = rg_x[..., None, :] - ego_corners_xy[..., 0:1]
+        dyi = rg_y[..., None, :] - ego_corners_xy[..., 1:2]
+        sqi = dxi * dxi + dyi * dyi + dz2[..., None, :]
+        if need_ddc:
+            idx_al, sq_al = _argmin_and_min(_canon(sqi, is_al[..., None, :]))
+            idx_mi, sq_mi = _argmin_and_min(_canon(sqi, is_mi[..., None, :]))
+            win_sqs.extend((jnp.max(sq_al, axis=-1), jnp.max(sq_mi, axis=-1)))
+        else:
+            idx_al = jnp.zeros((*batch_shape, 4), dtype=jnp.int32)
+            idx_mi = jnp.zeros((*batch_shape, 4), dtype=jnp.int32)
+        if need_offroad:
+            idx_ed, sq_ed = _argmin_and_min(_canon(sqi, is_ed[..., None, :]))
+            win_sqs.append(jnp.max(sq_ed, axis=-1))
+        else:
+            idx_ed = jnp.zeros((*batch_shape, 4), dtype=jnp.int32)
+    else:
+        idx_al = jnp.zeros((*batch_shape, 4), dtype=jnp.int32)
+        idx_mi = jnp.zeros((*batch_shape, 4), dtype=jnp.int32)
+        idx_ed = jnp.zeros((*batch_shape, 4), dtype=jnp.int32)
+
+    max_win_sq = jnp.max(jnp.stack(win_sqs, axis=-1), axis=-1) if win_sqs else jnp.zeros(batch_shape, dtype=jnp.float32)
+    return lane_idx, idx_al, idx_mi, idx_ed, max_win_sq
+
+
 def fused_rg_scan_cuda(
     ego_x: jax.Array,
     ego_y: jax.Array,
@@ -138,29 +213,38 @@ def fused_rg_scan_cuda(
         jax.ShapeDtypeStruct((*batch_shape, 4), jnp.int32),
         jax.ShapeDtypeStruct(batch_shape, jnp.float32),
     )
-    call = ffi.ffi_call(
-        "vmax_fused_rg_scan_cuda",
-        out_specs,
-        has_side_effect=False,
-        vmap_method="broadcast_all",
-    )
-    return call(
-        ego_x,
-        ego_y,
-        ego_z,
-        ego_dir_x,
-        ego_dir_y,
-        ego_corners_xy,
-        rg_x,
-        rg_y,
-        rg_z,
-        rg_dx,
-        rg_dy,
-        rg_types,
-        rg_valid,
-        need_lane_idx=np.int32(int(need_lane_idx)),
-        need_ddc=np.int32(int(need_ddc)),
-        need_offroad=np.int32(int(need_offroad)),
+
+    @jax.custom_jvp
+    def _call_ffi(ex, ey, ez, edx, edy, ec, rx, ry, rz, rdx, rdy, rty, rv):
+        call = ffi.ffi_call(
+            "vmax_fused_rg_scan_cuda",
+            out_specs,
+            has_side_effect=False,
+            vmap_method="broadcast_all",
+        )
+        return call(
+            ex, ey, ez, edx, edy, ec, rx, ry, rz, rdx, rdy, rty, rv,
+            need_lane_idx=np.int32(int(need_lane_idx)),
+            need_ddc=np.int32(int(need_ddc)),
+            need_offroad=np.int32(int(need_offroad)),
+        )
+
+    @_call_ffi.defjvp
+    def _call_ffi_jvp(primals, tangents):
+        return jax.jvp(
+            lambda *a: _fused_rg_scan_pure_ad(
+                *a,
+                need_lane_idx=need_lane_idx,
+                need_ddc=need_ddc,
+                need_offroad=need_offroad,
+            ),
+            primals,
+            tangents,
+        )
+
+    return _call_ffi(
+        ego_x, ego_y, ego_z, ego_dir_x, ego_dir_y, ego_corners_xy,
+        rg_x, rg_y, rg_z, rg_dx, rg_dy, rg_types, rg_valid,
     )
 
 
@@ -250,6 +334,29 @@ def all14_metrics_algo_cuda(
     )
 
 
+def _rg_topk_sorted_pure_ad(
+    rg_x: jax.Array,
+    rg_y: jax.Array,
+    rg_z: jax.Array,
+    rg_valid: jax.Array,
+    cx: jax.Array,
+    cy: jax.Array,
+    *,
+    k: int,
+    pull_z_nan: bool,
+    return_kplus1: bool,
+) -> tuple[jax.Array, jax.Array]:
+    dx = rg_x - cx[..., None]
+    dy = rg_y - cy[..., None]
+    sq_raw = jnp.where(rg_valid, dx * dx + dy * dy, jnp.inf)
+    sq = jnp.where(jnp.isnan(sq_raw) | (rg_valid & jnp.isnan(rg_z)), -jnp.inf, sq_raw) if pull_z_nan else sq_raw
+    take_k = k + 1 if return_kplus1 else k
+    vals, idx = jax.lax.top_k(-sq, take_k)
+    sorted_idx = jnp.sort(idx[..., :k], axis=-1).astype(jnp.int32)
+    kth_sq = -vals[..., k if return_kplus1 else k - 1]
+    return sorted_idx, kth_sq
+
+
 def rg_topk_sorted_cuda(
     rg_x: jax.Array,
     rg_y: jax.Array,
@@ -269,20 +376,28 @@ def rg_topk_sorted_cuda(
         jax.ShapeDtypeStruct((*batch_shape, k), jnp.int32),
         jax.ShapeDtypeStruct(batch_shape, jnp.float32),
     )
-    call = ffi.ffi_call(
-        "vmax_rg_topk_sorted_cuda",
-        out_specs,
-        has_side_effect=False,
-        vmap_method="broadcast_all",
-    )
-    return call(
-        rg_x,
-        rg_y,
-        rg_z,
-        rg_valid,
-        cx,
-        cy,
-        k=np.int32(k),
-        pull_z_nan=np.int32(int(pull_z_nan)),
-        return_kplus1=np.int32(int(return_kplus1)),
-    )
+
+    @jax.custom_jvp
+    def _call_ffi(rx, ry, rz, rv, x, y):
+        call = ffi.ffi_call(
+            "vmax_rg_topk_sorted_cuda",
+            out_specs,
+            has_side_effect=False,
+            vmap_method="broadcast_all",
+        )
+        return call(
+            rx, ry, rz, rv, x, y,
+            k=np.int32(k),
+            pull_z_nan=np.int32(int(pull_z_nan)),
+            return_kplus1=np.int32(int(return_kplus1)),
+        )
+
+    @_call_ffi.defjvp
+    def _call_ffi_jvp(primals, tangents):
+        return jax.jvp(
+            lambda *a: _rg_topk_sorted_pure_ad(*a, k=k, pull_z_nan=pull_z_nan, return_kplus1=return_kplus1),
+            primals,
+            tangents,
+        )
+
+    return _call_ffi(rg_x, rg_y, rg_z, rg_valid, cx, cy)

@@ -352,8 +352,10 @@ def _supports_curr_pidx(cls: type) -> bool:
 def _eval_shared_route_metrics_with_prev(
     state: datatypes.SimulatorState,
     route_names: list[str],
-) -> tuple[dict[str, abstract_metric.MetricResult], jax.Array]:
-    """Computes active default Waymax route metrics + prev_progression in ONE sdc_paths scan."""
+    *,
+    need_prev_progression: bool = True,
+) -> tuple[dict[str, abstract_metric.MetricResult], jax.Array | None]:
+    """Computes active default Waymax route metrics (+ optional prev_progression) in ONE AD-safe sdc_paths scan."""
     sdc_paths = state.sdc_paths
     is_sdc = state.object_metadata.is_sdc
     sdc_idx = jnp.argmax(is_sdc, axis=-1)
@@ -367,59 +369,57 @@ def _eval_shared_route_metrics_with_prev(
     sdc_y_row = _gather_row(sim_t.y)
     sdc_v_row = _gather_row(sim_t.valid)
     cur_x, cur_y, cur_v = datatypes.dynamic_slice((sdc_x_row, sdc_y_row, sdc_v_row), state.timestep, 1, axis=-1)
-    prev_x, prev_y, prev_v = datatypes.dynamic_slice((sdc_x_row, sdc_y_row, sdc_v_row), state.timestep - 1, 1, axis=-1)
     cur_x, cur_y, cur_v = cur_x[..., 0], cur_y[..., 0], cur_v[..., 0]
-    prev_x, prev_y, prev_v = prev_x[..., 0], prev_y[..., 0], prev_v[..., 0]
+    if need_prev_progression:
+        prev_x, prev_y, prev_v = datatypes.dynamic_slice(
+            (sdc_x_row, sdc_y_row, sdc_v_row), state.timestep - 1, 1, axis=-1,
+        )
+        prev_x, prev_y, prev_v = prev_x[..., 0], prev_y[..., 0], prev_v[..., 0]
+        qx = jnp.stack((cur_x, prev_x), axis=0)
+        qy = jnp.stack((cur_y, prev_y), axis=0)
+    else:
+        qx = cur_x[jnp.newaxis]
+        qy = cur_y[jnp.newaxis]
 
     prog_obj = _wm_metric_factory._METRICS_REGISTRY["sdc_progression"]
     pass_curr_pidx = _supports_curr_pidx(type(prog_obj))
 
-    q2x = jnp.stack((cur_x, prev_x), axis=0)
-    q2y = jnp.stack((cur_y, prev_y), axis=0)
     cur_pidx = None
     prev_pidx = None
     if _mode.is_math_exact():
         num_paths = sdc_paths.num_paths
-        q2x_b = jnp.broadcast_to(q2x[:, jnp.newaxis], (2, num_paths))
-        q2y_b = jnp.broadcast_to(q2y[:, jnp.newaxis], (2, num_paths))
-        min_sq_2 = geometry._polyline_min_sq_xy(
-            q2x_b,
-            q2y_b,
+        qx_b = jnp.broadcast_to(qx[:, jnp.newaxis], (qx.shape[0], num_paths))
+        qy_b = jnp.broadcast_to(qy[:, jnp.newaxis], (qy.shape[0], num_paths))
+        min_sq = geometry._polyline_min_sq_xy(
+            qx_b,
+            qy_b,
             sdc_paths.x[jnp.newaxis, :, :],
             sdc_paths.y[jnp.newaxis, :, :],
             sdc_paths.valid[jnp.newaxis, :, :],
             sdc_paths.ids[jnp.newaxis, :, :],
         )
     else:
-        dx = sdc_paths.x[jnp.newaxis, :, :] - q2x[:, jnp.newaxis, jnp.newaxis]
-        dy = sdc_paths.y[jnp.newaxis, :, :] - q2y[:, jnp.newaxis, jnp.newaxis]
-        sq_2 = jnp.where(sdc_paths.valid[jnp.newaxis, :, :], dx * dx + dy * dy, jnp.inf)
+        dx = sdc_paths.x[jnp.newaxis, :, :] - qx[:, jnp.newaxis, jnp.newaxis]
+        dy = sdc_paths.y[jnp.newaxis, :, :] - qy[:, jnp.newaxis, jnp.newaxis]
+        sq = jnp.where(sdc_paths.valid[jnp.newaxis, :, :], dx * dx + dy * dy, jnp.inf)
         if pass_curr_pidx:
-            pidx_2 = jnp.argmin(sq_2, axis=-1)
-            min_sq_2 = jnp.take_along_axis(sq_2, pidx_2[..., jnp.newaxis], axis=-1)[..., 0]
-            cur_pidx = pidx_2[0]
-            prev_pidx = pidx_2[1]
+            pidx = jnp.argmin(sq, axis=-1)
+            min_sq = jnp.take_along_axis(sq, pidx[..., jnp.newaxis], axis=-1)[..., 0]
+            cur_pidx = pidx[0]
+            prev_pidx = pidx[1] if need_prev_progression else None
         else:
-            min_sq_2 = jnp.min(sq_2, axis=-1)
+            min_sq = jnp.min(sq, axis=-1)
 
-    cur_min_sq = min_sq_2[0]
-    prev_min_sq = min_sq_2[1]
-
+    cur_min_sq = min_sq[0]
     log_t = state.log_trajectory
     log_x_row = _gather_row(log_t.x)
     log_y_row = _gather_row(log_t.y)
     start_end_xy = (log_x_row[..., 0], log_y_row[..., 0], log_x_row[..., -1], log_y_row[..., -1])
 
-    def _call_prog(px: jax.Array, py: jax.Array, pv: jax.Array, msq: jax.Array, pidx: jax.Array | None):
+    def _call_prog(px: jax.Array, py: jax.Array, pv: jax.Array, msq: jax.Array, pidx_i: jax.Array | None):
         if pass_curr_pidx:
             return prog_obj._compute_from_min_sq(
-                state,
-                px,
-                py,
-                pv,
-                msq,
-                sdc_start_end_xy=start_end_xy,
-                curr_pidx_per_path=pidx,
+                state, px, py, pv, msq, sdc_start_end_xy=start_end_xy, curr_pidx_per_path=pidx_i,
             )
         return prog_obj._compute_from_min_sq(state, px, py, pv, msq, sdc_start_end_xy=start_end_xy)
 
@@ -433,7 +433,7 @@ def _eval_shared_route_metrics_with_prev(
             out[name] = _wm_metric_factory._METRICS_REGISTRY[name]._compute_from_min_sq(
                 sdc_paths, cur_v, cur_min_sq,
             )
-    prev_prog = _call_prog(prev_x, prev_y, prev_v, prev_min_sq, prev_pidx).value
+    prev_prog = _call_prog(prev_x, prev_y, prev_v, min_sq[1], prev_pidx).value if need_prev_progression else None
     return out, prev_prog
 
 
@@ -485,6 +485,7 @@ def _can_use_all14_metrics_cuda(
         st.x.ndim != 2
         or st.x.shape[0] < 1
         or not (11 <= st.x.shape[1] <= 128)
+        or lt.x.shape != st.x.shape
         or rg.x.ndim != 1
         or rg.x.shape[0] < 1
         or sp.x.ndim != 2
@@ -492,6 +493,8 @@ def _can_use_all14_metrics_cuda(
         or sp.x.shape[1] < 1
         or tl.state.ndim != 2
         or tl.state.shape[0] < 1
+        or tl.state.shape[1] != st.x.shape[1]
+        or tl.lane_ids.shape != tl.state.shape
     ):
         return False, []
 
@@ -601,16 +604,130 @@ def _try_all14_metrics_cuda(
         use_all14_cuda, extra_names = _can_use_all14_metrics_cuda(state, metrics_tuple, rg_prior)
         if not use_all14_cuda:
             return None
-        metric_dict, extras = _compute_all14_metrics_cuda(
-            state,
-            metrics_tuple,
-            rg_prior=rg_prior,
-            need_comfort_reward=need_comfort_reward,
-            need_prev_progression=need_prev_progression,
-            return_max_rg_sq=return_max_rg_sq,
-        )
+        std_keys = tuple(k for k in _ALL14_METRIC_CLASSES if k in set(metrics_tuple))
+
+        def _pure_std(s: datatypes.SimulatorState, rp: tuple[jax.Array, jax.Array, jax.Array] | None):
+            m_pure, e_pure = _compute_shared_metrics_pure(
+                base_env,
+                s,
+                std_keys,
+                need_comfort_reward=need_comfort_reward,
+                need_prev_progression=need_prev_progression,
+                rg_prior=rp,
+                return_max_rg_sq=return_max_rg_sq,
+            )
+            ordered_m = {k: m_pure[k] for k in std_keys}
+            ordered_e: dict[str, jax.Array] = {}
+            if need_comfort_reward:
+                ordered_e["comfort_reward"] = e_pure.get("comfort_reward", jnp.float32(0.0))
+            if need_prev_progression:
+                ordered_e["prev_progression"] = e_pure.get("prev_progression", jnp.float32(0.0))
+            if return_max_rg_sq:
+                ordered_e["max_rg_sq"] = e_pure.get("max_rg_sq", jnp.float32(0.0))
+            return ordered_m, ordered_e
+
+        @jax.custom_jvp
+        def _cuda_std(s: datatypes.SimulatorState, rp: tuple[jax.Array, jax.Array, jax.Array] | None):
+            return _compute_all14_metrics_cuda(
+                s,
+                std_keys,
+                rg_prior=rp,
+                need_comfort_reward=need_comfort_reward,
+                need_prev_progression=need_prev_progression,
+                return_max_rg_sq=return_max_rg_sq,
+            )
+
+        @_cuda_std.defjvp
+        def _cuda_std_jvp(primals, tangents):
+            return jax.jvp(_pure_std, primals, tangents)
+
+        metric_dict, extras = _cuda_std(state, rg_prior)
         if extra_names:
+            metric_dict = dict(metric_dict)
             metric_dict.update(base_env._compute_metrics_impl(state, metrics_to_run=extra_names))
+        return metric_dict, extras
+
+
+def _compute_shared_metrics_pure(
+    base_env: waymax_env.PlanningAgentEnvironment,
+    state: datatypes.SimulatorState,
+    metrics_tuple: tuple[str, ...],
+    *,
+    need_comfort_reward: bool = False,
+    need_prev_progression: bool = False,
+    rg_prior: tuple[jax.Array, jax.Array, jax.Array] | None = None,
+    return_max_rg_sq: bool = False,
+) -> tuple[dict[str, abstract_metric.MetricResult], dict[str, jax.Array]]:
+    shared_objs, other_names = _partition_shared_metrics(metrics_tuple)
+    route_names: list[str] = []
+    if state.shape == () and state.sdc_paths is not None:
+        route_classes = {
+            "sdc_wrongway": _wm_rg_metrics.WrongWayMetric,
+            "sdc_progression": _wm_route_metrics.ProgressionMetric,
+            "sdc_off_route": _wm_route_metrics.OffRouteMetric,
+        }
+        remaining_other: list[str] = []
+        for name in other_names:
+            cls = route_classes.get(name)
+            if cls is not None and isinstance(_wm_metric_factory._METRICS_REGISTRY.get(name), cls):
+                route_names.append(name)
+            else:
+                remaining_other.append(name)
+        other_names = remaining_other
+    compute_prev_prog = need_prev_progression and ("sdc_progression" in route_names)
+    if len(shared_objs) < 2 and not (need_comfort_reward and "comfort" in shared_objs) and not route_names:
+        return base_env._compute_metrics_impl(state, metrics_to_run=list(metrics_tuple)), {}
+
+    with _mode.precision_mode(_mode.get_precision_mode(base_env.config.precision_mode)):
+        has_rg_shared = any(
+            k in shared_objs
+            for k in ("speed_limit", "on_multiple_lanes", "at_fault_collision", "driving_direction_compliance")
+        )
+        fuse_offroad = (
+            not _mode.is_math_exact()
+            and state.shape == ()
+            and has_rg_shared
+            and "offroad" in other_names
+            and isinstance(_wm_metric_factory._METRICS_REGISTRY.get("offroad"), _wm_rg_metrics.OffroadMetric)
+        )
+        fuse_overlap = (
+            state.shape == ()
+            and ("at_fault_collision" in shared_objs or "ttc" in shared_objs)
+            and "overlap" in other_names
+            and isinstance(_wm_metric_factory._METRICS_REGISTRY.get("overlap"), _wm_overlap_metrics.OverlapMetric)
+        )
+        if fuse_offroad or fuse_overlap:
+            other_names = [
+                n
+                for n in other_names
+                if not ((fuse_offroad and n == "offroad") or (fuse_overlap and n == "overlap"))
+            ]
+
+        metric_dict: dict[str, abstract_metric.MetricResult] = {}
+        extras: dict[str, jax.Array] = {}
+        if other_names:
+            metric_dict.update(base_env._compute_metrics_impl(state, metrics_to_run=other_names))
+        if route_names:
+            route_dict, prev_prog = _eval_shared_route_metrics_with_prev(
+                state, route_names, need_prev_progression=compute_prev_prog,
+            )
+            metric_dict.update(route_dict)
+            if prev_prog is not None:
+                extras["prev_progression"] = prev_prog
+        if shared_objs or fuse_offroad or fuse_overlap:
+            shared_dict, shared_extras = _eval_shared_lane_and_comfort_metrics(
+                state,
+                shared_objs,
+                need_comfort_reward=need_comfort_reward,
+                fuse_offroad=fuse_offroad,
+                fuse_overlap=fuse_overlap,
+                rg_prior=rg_prior,
+                return_max_rg_sq=return_max_rg_sq,
+            )
+            metric_dict.update(shared_dict)
+            extras.update(shared_extras)
+        if return_max_rg_sq and "max_rg_sq" not in extras:
+            extras["max_rg_sq"] = jnp.float32(jnp.inf if ("offroad" in other_names) else 0.0)
         return metric_dict, extras
 
 
@@ -646,80 +763,15 @@ def compute_shared_metrics(
     if cuda_res is not None:
         return cuda_res
 
-    shared_objs, other_names = _partition_shared_metrics(metrics_tuple)
-    can_fuse_prev_prog = (
-        need_prev_progression
-        and state.shape == ()
-        and state.sdc_paths is not None
-        and "sdc_progression" in other_names
-        and isinstance(_wm_metric_factory._METRICS_REGISTRY.get("sdc_progression"), _wm_route_metrics.ProgressionMetric)
+    return _compute_shared_metrics_pure(
+        base_env,
+        state,
+        metrics_tuple,
+        need_comfort_reward=need_comfort_reward,
+        need_prev_progression=need_prev_progression,
+        rg_prior=rg_prior,
+        return_max_rg_sq=return_max_rg_sq,
     )
-    if len(shared_objs) < 2 and not (need_comfort_reward and "comfort" in shared_objs) and not can_fuse_prev_prog:
-        return env.metrics(state), {}
-
-    route_names: list[str] = []
-    if can_fuse_prev_prog:
-        remaining_other: list[str] = []
-        for name in other_names:
-            reg = _wm_metric_factory._METRICS_REGISTRY.get(name)
-            if (
-                (name == "sdc_wrongway" and isinstance(reg, _wm_rg_metrics.WrongWayMetric))
-                or (name == "sdc_progression" and isinstance(reg, _wm_route_metrics.ProgressionMetric))
-                or (name == "sdc_off_route" and isinstance(reg, _wm_route_metrics.OffRouteMetric))
-            ):
-                route_names.append(name)
-            else:
-                remaining_other.append(name)
-        other_names = remaining_other
-
-    with _mode.precision_mode(_mode.get_precision_mode(base_env.config.precision_mode)):
-        has_rg_shared = any(
-            k in shared_objs
-            for k in ("speed_limit", "on_multiple_lanes", "at_fault_collision", "driving_direction_compliance")
-        )
-        fuse_offroad = (
-            not _mode.is_math_exact()
-            and state.shape == ()
-            and has_rg_shared
-            and "offroad" in other_names
-            and isinstance(_wm_metric_factory._METRICS_REGISTRY.get("offroad"), _wm_rg_metrics.OffroadMetric)
-        )
-        fuse_overlap = (
-            state.shape == ()
-            and ("at_fault_collision" in shared_objs or "ttc" in shared_objs)
-            and "overlap" in other_names
-            and isinstance(_wm_metric_factory._METRICS_REGISTRY.get("overlap"), _wm_overlap_metrics.OverlapMetric)
-        )
-        if fuse_offroad or fuse_overlap:
-            other_names = [
-                n
-                for n in other_names
-                if not ((fuse_offroad and n == "offroad") or (fuse_overlap and n == "overlap"))
-            ]
-
-        metric_dict: dict[str, abstract_metric.MetricResult] = {}
-        extras: dict[str, jax.Array] = {}
-        if other_names:
-            metric_dict.update(base_env._compute_metrics_impl(state, metrics_to_run=other_names))
-        if route_names:
-            route_dict, prev_prog = _eval_shared_route_metrics_with_prev(state, route_names)
-            metric_dict.update(route_dict)
-            extras["prev_progression"] = prev_prog
-        if shared_objs or fuse_offroad or fuse_overlap:
-            shared_dict, shared_extras = _eval_shared_lane_and_comfort_metrics(
-                state,
-                shared_objs,
-                need_comfort_reward=need_comfort_reward,
-                fuse_offroad=fuse_offroad,
-                fuse_overlap=fuse_overlap,
-                rg_prior=rg_prior,
-                return_max_rg_sq=return_max_rg_sq,
-            )
-            metric_dict.update(shared_dict)
-            extras.update(shared_extras)
-        if return_max_rg_sq and "max_rg_sq" not in extras:
-            extras["max_rg_sq"] = jnp.float32(jnp.inf if ("offroad" in other_names) else 0.0)
-        return metric_dict, extras
 
 
 def get_metrics(metric_name: str) -> abstract_metric.AbstractMetric:
