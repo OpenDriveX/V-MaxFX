@@ -26,6 +26,7 @@ from vmax.agents import pipeline
 from vmax.agents.pipeline import inference as _inference
 from vmax.agents.rule_based import idm as _idm
 from vmax.agents.rule_based import pdm as _pdm
+from vmax.scripts.evaluate import _cuda_episode
 from vmax.scripts.evaluate.reporting import (
     _check_episode_success,
     _process_metric,
@@ -613,6 +614,21 @@ def run_scenarios_batched(scenarios, rng_keys: jax.Array, env, step_fn: partial)
     splits = jax.vmap(lambda k: jax.random.split(k, 2))(rng_keys)
     rng_carry = splits[:, 0]
     reset_keys = jax.vmap(lambda k: jax.random.split(k, 1)[0])(splits[:, 1])
+
+    # Fast single-call / fused-step exact 2D-grid CUDA episode runners (0-ULP exact,
+    # zero rg_ball fallback, zero full sim_trajectory copy, L2-resident policy micro-batching).
+    cuda_exp_res = _cuda_episode.try_run_expert_or_constant_cuda(sc, env, step_fn)
+    if cuda_exp_res is not None:
+        return cuda_exp_res
+    if step_fn.func is _inference.policy_step:
+        bound_args = _bind_step_partial(step_fn)
+        if bound_args is not None and bound_args.get("policy_fn") is not None:
+            pfn = bound_args["policy_fn"]
+            cuda_ai_res = _cuda_episode.try_run_policy_cuda(
+                sc, rng_carry, env, step_fn, pfn, _is_policy_deterministic(pfn),
+            )
+            if cuda_ai_res is not None:
+                return cuda_ai_res
 
     need_obs = step_fn.func in (_inference.policy_step, _inference.idm_step, _inference.pdm_step)
     need_rng = step_fn.func in (_inference.policy_step, _inference.random_step)

@@ -107,6 +107,8 @@ def make_inference_fn(bc_network: BCNetwork) -> datatypes.Policy:
 
             return logits, {}
 
+        policy._deterministic = True
+        policy._is_vmax_pointwise = True
         return policy
 
     return make_policy

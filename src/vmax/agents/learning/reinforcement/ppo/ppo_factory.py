@@ -122,6 +122,7 @@ def make_inference_fn(ppo_networks: PPONetworks) -> datatypes.Policy:
 
             return postprocessed_actions, {"log_prob": log_prob, "raw_action": raw_actions}
 
+        policy._is_vmax_pointwise = True
         return policy
 
     return make_policy

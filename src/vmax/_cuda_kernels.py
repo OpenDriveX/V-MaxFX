@@ -34,6 +34,10 @@ _TARGETS = (
     ("vmax_fused_rg_scan_cuda", "VmaxFusedRgScanFfi"),
     ("vmax_all14_metrics_algo_cuda", "VmaxAll14MetricsAlgoFfi"),
     ("vmax_rg_topk_sorted_cuda", "VmaxRgTopkSortedFfi"),
+    ("vmax_rg_grid_build_cuda", "VmaxRgGridBuildFfi"),
+    ("vmax_expert_episode_cuda", "VmaxExpertEpisodeFfi"),
+    ("vmax_ai_init_cuda", "VmaxAiInitFfi"),
+    ("vmax_ai_step_cuda", "VmaxAiStepFfi"),
 )
 
 
@@ -100,12 +104,39 @@ def _is_ad_tracer(obj: Any) -> bool:
     return False
 
 
+def _has_active_trace_matching(substrings: tuple[str, ...]) -> bool:
+    try:
+        from jax._src import core as _jcore
+
+        tr = getattr(_jcore.trace_ctx, "trace", None)
+        depth = 0
+        while tr is not None and depth < 32:
+            tname = type(tr).__name__
+            if any(s in tname for s in substrings):
+                return True
+            tr = getattr(tr, "parent_trace", None)
+            depth += 1
+    except Exception:
+        return False
+    return False
+
+
+def _has_active_ad_trace() -> bool:
+    """Return True if any enclosing JAX trace is an AD (JVP/Linearize/Grad) trace."""
+    return _has_active_trace_matching(("JVP", "Linearize", "Grad"))
+
+
+def _has_active_batch_trace() -> bool:
+    """Return True if any enclosing JAX trace is a vmap/Batch trace."""
+    return _has_active_trace_matching(("Batch",))
+
+
 def _has_ad_tracer(arrays: tuple[Any, ...]) -> bool:
-    return any(_is_ad_tracer(a) for a in arrays)
+    return _has_active_ad_trace() or any(_is_ad_tracer(a) for a in arrays)
 
 
 def can_use_cuda_ffi(*arrays: Any) -> bool:
-    """Return True iff CUDA FFI is active and none of ``arrays`` are AD tracers."""
+    """Return True iff CUDA FFI is active and none of ``arrays`` or enclosing traces are AD."""
     return is_available() and not _has_ad_tracer(arrays)
 
 
@@ -401,3 +432,274 @@ def rg_topk_sorted_cuda(
         )
 
     return _call_ffi(rg_x, rg_y, rg_z, rg_valid, cx, cy)
+
+
+def rg_grid_build_cuda(
+    log_x: jax.Array,
+    log_y: jax.Array,
+    log_vx: jax.Array,
+    log_vy: jax.Array,
+    is_sdc: jax.Array,
+    rg_x: jax.Array,
+    rg_y: jax.Array,
+    rg_z: jax.Array,
+    rg_dx: jax.Array,
+    rg_dy: jax.Array,
+    rg_types: jax.Array,
+    rg_valid: jax.Array,
+    sp_x: jax.Array,
+    sp_y: jax.Array,
+    sp_arc: jax.Array,
+    sp_valid: jax.Array,
+    sp_on_route: jax.Array,
+    *,
+    init_steps: int,
+    build_other: bool,
+) -> tuple[jax.Array, ...]:
+    """Build exact 32x32+overflow+NaN 2D roadgraph spatial grid and static episode caches."""
+    is_available()
+    b_dim, _, t_dim = log_x.shape
+    p_dim = rg_x.shape[1]
+    m_paths, l_pts = sp_x.shape[1], sp_x.shape[2]
+    c_ch = (l_pts + 31) // 32
+    out_specs = (
+        jax.ShapeDtypeStruct((b_dim, p_dim, 4), jnp.float32),
+        jax.ShapeDtypeStruct((b_dim, p_dim, 2), jnp.float32),
+        jax.ShapeDtypeStruct((b_dim, 3, 1027), jnp.int32),
+        jax.ShapeDtypeStruct((b_dim, 1026), jnp.uint8),
+        jax.ShapeDtypeStruct((b_dim, 3, 32), jnp.uint32),
+        jax.ShapeDtypeStruct((b_dim, 2), jnp.float32),
+        jax.ShapeDtypeStruct((b_dim, 4), jnp.int32),
+        jax.ShapeDtypeStruct((b_dim,), jnp.float32),
+        jax.ShapeDtypeStruct((b_dim, t_dim), jnp.float32),
+        jax.ShapeDtypeStruct((b_dim, m_paths), jnp.float32),
+        jax.ShapeDtypeStruct((b_dim, m_paths), jnp.float32),
+        jax.ShapeDtypeStruct((b_dim, m_paths), jnp.int32),
+        jax.ShapeDtypeStruct((b_dim, 2, m_paths, c_ch, 4), jnp.float32),
+    )
+    call = ffi.ffi_call("vmax_rg_grid_build_cuda", out_specs, has_side_effect=False)
+    return call(
+        log_x, log_y, log_vx, log_vy, is_sdc,
+        rg_x, rg_y, rg_z, rg_dx, rg_dy, rg_types, rg_valid,
+        sp_x, sp_y, sp_arc, sp_valid, sp_on_route,
+        init_steps=np.int32(init_steps),
+        build_other=np.int32(int(build_other)),
+    )
+
+
+def expert_episode_cuda(
+    log_x: jax.Array,
+    log_y: jax.Array,
+    log_z: jax.Array,
+    log_vx: jax.Array,
+    log_vy: jax.Array,
+    log_yaw: jax.Array,
+    log_l: jax.Array,
+    log_w: jax.Array,
+    log_v: jax.Array,
+    is_sdc: jax.Array,
+    obj_types: jax.Array,
+    rg_x: jax.Array,
+    rg_y: jax.Array,
+    rg_dx: jax.Array,
+    rg_dy: jax.Array,
+    rg_ids: jax.Array,
+    rg_types: jax.Array,
+    sp_x: jax.Array,
+    sp_y: jax.Array,
+    sp_arc: jax.Array,
+    sp_ids: jax.Array,
+    sp_valid: jax.Array,
+    sp_on_route: jax.Array,
+    tl_state: jax.Array,
+    tl_lane_ids: jax.Array,
+    grid_pack: tuple[jax.Array, ...],
+    *,
+    action_mode: int,
+    init_steps: int,
+    num_steps: int,
+    dt: float,
+    max_accel: float,
+    max_steering: float,
+    normalize_actions: bool,
+    allow_injection: bool,
+    term_mask: int,
+) -> tuple[jax.Array, jax.Array]:
+    """Run complete batched expert/constant 80-step episode + all-14 metrics in one FFI call."""
+    is_available()
+    b_dim, _, t_dim = log_x.shape
+    out_specs = (
+        jax.ShapeDtypeStruct((14, b_dim, num_steps), jnp.float32),
+        jax.ShapeDtypeStruct((b_dim,), jnp.int32),
+        jax.ShapeDtypeStruct((b_dim, 6, t_dim), jnp.float32),
+        jax.ShapeDtypeStruct((b_dim, num_steps + 1), jnp.float32),
+    )
+    call = ffi.ffi_call("vmax_expert_episode_cuda", out_specs, has_side_effect=False)
+    ep_metrics, steps_done, _, _ = call(
+        log_x, log_y, log_z, log_vx, log_vy, log_yaw, log_l, log_w, log_v,
+        is_sdc, obj_types,
+        rg_x, rg_y, rg_dx, rg_dy, rg_ids, rg_types,
+        sp_x, sp_y, sp_arc, sp_ids, sp_valid, sp_on_route,
+        tl_state, tl_lane_ids,
+        *grid_pack,
+        action_mode=np.int32(action_mode),
+        init_steps=np.int32(init_steps),
+        num_steps=np.int32(num_steps),
+        dt=np.float32(dt),
+        max_accel=np.float32(max_accel),
+        max_steering=np.float32(max_steering),
+        normalize_actions=np.int32(int(normalize_actions)),
+        allow_injection=np.int32(int(allow_injection)),
+        term_mask=np.int32(term_mask),
+    )
+    return ep_metrics, steps_done
+
+
+def ai_init_cuda(
+    log_x: jax.Array,
+    log_y: jax.Array,
+    log_vx: jax.Array,
+    log_vy: jax.Array,
+    log_yaw: jax.Array,
+    log_l: jax.Array,
+    log_w: jax.Array,
+    log_v: jax.Array,
+    obj_types: jax.Array,
+    rg_x: jax.Array,
+    rg_y: jax.Array,
+    rg_dx: jax.Array,
+    rg_dy: jax.Array,
+    rg_ids: jax.Array,
+    rg_types: jax.Array,
+    rg_valid: jax.Array,
+    sp_x: jax.Array,
+    sp_y: jax.Array,
+    sp_ids: jax.Array,
+    sp_valid: jax.Array,
+    sp_on_route: jax.Array,
+    tl_x: jax.Array,
+    tl_y: jax.Array,
+    tl_state: jax.Array,
+    tl_ids: jax.Array,
+    tl_valid: jax.Array,
+    g_xyzi: jax.Array,
+    cell_offs: jax.Array,
+    occ_bits: jax.Array,
+    grid_origin: jax.Array,
+    sdc_info: jax.Array,
+    exp_cum: jax.Array,
+    sp_last_valid: jax.Array,
+    sp_chunk_bbox: jax.Array,
+    *,
+    init_steps: int,
+    obs_attrs: dict[str, Any],
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Initialize compact SDC buffer, initial VecFeaturesExtractor obs, prog_max, and prev_rl_id."""
+    is_available()
+    b_dim, _, t_dim = log_x.shape
+    obs_dim = int(obs_attrs["obs_dim"])
+    out_specs = (
+        jax.ShapeDtypeStruct((b_dim, 6, t_dim), jnp.float32),
+        jax.ShapeDtypeStruct((b_dim, obs_dim), jnp.float32),
+        jax.ShapeDtypeStruct((b_dim,), jnp.float32),
+        jax.ShapeDtypeStruct((b_dim,), jnp.int32),
+    )
+    call = ffi.ffi_call("vmax_ai_init_cuda", out_specs, has_side_effect=False)
+    return call(
+        log_x, log_y, log_vx, log_vy, log_yaw, log_l, log_w, log_v, obj_types,
+        rg_x, rg_y, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
+        sp_x, sp_y, sp_ids, sp_valid, sp_on_route,
+        tl_x, tl_y, tl_state, tl_ids, tl_valid,
+        g_xyzi, cell_offs, occ_bits, grid_origin, sdc_info, exp_cum, sp_last_valid, sp_chunk_bbox,
+        init_steps=np.int32(init_steps),
+        **obs_attrs,
+    )
+
+
+def ai_step_cuda(
+    sdc_buf: jax.Array,
+    obs_buf: jax.Array,
+    done_buf: jax.Array,
+    steps_buf: jax.Array,
+    prog_max_buf: jax.Array,
+    prev_rl_buf: jax.Array,
+    ep_metrics: jax.Array,
+    actions: jax.Array,
+    step_s: jax.Array,
+    log_x: jax.Array,
+    log_y: jax.Array,
+    log_z: jax.Array,
+    log_vx: jax.Array,
+    log_vy: jax.Array,
+    log_yaw: jax.Array,
+    log_l: jax.Array,
+    log_w: jax.Array,
+    log_v: jax.Array,
+    is_sdc: jax.Array,
+    obj_types: jax.Array,
+    rg_x: jax.Array,
+    rg_y: jax.Array,
+    rg_dx: jax.Array,
+    rg_dy: jax.Array,
+    rg_ids: jax.Array,
+    rg_types: jax.Array,
+    rg_valid: jax.Array,
+    sp_x: jax.Array,
+    sp_y: jax.Array,
+    sp_arc: jax.Array,
+    sp_ids: jax.Array,
+    sp_valid: jax.Array,
+    sp_on_route: jax.Array,
+    tl_x: jax.Array,
+    tl_y: jax.Array,
+    tl_state: jax.Array,
+    tl_lane_ids: jax.Array,
+    tl_valid: jax.Array,
+    grid_pack: tuple[jax.Array, ...],
+    *,
+    init_steps: int,
+    num_steps: int,
+    dt: float,
+    max_accel: float,
+    max_steering: float,
+    normalize_actions: bool,
+    allow_injection: bool,
+    term_mask: int,
+    obs_attrs: dict[str, Any],
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Single fused in-place AI step: dynamics + all-14 metrics + done + next VecObs."""
+    is_available()
+    out_specs = (
+        jax.ShapeDtypeStruct(sdc_buf.shape, jnp.float32),
+        jax.ShapeDtypeStruct(obs_buf.shape, jnp.float32),
+        jax.ShapeDtypeStruct(done_buf.shape, jnp.bool_),
+        jax.ShapeDtypeStruct(steps_buf.shape, jnp.int32),
+        jax.ShapeDtypeStruct(prog_max_buf.shape, jnp.float32),
+        jax.ShapeDtypeStruct(prev_rl_buf.shape, jnp.int32),
+        jax.ShapeDtypeStruct(ep_metrics.shape, jnp.float32),
+    )
+    call = ffi.ffi_call(
+        "vmax_ai_step_cuda",
+        out_specs,
+        has_side_effect=False,
+        input_output_aliases={0: 0, 1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6},
+    )
+    return call(
+        sdc_buf, obs_buf, done_buf, steps_buf, prog_max_buf, prev_rl_buf, ep_metrics,
+        actions, step_s,
+        log_x, log_y, log_z, log_vx, log_vy, log_yaw, log_l, log_w, log_v,
+        is_sdc, obj_types,
+        rg_x, rg_y, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
+        sp_x, sp_y, sp_arc, sp_ids, sp_valid, sp_on_route,
+        tl_x, tl_y, tl_state, tl_lane_ids, tl_valid,
+        *grid_pack,
+        init_steps=np.int32(init_steps),
+        num_steps=np.int32(num_steps),
+        dt=np.float32(dt),
+        max_accel=np.float32(max_accel),
+        max_steering=np.float32(max_steering),
+        normalize_actions=np.int32(int(normalize_actions)),
+        allow_injection=np.int32(int(allow_injection)),
+        term_mask=np.int32(term_mask),
+        **obs_attrs,
+    )

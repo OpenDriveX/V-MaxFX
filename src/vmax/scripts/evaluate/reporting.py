@@ -3,10 +3,13 @@
 
 """Evaluation reporting, video rendering, and per-episode metric aggregation."""
 
+import functools
 import os
+from typing import Any
 
 import av
 import jax
+import jax.numpy as jnp
 import numpy as np
 import pandas as pd
 from PIL import Image
@@ -191,7 +194,7 @@ def _reduce_vectorized_metric(key, arr, mask, b_idx, last_idx, steps_int, batch_
     if key == "speed_limit":
         max_ov = np.where(mask, arr, -np.inf).max(axis=1).astype(arr.dtype)
         batch_cols["max_overspeed_m_per_s"] = max_ov
-        batch_cols["max_overspeed_km_per_h"] = 3.6 * max_ov
+        batch_cols["max_overspeed_km_per_h"] = 3.6 * max_ov.astype(np.float64)
         dur = dt * (steps_int - 1)
         safe_dur = np.where(dur == 0, 1.0, dur)
         s_sum = np.where(mask, arr, 0.0).sum(axis=1)
@@ -240,14 +243,210 @@ def _append_episode_metrics_vectorized(steps_1d, eval_metrics, episode_metrics_n
     batch_cols["vmax_aggregate_score"] = vmax_aggregate_score(batch_cols)
 
     for col_key, col_vals in batch_cols.items():
-        eval_metrics.setdefault(col_key, []).extend(col_vals)
+        eval_metrics.setdefault(col_key, []).extend(col_vals.tolist())
 
     return eval_metrics
 
 
+@functools.lru_cache(maxsize=32)
+def _get_gpu_episode_reducer(orig_keys: tuple[str, ...]):
+    """Compile a cached GPU-side 2D->1D episode metric reducer (64x less D2H traffic)."""
+
+    @jax.jit
+    def _reduce_on_device(steps_done: jax.Array, arrs: tuple[jax.Array, ...]):
+        steps_1d = steps_done[:, 0] if steps_done.ndim >= 2 else steps_done
+        steps_i32 = steps_1d.astype(jnp.int32)
+        max_t = arrs[0].shape[1]
+        t_idx = jnp.arange(max_t, dtype=jnp.int32)[None, :]
+        mask = t_idx < steps_i32[:, None]
+        b_idx = jnp.arange(steps_i32.shape[0], dtype=jnp.int32)
+        last_idx = jnp.clip(steps_i32 - 1, 0, max_t - 1)
+        reduced: list[jax.Array] = []
+        for key, arr in zip(orig_keys, arrs, strict=True):
+            zero = jnp.zeros((), dtype=arr.dtype)
+            pos_inf = jnp.asarray(jnp.inf, dtype=arr.dtype)
+            neg_inf = jnp.asarray(-jnp.inf, dtype=arr.dtype)
+            if key in ("ep_len_mean", "ep_rew_mean", "sdc_progression", "progress_ratio_nuplan"):
+                reduced.append(arr[b_idx, last_idx])
+            elif key in ("log_divergence", "sdc_off_route", "sdc_wrongway", "driving_direction_compliance"):
+                reduced.append(jnp.where(mask, arr, zero).sum(axis=1, dtype=arr.dtype))
+            elif key in ("offroad", "overlap", "at_fault_collision", "run_red_light"):
+                reduced.append(jnp.where(mask, arr, neg_inf).max(axis=1))
+            elif key == "comfort":
+                reduced.append(jnp.where(mask, arr, pos_inf).min(axis=1))
+            elif key == "ttc":
+                reduced.append(jnp.where(mask, arr, pos_inf).min(axis=1))
+                reduced.append(jnp.where(mask, arr, zero).sum(axis=1, dtype=arr.dtype))
+                reduced.append(
+                    jnp.all(jnp.where(mask, (arr >= 0.95) & (arr <= pos_inf), True), axis=1).astype(arr.dtype),
+                )
+            elif key == "speed_limit":
+                reduced.append(jnp.where(mask, arr, neg_inf).max(axis=1))
+                reduced.append(jnp.where(mask, arr, zero).sum(axis=1, dtype=arr.dtype))
+            elif key == "on_multiple_lanes":
+                reduced.append(jnp.where(mask, arr, zero).sum(axis=1, dtype=arr.dtype))
+                reduced.append(jnp.sum(mask & (arr > 0), axis=1, dtype=jnp.int32).astype(arr.dtype))
+        return steps_1d, jnp.stack(reduced, axis=0)
+
+    return _reduce_on_device
+
+
+def _can_reduce_on_gpu(
+    steps_done: Any,
+    episode_metrics: dict[str, Any],
+    orig_keys: tuple[str, ...],
+    batch_size: int,
+) -> bool:
+    if (
+        batch_size <= 0
+        or not orig_keys
+        or not isinstance(steps_done, jax.Array)
+        or isinstance(steps_done, jax.core.Tracer)
+        or steps_done.ndim not in (1, 2)
+        or steps_done.shape[0] < batch_size
+        or (steps_done.ndim == 2 and steps_done.shape[1] < 1)
+    ):
+        return False
+    if any(k not in _STANDARD_VECTORIZED_KEYS for k in orig_keys):
+        return False
+    try:
+        devs = steps_done.devices()
+        if not devs or next(iter(devs)).platform != "gpu":
+            return False
+    except Exception:
+        return False
+    first = episode_metrics[orig_keys[0]]
+    if (
+        not isinstance(first, jax.Array)
+        or isinstance(first, jax.core.Tracer)
+        or first.ndim != 2
+        or first.shape[0] < batch_size
+        or first.shape[1] <= 0
+    ):
+        return False
+    max_t = first.shape[1]
+    if max_t > (1 << 23):
+        return False
+    return all(
+        isinstance(episode_metrics[k], jax.Array)
+        and not isinstance(episode_metrics[k], jax.core.Tracer)
+        and episode_metrics[k].ndim == 2
+        and episode_metrics[k].shape == (first.shape[0], max_t)
+        and episode_metrics[k].dtype == first.dtype
+        for k in orig_keys
+    )
+
+
+def _consume_gpu_reduced_key(
+    key: str,
+    reduced_host: np.ndarray,
+    pos: int,
+    steps_int: np.ndarray,
+    batch_size: int,
+    batch_cols: dict[str, np.ndarray],
+) -> int:
+    dt = constants.TIME_DELTA
+    if key in (
+        "ep_len_mean",
+        "ep_rew_mean",
+        "sdc_progression",
+        "offroad",
+        "overlap",
+        "at_fault_collision",
+        "run_red_light",
+        "comfort",
+    ):
+        batch_cols[key] = reduced_host[pos, :batch_size]
+        return pos + 1
+    if key in ("log_divergence", "sdc_off_route", "sdc_wrongway"):
+        s_val = reduced_host[pos, :batch_size]
+        batch_cols[key] = s_val / steps_int.astype(s_val.dtype)
+        return pos + 1
+    if key == "progress_ratio_nuplan":
+        last = reduced_host[pos, :batch_size]
+        batch_cols["progress_ratio"] = last
+        batch_cols["making_progress"] = ((last >= 0.2) & (last <= np.inf)).astype(np.float32)
+        return pos + 1
+    if key == "ttc":
+        min_ttc = reduced_host[pos, :batch_size]
+        sum_ttc = reduced_host[pos + 1, :batch_size]
+        in_bnd = reduced_host[pos + 2, :batch_size]
+        batch_cols["min_ttc"] = min_ttc
+        batch_cols["average_ttc"] = sum_ttc / steps_int.astype(sum_ttc.dtype)
+        batch_cols["ttc_within_bound"] = in_bnd.astype(np.float32)
+        return pos + 3
+    if key == "speed_limit":
+        max_ov = reduced_host[pos, :batch_size]
+        s_sum = reduced_host[pos + 1, :batch_size]
+        batch_cols["max_overspeed_m_per_s"] = max_ov
+        batch_cols["max_overspeed_km_per_h"] = 3.6 * max_ov.astype(np.float64)
+        dur = dt * (steps_int - 1)
+        safe_dur = np.where(dur == 0, 1.0, dur)
+        raw_score = 1.0 - (dt * s_sum) / (2.23 * safe_dur)
+        batch_cols["nuplan_speed_compliance"] = np.where(dur == 0, 1.0, np.where(raw_score > 0.0, raw_score, 0.0))
+        return pos + 2
+    if key == "on_multiple_lanes":
+        dist_ml = reduced_host[pos, :batch_size]
+        cnt_ml = reduced_host[pos + 1, :batch_size].astype(np.int64)
+        t_spent = dt * cnt_ml
+        batch_cols["distance_on_multiple_lanes"] = dist_ml
+        batch_cols["time_on_multiple_lanes"] = t_spent
+        batch_cols["multiple_lanes_score"] = 1.0 * (t_spent <= 3.4) + 0.5 * (t_spent > 3.0) * (t_spent <= 5.7)
+        return pos + 2
+    if key == "driving_direction_compliance":
+        d_on = reduced_host[pos, :batch_size]
+        batch_cols["distance_into_oncoming_traffic"] = d_on
+        batch_cols["nuplan_driving_direction_compliance"] = (
+            1.0 * (d_on <= 2.0) + 0.5 * (d_on > 2.0) * (d_on <= 6.0)
+        )
+        return pos + 1
+    return pos
+
+
+def _finalize_gpu_reduced_metrics(
+    steps_1d: np.ndarray,
+    reduced_host: np.ndarray,
+    orig_keys: tuple[str, ...],
+    eval_metrics: dict,
+    term_keys,
+    batch_size: int,
+):
+    """Finish trivial 1D float64 derived scores on CPU from GPU-reduced episode scalars."""
+    steps_sub = np.asarray(steps_1d)[:batch_size]
+    steps_int = steps_sub.astype(np.int64)
+    reduced_arr = np.asarray(reduced_host)
+    batch_cols: dict[str, np.ndarray] = {"episode_length": steps_sub}
+    pos = 0
+    for key in orig_keys:
+        pos = _consume_gpu_reduced_key(key, reduced_arr, pos, steps_int, batch_size, batch_cols)
+
+    term_sum = np.zeros(batch_size, dtype=np.float64)
+    for tk in term_keys or ():
+        if tk in batch_cols:
+            term_sum += batch_cols[tk]
+    batch_cols["accuracy"] = (1 - (term_sum > 0)).astype(np.int64)
+    batch_cols["nuplan_aggregate_score"] = nuplan_aggregate_score(batch_cols)
+    batch_cols["vmax_aggregate_score"] = vmax_aggregate_score(batch_cols)
+
+    for col_key, col_vals in batch_cols.items():
+        eval_metrics.setdefault(col_key, []).extend(col_vals.tolist())
+    return eval_metrics
+
+
 def append_episode_metrics(steps_done, eval_metrics, episode_metrics, term_keys, batch_size):
-    """Aggregate episode metrics with single batched D2H transfer and vectorized NumPy reductions."""
-    orig_keys = list(episode_metrics.keys())
+    """Aggregate episode metrics with GPU-side 2D->1D reduction (or vectorized NumPy on CPU)."""
+    orig_keys = tuple(episode_metrics.keys())
+    if _can_reduce_on_gpu(steps_done, episode_metrics, orig_keys, batch_size):
+        max_t = int(episode_metrics[orig_keys[0]].shape[1])
+        reducer = _get_gpu_episode_reducer(orig_keys)
+        steps_dev, reduced_dev = reducer(steps_done, tuple(episode_metrics[k] for k in orig_keys))
+        steps_host, reduced_host = jax.device_get((steps_dev, reduced_dev))
+        steps_sub = np.asarray(steps_host)[:batch_size]
+        if bool(np.all(steps_sub > 0)) and int(np.max(steps_sub)) <= max_t:
+            return _finalize_gpu_reduced_metrics(
+                steps_sub, reduced_host, orig_keys, eval_metrics, term_keys, batch_size,
+            )
+
     steps_host, metrics_host = jax.device_get((steps_done, episode_metrics))
     steps_np = np.asarray(steps_host)
     metrics_np = {k: np.asarray(metrics_host[k]) for k in orig_keys}

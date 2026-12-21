@@ -24,6 +24,10 @@ def make_data_generator(
     repeat: int | None = None,
     num_workers: int | str | None = None,
     prefetch_size: int | str | None = None,
+    data_format: Any = None,
+    drop_remainder: bool = True,
+    num_paths: int = constants.NUM_SDC_PATHS,
+    num_points_per_path: int = constants.NUM_POINTS_PER_SDC_PATH,
 ) -> Iterator[datatypes.SimulatorState]:
     """Create a data generator for simulator states.
 
@@ -37,25 +41,114 @@ def make_data_generator(
         repeat: Number of repetitions (None for infinite).
         num_workers: TFRecord decode worker threads (int >= 1, ``'auto'``, or ``None``).
         prefetch_size: Background batch prefetch queue depth (int >= 1, ``'auto'``, or ``None``).
+        data_format: Optional ``waymax.config.DataFormat`` override (defaults to ``AUTO`` when
+            supported by ``waymaxFX``, else ``TFRECORD``).
+        drop_remainder: Whether to drop trailing partial batches.
 
     Returns:
         A generator yielding simulator states.
 
     """
+    resolved_fmt = data_format
+    if resolved_fmt is None:
+        detect_fn = getattr(dataloader, "detect_tfrecord_format", None)
+        if detect_fn is not None:
+            try:
+                resolved_fmt = detect_fn(path)
+            except Exception:
+                resolved_fmt = _config.DataFormat.TFRECORD
+        else:
+            resolved_fmt = _config.DataFormat.TFRECORD
+    elif isinstance(resolved_fmt, str):
+        resolved_fmt = _config.DataFormat[resolved_fmt.upper()]
+        if resolved_fmt == getattr(_config.DataFormat, "AUTO", None):
+            detect_fn = getattr(dataloader, "detect_tfrecord_format", None)
+            if detect_fn is not None:
+                try:
+                    resolved_fmt = detect_fn(path)
+                except Exception:
+                    resolved_fmt = _config.DataFormat.TFRECORD
+            else:
+                resolved_fmt = _config.DataFormat.TFRECORD
     return dataloader.simulator_state_generator(
         _config.DatasetConfig(
             path=path,
+            data_format=resolved_fmt,
             max_num_objects=max_num_objects,
             batch_dims=batch_dims,
             distributed=distributed,
             shuffle_seed=seed,
             repeat=repeat,
             include_sdc_paths=include_sdc_paths,
-            num_paths=constants.NUM_SDC_PATHS,
-            num_points_per_path=constants.NUM_POINTS_PER_SDC_PATH,
+            num_paths=num_paths,
+            num_points_per_path=num_points_per_path,
+            drop_remainder=drop_remainder,
             num_workers=num_workers,
             prefetch_size=prefetch_size,
         ),
+    )
+
+
+def make_eval_batch_generator(
+    path: str,
+    max_num_objects: int = 128,
+    include_sdc_paths: bool = True,
+    batch_dims: tuple | str = (),
+    distributed: bool = False,
+    repeat: int | None = 1,
+    num_workers: int | str | None = "auto",
+    prefetch_size: int | str | None = "auto",
+    data_format: Any = None,
+    pad_last_batch: bool = True,
+    drop_remainder: bool = False,
+    return_scenario_ids: bool = False,
+    max_scenarios: int | None = None,
+    num_paths: int = constants.NUM_SDC_PATHS,
+    num_points_per_path: int = constants.NUM_POINTS_PER_SDC_PATH,
+) -> Iterator[Any]:
+    """Create a padded evaluation batch generator via ``waymax.dataloader.iter_scenario_batches``.
+
+    Yields ``(SimulatorState, valid_count, scenario_ids)`` triples when ``waymaxFX`` exposes
+    ``iter_scenario_batches`` (avoiding tail-batch drops and XLA recompilation on partial
+    final batches), and gracefully falls back to ``make_data_generator`` otherwise.
+    """
+    iter_fn = getattr(dataloader, "iter_scenario_batches", None)
+    if iter_fn is not None:
+        resolved_fmt = data_format
+        if resolved_fmt is None:
+            resolved_fmt = getattr(_config.DataFormat, "AUTO", _config.DataFormat.TFRECORD)
+        elif isinstance(resolved_fmt, str):
+            resolved_fmt = _config.DataFormat[resolved_fmt.upper()]
+        return iter_fn(
+            path,
+            batch_dims=batch_dims,
+            data_format=resolved_fmt,
+            max_num_objects=max_num_objects,
+            include_sdc_paths=include_sdc_paths,
+            num_paths=num_paths,
+            num_points_per_path=num_points_per_path,
+            pad_last_batch=pad_last_batch,
+            drop_remainder=drop_remainder,
+            return_scenario_ids=return_scenario_ids,
+            max_scenarios=max_scenarios,
+            num_workers=num_workers,
+            prefetch_size=prefetch_size,
+            repeat=repeat,
+            distributed=distributed,
+        )
+    return make_data_generator(
+        path=path,
+        max_num_objects=max_num_objects,
+        include_sdc_paths=include_sdc_paths,
+        batch_dims=batch_dims,
+        distributed=distributed,
+        repeat=repeat,
+        num_workers=num_workers,
+        prefetch_size=prefetch_size,
+        data_format=data_format,
+        drop_remainder=drop_remainder,
+        num_paths=num_paths,
+        num_points_per_path=num_points_per_path,
     )
 
 

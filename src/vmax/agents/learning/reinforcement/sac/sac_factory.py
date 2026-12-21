@@ -127,6 +127,7 @@ def make_inference_fn(sac_network: SACNetworks) -> datatypes.Policy:
 
             return parametric_action_distribution.sample(logits, key_sample), {}
 
+        policy._is_vmax_pointwise = True
         return policy
 
     return make_policy
