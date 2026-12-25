@@ -149,6 +149,36 @@ def parse_eval_args(
         default="float32",
         help="Neural-network compute dtype for standalone evaluation (default: float32; opt-in: float16, bfloat16)",
     )
+    parser.add_argument(
+        "--trackio",
+        action="store_true",
+        default=False,
+        help="Opt-in local-only Trackio evaluation summary logging (default: False)",
+    )
+    parser.add_argument(
+        "--trackio-dir",
+        "--trackio_dir",
+        dest="trackio_dir",
+        type=str,
+        default=None,
+        help="Local directory for Trackio SQLite storage",
+    )
+    parser.add_argument(
+        "--trackio-project",
+        "--trackio_project",
+        dest="trackio_project",
+        type=str,
+        default="vmaxfx-eval",
+        help="Local Trackio project name for evaluation summary (default: vmaxfx-eval)",
+    )
+    parser.add_argument(
+        "--trackio-run-name",
+        "--trackio_run_name",
+        dest="trackio_run_name",
+        type=str,
+        default=None,
+        help="Optional local Trackio run name for evaluation summary",
+    )
 
     args = parser.parse_args(argv)
 
@@ -216,6 +246,12 @@ def run_evaluation(
     batch_size: int = 1,
     plot_failures: bool = False,
     compute_dtype: str = "float32",
+    *,
+    trackio: bool = False,
+    trackio_dir: str | None = None,
+    trackio_project: str = "vmaxfx-eval",
+    trackio_run_name: str | None = None,
+    trackio_config: dict | None = None,
 ):
     """Evaluate the model over multiple episodes and store the results.
 
@@ -321,7 +357,16 @@ def run_evaluation(
 
     # Write aggregated evaluation results.
     if not rendering:
-        utils.write_generator_result(run_path, total_scenarios, eval_metrics)
+        utils.write_generator_result(
+            run_path,
+            total_scenarios,
+            eval_metrics,
+            trackio=trackio,
+            trackio_dir=trackio_dir,
+            trackio_project=trackio_project,
+            trackio_run_name=trackio_run_name,
+            trackio_config=trackio_config,
+        )
 
     print(
         f"-> Evaluation completed: {total_scenarios} episodes in {total_time:.2f}s "
@@ -347,7 +392,7 @@ def main():
 
     # Create data generator for providing scenarios
     dataset_path = datasets.get_dataset(eval_args.path_dataset)
-    if eval_args.render or eval_args.sdc_pov:
+    if eval_args.render or eval_args.sdc_pov or eval_args.scenario_indexes is not None:
         data_generator = make_data_generator(
             path=dataset_path,
             max_num_objects=eval_args.max_num_objects,
@@ -399,6 +444,19 @@ def main():
         eval_args.batch_size,
         eval_args.plot_failures,
         compute_dtype=eval_args.compute_dtype,
+        trackio=eval_args.trackio,
+        trackio_dir=eval_args.trackio_dir,
+        trackio_project=eval_args.trackio_project,
+        trackio_run_name=eval_args.trackio_run_name,
+        trackio_config={
+            "sdc_actor": eval_args.sdc_actor,
+            "path_dataset": eval_args.path_dataset,
+            "eval_name": eval_args.eval_name,
+            "max_num_objects": eval_args.max_num_objects,
+            "seed": eval_args.seed,
+            "batch_size": eval_args.batch_size,
+            "compute_dtype": eval_args.compute_dtype,
+        },
     )
 
     if eval_metrics is not None:

@@ -24,7 +24,6 @@ constexpr float kTwoPi = 6.2831853071795864769f;
 constexpr float kDeg30Rad = 0.5235987901687622f;   // 0x3f060a92
 constexpr float kDeg150Rad = 2.6179938316345215f;  // 0x40278d36
 constexpr float kLaneThresh = 2.05f;               // 3.7 / 2 + 0.2
-constexpr float kMphToMs = 2.237f;
 constexpr float kTimeDelta = 0.1f;
 
 __device__ __forceinline__ int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi) {
@@ -1824,6 +1823,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int32_t>("tl_feat_dim")
         .Attr<int32_t>("obs_dim"));
 
+
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     VmaxAiStepFfi,
     VmaxAiStepImpl,
@@ -1910,3 +1910,304 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int32_t>("rg_feat_dim")
         .Attr<int32_t>("tl_feat_dim")
         .Attr<int32_t>("obs_dim"));
+
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    VmaxAll14MetricsGridFfi,
+    VmaxAll14MetricsGridImpl,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<ffi::Buffer<ffi::F32>>()   // sim_x
+        .Arg<ffi::Buffer<ffi::F32>>()   // sim_y
+        .Arg<ffi::Buffer<ffi::F32>>()   // sim_z
+        .Arg<ffi::Buffer<ffi::F32>>()   // sim_vx
+        .Arg<ffi::Buffer<ffi::F32>>()   // sim_vy
+        .Arg<ffi::Buffer<ffi::F32>>()   // sim_yaw
+        .Arg<ffi::Buffer<ffi::F32>>()   // sim_l
+        .Arg<ffi::Buffer<ffi::F32>>()   // sim_w
+        .Arg<ffi::Buffer<ffi::PRED>>()  // sim_v
+        .Arg<ffi::Buffer<ffi::F32>>()   // log_x
+        .Arg<ffi::Buffer<ffi::F32>>()   // log_y
+        .Arg<ffi::Buffer<ffi::PRED>>()  // log_v
+        .Arg<ffi::Buffer<ffi::PRED>>()  // is_sdc
+        .Arg<ffi::Buffer<ffi::S32>>()   // obj_types
+        .Arg<ffi::Buffer<ffi::S32>>()   // timestep
+        .Arg<ffi::Buffer<ffi::F32>>()   // rg_x
+        .Arg<ffi::Buffer<ffi::F32>>()   // rg_y
+        .Arg<ffi::Buffer<ffi::F32>>()   // rg_dx
+        .Arg<ffi::Buffer<ffi::F32>>()   // rg_dy
+        .Arg<ffi::Buffer<ffi::S32>>()   // rg_ids
+        .Arg<ffi::Buffer<ffi::S32>>()   // rg_types
+        .Arg<ffi::Buffer<ffi::F32>>()   // sp_x
+        .Arg<ffi::Buffer<ffi::F32>>()   // sp_y
+        .Arg<ffi::Buffer<ffi::F32>>()   // sp_arc
+        .Arg<ffi::Buffer<ffi::S32>>()   // sp_ids
+        .Arg<ffi::Buffer<ffi::PRED>>()  // sp_valid
+        .Arg<ffi::Buffer<ffi::PRED>>()  // sp_on_route
+        .Arg<ffi::Buffer<ffi::S32>>()   // tl_state
+        .Arg<ffi::Buffer<ffi::S32>>()   // tl_lane_ids
+        .Arg<ffi::Buffer<ffi::F32>>()   // g_xyzi
+        .Arg<ffi::Buffer<ffi::F32>>()   // g_dir
+        .Arg<ffi::Buffer<ffi::S32>>()   // cell_offs
+        .Arg<ffi::Buffer<ffi::U8>>()    // lc_qm
+        .Arg<ffi::Buffer<ffi::U32>>()   // occ_bits
+        .Arg<ffi::Buffer<ffi::F32>>()   // grid_origin
+        .Arg<ffi::Buffer<ffi::S32>>()   // sdc_info
+        .Arg<ffi::Buffer<ffi::F32>>()   // max_exp_spd
+        .Arg<ffi::Buffer<ffi::F32>>()   // exp_cum
+        .Arg<ffi::Buffer<ffi::F32>>()   // sp_start_d
+        .Arg<ffi::Buffer<ffi::F32>>()   // sp_end_d
+        .Arg<ffi::Buffer<ffi::S32>>()   // sp_last_valid
+        .Arg<ffi::Buffer<ffi::F32>>()   // sp_chunk_bbox
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_logdiv_v
+        .Ret<ffi::Buffer<ffi::PRED>>()  // out_logdiv_m
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_overlap_v
+        .Ret<ffi::Buffer<ffi::PRED>>()  // out_overlap_m
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_offroad_v
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_ww_v
+        .Ret<ffi::Buffer<ffi::PRED>>()  // out_ww_m
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_prog_v
+        .Ret<ffi::Buffer<ffi::PRED>>()  // out_prog_m
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_offroute_v
+        .Ret<ffi::Buffer<ffi::PRED>>()  // out_offroute_m
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_redlight_v
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_ttc_v
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_afc_v
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_comfort_v
+        .Ret<ffi::Buffer<ffi::PRED>>()  // out_comfort_m
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_speedlim_v
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_oml_v
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_ddc_v
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_progratio_v
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_comfort_rew
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_prev_prog
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_max_rg_sq
+        .Attr<int32_t>("need_comfort_reward")
+        .Attr<int32_t>("need_prev_prog"));
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    VmaxVecObsGridFfi,
+    VmaxVecObsGridImpl,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<ffi::Buffer<ffi::F32>>()   // sim_x
+        .Arg<ffi::Buffer<ffi::F32>>()   // sim_y
+        .Arg<ffi::Buffer<ffi::F32>>()   // sim_vx
+        .Arg<ffi::Buffer<ffi::F32>>()   // sim_vy
+        .Arg<ffi::Buffer<ffi::F32>>()   // sim_yaw
+        .Arg<ffi::Buffer<ffi::F32>>()   // sim_l
+        .Arg<ffi::Buffer<ffi::F32>>()   // sim_w
+        .Arg<ffi::Buffer<ffi::PRED>>()  // sim_v
+        .Arg<ffi::Buffer<ffi::S32>>()   // obj_types
+        .Arg<ffi::Buffer<ffi::S32>>()   // timestep
+        .Arg<ffi::Buffer<ffi::F32>>()   // rg_x
+        .Arg<ffi::Buffer<ffi::F32>>()   // rg_y
+        .Arg<ffi::Buffer<ffi::F32>>()   // rg_dx
+        .Arg<ffi::Buffer<ffi::F32>>()   // rg_dy
+        .Arg<ffi::Buffer<ffi::S32>>()   // rg_ids
+        .Arg<ffi::Buffer<ffi::S32>>()   // rg_types
+        .Arg<ffi::Buffer<ffi::PRED>>()  // rg_valid
+        .Arg<ffi::Buffer<ffi::F32>>()   // sp_x
+        .Arg<ffi::Buffer<ffi::F32>>()   // sp_y
+        .Arg<ffi::Buffer<ffi::PRED>>()  // sp_valid
+        .Arg<ffi::Buffer<ffi::PRED>>()  // sp_on_route
+        .Arg<ffi::Buffer<ffi::F32>>()   // tl_x
+        .Arg<ffi::Buffer<ffi::F32>>()   // tl_y
+        .Arg<ffi::Buffer<ffi::S32>>()   // tl_state
+        .Arg<ffi::Buffer<ffi::S32>>()   // tl_ids
+        .Arg<ffi::Buffer<ffi::PRED>>()  // tl_valid
+        .Arg<ffi::Buffer<ffi::F32>>()   // g_xyzi
+        .Arg<ffi::Buffer<ffi::S32>>()   // cell_offs
+        .Arg<ffi::Buffer<ffi::U32>>()   // occ_bits
+        .Arg<ffi::Buffer<ffi::F32>>()   // grid_origin
+        .Arg<ffi::Buffer<ffi::S32>>()   // sdc_info
+        .Arg<ffi::Buffer<ffi::F32>>()   // sp_chunk_bbox
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_obs
+        .Attr<int32_t>("past_steps")
+        .Attr<int32_t>("num_closest_obj")
+        .Attr<int32_t>("rg_top_k")
+        .Attr<int32_t>("num_closest_tl")
+        .Attr<int32_t>("num_target_pts")
+        .Attr<int32_t>("points_gap")
+        .Attr<float>("max_meters")
+        .Attr<int64_t>("obj_feat_packed")
+        .Attr<int32_t>("rg_feat_packed")
+        .Attr<int32_t>("tl_feat_packed")
+        .Attr<int32_t>("has_path_target")
+        .Attr<int32_t>("obj_feat_dim")
+        .Attr<int32_t>("rg_feat_dim")
+        .Attr<int32_t>("tl_feat_dim")
+        .Attr<int32_t>("obs_dim"));
+
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    VmaxExtInitFfi,
+    VmaxExtInitImpl,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<ffi::Buffer<ffi::F32>>()   // log_x
+        .Arg<ffi::Buffer<ffi::F32>>()   // log_y
+        .Arg<ffi::Buffer<ffi::F32>>()   // log_vx
+        .Arg<ffi::Buffer<ffi::F32>>()   // log_vy
+        .Arg<ffi::Buffer<ffi::F32>>()   // log_yaw
+        .Arg<ffi::Buffer<ffi::F32>>()   // log_l
+        .Arg<ffi::Buffer<ffi::F32>>()   // log_w
+        .Arg<ffi::Buffer<ffi::PRED>>()  // log_v
+        .Arg<ffi::Buffer<ffi::S32>>()   // obj_types
+        .Arg<ffi::Buffer<ffi::F32>>()   // rg_x
+        .Arg<ffi::Buffer<ffi::F32>>()   // rg_y
+        .Arg<ffi::Buffer<ffi::F32>>()   // rg_dx
+        .Arg<ffi::Buffer<ffi::F32>>()   // rg_dy
+        .Arg<ffi::Buffer<ffi::S32>>()   // rg_ids
+        .Arg<ffi::Buffer<ffi::S32>>()   // rg_types
+        .Arg<ffi::Buffer<ffi::PRED>>()  // rg_valid
+        .Arg<ffi::Buffer<ffi::F32>>()   // sp_x
+        .Arg<ffi::Buffer<ffi::F32>>()   // sp_y
+        .Arg<ffi::Buffer<ffi::S32>>()   // sp_ids
+        .Arg<ffi::Buffer<ffi::PRED>>()  // sp_valid
+        .Arg<ffi::Buffer<ffi::PRED>>()  // sp_on_route
+        .Arg<ffi::Buffer<ffi::F32>>()   // tl_x
+        .Arg<ffi::Buffer<ffi::F32>>()   // tl_y
+        .Arg<ffi::Buffer<ffi::S32>>()   // tl_state
+        .Arg<ffi::Buffer<ffi::S32>>()   // tl_ids
+        .Arg<ffi::Buffer<ffi::PRED>>()  // tl_valid
+        .Arg<ffi::Buffer<ffi::F32>>()   // g_xyzi
+        .Arg<ffi::Buffer<ffi::S32>>()   // cell_offs
+        .Arg<ffi::Buffer<ffi::U32>>()   // occ_bits
+        .Arg<ffi::Buffer<ffi::F32>>()   // grid_origin
+        .Arg<ffi::Buffer<ffi::S32>>()   // sdc_info
+        .Arg<ffi::Buffer<ffi::F32>>()   // exp_cum
+        .Arg<ffi::Buffer<ffi::S32>>()   // sp_last_valid
+        .Arg<ffi::Buffer<ffi::F32>>()   // sp_chunk_bbox
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_sdc_buf
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_obs
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_win_vals
+        .Ret<ffi::Buffer<ffi::PRED>>()  // out_win_valid
+        .Ret<ffi::Buffer<ffi::S32>>()   // out_win_start
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_prog_max
+        .Ret<ffi::Buffer<ffi::S32>>()   // out_prev_rl
+        .Attr<int32_t>("init_steps")
+        .Attr<int32_t>("obs_mode")
+        .Attr<int32_t>("win_steps")
+        .Attr<int32_t>("past_steps")
+        .Attr<int32_t>("num_closest_obj")
+        .Attr<int32_t>("rg_top_k")
+        .Attr<int32_t>("num_closest_tl")
+        .Attr<int32_t>("num_target_pts")
+        .Attr<int32_t>("points_gap")
+        .Attr<float>("max_meters")
+        .Attr<int64_t>("obj_feat_packed")
+        .Attr<int32_t>("rg_feat_packed")
+        .Attr<int32_t>("tl_feat_packed")
+        .Attr<int32_t>("has_path_target")
+        .Attr<int32_t>("obj_feat_dim")
+        .Attr<int32_t>("rg_feat_dim")
+        .Attr<int32_t>("tl_feat_dim")
+        .Attr<int32_t>("obs_dim"));
+
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    VmaxExtStepFfi,
+    VmaxExtStepImpl,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<ffi::Buffer<ffi::F32>>()   // in_sdc_buf
+        .Arg<ffi::Buffer<ffi::F32>>()   // in_obs_buf
+        .Arg<ffi::Buffer<ffi::F32>>()   // in_win_vals_buf
+        .Arg<ffi::Buffer<ffi::PRED>>()  // in_win_valid_buf
+        .Arg<ffi::Buffer<ffi::S32>>()   // in_win_start_buf
+        .Arg<ffi::Buffer<ffi::PRED>>()  // in_done_buf
+        .Arg<ffi::Buffer<ffi::S32>>()   // in_steps_buf
+        .Arg<ffi::Buffer<ffi::F32>>()   // in_prog_max_buf
+        .Arg<ffi::Buffer<ffi::S32>>()   // in_prev_rl_buf
+        .Arg<ffi::Buffer<ffi::F32>>()   // in_ep_metrics
+        .Arg<ffi::Buffer<ffi::F32>>()   // actions
+        .Arg<ffi::Buffer<ffi::S32>>()   // step_s_buf
+        .Arg<ffi::Buffer<ffi::F32>>()   // log_x
+        .Arg<ffi::Buffer<ffi::F32>>()   // log_y
+        .Arg<ffi::Buffer<ffi::F32>>()   // log_z
+        .Arg<ffi::Buffer<ffi::F32>>()   // log_vx
+        .Arg<ffi::Buffer<ffi::F32>>()   // log_vy
+        .Arg<ffi::Buffer<ffi::F32>>()   // log_yaw
+        .Arg<ffi::Buffer<ffi::F32>>()   // log_l
+        .Arg<ffi::Buffer<ffi::F32>>()   // log_w
+        .Arg<ffi::Buffer<ffi::PRED>>()  // log_v
+        .Arg<ffi::Buffer<ffi::PRED>>()  // is_sdc
+        .Arg<ffi::Buffer<ffi::S32>>()   // obj_types
+        .Arg<ffi::Buffer<ffi::F32>>()   // rg_x
+        .Arg<ffi::Buffer<ffi::F32>>()   // rg_y
+        .Arg<ffi::Buffer<ffi::F32>>()   // rg_dx
+        .Arg<ffi::Buffer<ffi::F32>>()   // rg_dy
+        .Arg<ffi::Buffer<ffi::S32>>()   // rg_ids
+        .Arg<ffi::Buffer<ffi::S32>>()   // rg_types
+        .Arg<ffi::Buffer<ffi::PRED>>()  // rg_valid
+        .Arg<ffi::Buffer<ffi::F32>>()   // sp_x
+        .Arg<ffi::Buffer<ffi::F32>>()   // sp_y
+        .Arg<ffi::Buffer<ffi::F32>>()   // sp_arc
+        .Arg<ffi::Buffer<ffi::S32>>()   // sp_ids
+        .Arg<ffi::Buffer<ffi::PRED>>()  // sp_valid
+        .Arg<ffi::Buffer<ffi::PRED>>()  // sp_on_route
+        .Arg<ffi::Buffer<ffi::F32>>()   // tl_x
+        .Arg<ffi::Buffer<ffi::F32>>()   // tl_y
+        .Arg<ffi::Buffer<ffi::S32>>()   // tl_state
+        .Arg<ffi::Buffer<ffi::S32>>()   // tl_lane_ids
+        .Arg<ffi::Buffer<ffi::PRED>>()  // tl_valid
+        .Arg<ffi::Buffer<ffi::F32>>()   // g_xyzi
+        .Arg<ffi::Buffer<ffi::F32>>()   // g_dir
+        .Arg<ffi::Buffer<ffi::S32>>()   // cell_offs
+        .Arg<ffi::Buffer<ffi::U8>>()    // lc_qm
+        .Arg<ffi::Buffer<ffi::U32>>()   // occ_bits
+        .Arg<ffi::Buffer<ffi::F32>>()   // grid_origin
+        .Arg<ffi::Buffer<ffi::S32>>()   // sdc_info
+        .Arg<ffi::Buffer<ffi::F32>>()   // max_exp_spd
+        .Arg<ffi::Buffer<ffi::F32>>()   // exp_cum
+        .Arg<ffi::Buffer<ffi::F32>>()   // sp_start_d
+        .Arg<ffi::Buffer<ffi::F32>>()   // sp_end_d
+        .Arg<ffi::Buffer<ffi::S32>>()   // sp_last_valid
+        .Arg<ffi::Buffer<ffi::F32>>()   // sp_chunk_bbox
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_sdc_buf
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_obs_buf
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_win_vals_buf
+        .Ret<ffi::Buffer<ffi::PRED>>()  // out_win_valid_buf
+        .Ret<ffi::Buffer<ffi::S32>>()   // out_win_start_buf
+        .Ret<ffi::Buffer<ffi::PRED>>()  // out_done_buf
+        .Ret<ffi::Buffer<ffi::S32>>()   // out_steps_buf
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_prog_max_buf
+        .Ret<ffi::Buffer<ffi::S32>>()   // out_prev_rl_buf
+        .Ret<ffi::Buffer<ffi::F32>>()   // out_ep_metrics
+        .Attr<int32_t>("init_steps")
+        .Attr<int32_t>("num_steps")
+        .Attr<int32_t>("dynamics_mode")
+        .Attr<int32_t>("obs_mode")
+        .Attr<int32_t>("win_steps")
+        .Attr<float>("dt")
+        .Attr<float>("max_accel")
+        .Attr<float>("max_steering")
+        .Attr<int32_t>("normalize_actions")
+        .Attr<int32_t>("allow_injection")
+        .Attr<int32_t>("term_mask")
+        .Attr<int32_t>("past_steps")
+        .Attr<int32_t>("num_closest_obj")
+        .Attr<int32_t>("rg_top_k")
+        .Attr<int32_t>("num_closest_tl")
+        .Attr<int32_t>("num_target_pts")
+        .Attr<int32_t>("points_gap")
+        .Attr<float>("max_meters")
+        .Attr<int64_t>("obj_feat_packed")
+        .Attr<int32_t>("rg_feat_packed")
+        .Attr<int32_t>("tl_feat_packed")
+        .Attr<int32_t>("has_path_target")
+        .Attr<int32_t>("obj_feat_dim")
+        .Attr<int32_t>("rg_feat_dim")
+        .Attr<int32_t>("tl_feat_dim")
+        .Attr<int32_t>("obs_dim"));
+
+extern "C" __attribute__((visibility("default"))) int32_t VmaxDirectStreamSync(
+    int32_t device_id, void* stream_ptr) {
+  return VmaxDirectStreamSyncImpl(device_id, stream_ptr);
+}
+
+extern "C" __attribute__((visibility("default"))) int32_t VmaxExtStepDirect(
+    const void* raw_args) {
+  return VmaxExtStepDirectImpl(raw_args);
+}

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import sys
 from collections.abc import Mapping
 from typing import Any, Literal
 
@@ -44,7 +45,11 @@ _EVAL_GPU_BASE_OVERHEAD_BYTES = int(1.25 * GIB)
 _EVAL_GPU_SAFETY_FRACTION = 0.70
 _EVAL_GPU_AI_SCENARIO_MIB = 24
 _EVAL_GPU_RULE_SCENARIO_MIB = 18
+_EVAL_GPU_EXTERNAL_BASE_OVERHEAD_BYTES = int(2.0 * GIB)
+_EVAL_GPU_EXTERNAL_SAFETY_FRACTION = 0.55
+_EVAL_GPU_EXTERNAL_SCENARIO_MIB = 32
 _EVAL_MAX_GPU_BATCH_SIZE_AI = 384
+_EVAL_MAX_GPU_BATCH_SIZE_EXTERNAL = 384
 _EVAL_MAX_GPU_BATCH_SIZE_RULE = 512
 _EVAL_MAX_GPU_BATCH_SIZE = _EVAL_MAX_GPU_BATCH_SIZE_RULE
 _EVAL_MAX_CPU_AI_BATCH_SIZE = 4
@@ -144,10 +149,20 @@ def _resolve_eval_batch_size(
         return 1, False
 
     obj_scale = _object_memory_scale(max_num_objects)
-    is_ai = str(policy_type).strip().lower() == "ai"
+    norm_policy = str(policy_type).strip().lower()
+    is_external = norm_policy in ("external", "custom", "torch")
+    is_ai = norm_policy == "ai" or is_external
     if backend == "gpu" and hw.gpus:
-        base_mib = _EVAL_GPU_AI_SCENARIO_MIB if is_ai else _EVAL_GPU_RULE_SCENARIO_MIB
-        max_gpu_bs = _EVAL_MAX_GPU_BATCH_SIZE_AI if is_ai else _EVAL_MAX_GPU_BATCH_SIZE_RULE
+        if is_external:
+            base_mib = _EVAL_GPU_EXTERNAL_SCENARIO_MIB
+            max_gpu_bs = _EVAL_MAX_GPU_BATCH_SIZE_EXTERNAL
+            base_overhead = _EVAL_GPU_EXTERNAL_BASE_OVERHEAD_BYTES
+            safety_frac = _EVAL_GPU_EXTERNAL_SAFETY_FRACTION
+        else:
+            base_mib = _EVAL_GPU_AI_SCENARIO_MIB if is_ai else _EVAL_GPU_RULE_SCENARIO_MIB
+            max_gpu_bs = _EVAL_MAX_GPU_BATCH_SIZE_AI if is_ai else _EVAL_MAX_GPU_BATCH_SIZE_RULE
+            base_overhead = _EVAL_GPU_BASE_OVERHEAD_BYTES
+            safety_frac = _EVAL_GPU_SAFETY_FRACTION
         rec = recommend_runtime_config(
             hardware=hw,
             backend="gpu",
@@ -155,8 +170,8 @@ def _resolve_eval_batch_size(
             max_num_objects=max_num_objects,
             include_sdc_paths=include_sdc_paths,
             per_scenario_vram_bytes=int(base_mib * MIB * obj_scale),
-            gpu_base_overhead_bytes=_EVAL_GPU_BASE_OVERHEAD_BYTES,
-            gpu_safety_fraction=_EVAL_GPU_SAFETY_FRACTION,
+            gpu_base_overhead_bytes=base_overhead,
+            gpu_safety_fraction=safety_frac,
             max_gpu_batch_size=max_gpu_bs,
         )
         return _clamp_eval_batch_to_scenarios(rec.batch_size, num_scenarios, "gpu"), False
@@ -218,6 +233,76 @@ def _resolve_train_num_envs(
     return min(_TRAIN_MAX_CPU_NUM_ENVS, max(1, ram_rec.batch_dims[0])), False
 
 
+def _self_jax_pool_free_bytes(num_gpus: int) -> list[int]:
+    """Return unallocated bytes inside this process's already-initialized JAX GPU BFC pools."""
+    reclaim = [0] * num_gpus
+    jax_mod = sys.modules.get("jax")
+    if jax_mod is None:
+        return reclaim
+    xb = getattr(getattr(jax_mod, "_src", None), "xla_bridge", None)
+    if xb is None or not callable(getattr(xb, "backends_are_initialized", None)):
+        return reclaim
+    if not xb.backends_are_initialized():
+        return reclaim
+    backends = getattr(xb, "_backends", {})
+    if not any(k in backends for k in ("cuda", "gpu")):
+        return reclaim
+    try:
+        devs = jax_mod.local_devices(backend="gpu")
+    except Exception:
+        return reclaim
+    for i, dev in enumerate(devs[:num_gpus]):
+        try:
+            stats = dev.memory_stats() or {}
+            pool = int(stats.get("pool_bytes", 0))
+            in_use = int(stats.get("bytes_in_use", 0))
+            if pool > in_use:
+                reclaim[i] += pool - in_use
+        except Exception:
+            continue
+    return reclaim
+
+
+def _self_torch_cache_free_bytes(num_gpus: int) -> list[int]:
+    """Return cached-but-unallocated bytes inside this process's PyTorch CUDA allocator."""
+    reclaim = [0] * num_gpus
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return reclaim
+    cuda_mod = getattr(torch_mod, "cuda", None)
+    if cuda_mod is None or not callable(getattr(cuda_mod, "is_initialized", None)) or not cuda_mod.is_initialized():
+        return reclaim
+    try:
+        n_dev = min(num_gpus, int(cuda_mod.device_count()))
+        for i in range(n_dev):
+            res = int(cuda_mod.memory_reserved(i))
+            alloc = int(cuda_mod.memory_allocated(i))
+            if res > alloc:
+                reclaim[i] += res - alloc
+    except Exception:
+        return reclaim
+    return reclaim
+
+
+def _adjust_hardware_for_self_allocators(hw: HardwareProfile) -> HardwareProfile:
+    """Credit free pool headroom owned by this process's already-initialized JAX/PyTorch allocators."""
+    if not hw.gpus:
+        return hw
+    n = len(hw.gpus)
+    jax_free = _self_jax_pool_free_bytes(n)
+    torch_free = _self_torch_cache_free_bytes(n)
+    if not any(jax_free) and not any(torch_free):
+        return hw
+    new_gpus = tuple(
+        dataclasses.replace(
+            g,
+            free_vram_bytes=min(g.total_vram_bytes, g.free_vram_bytes + jax_free[i] + torch_free[i]),
+        )
+        for i, g in enumerate(hw.gpus)
+    )
+    return dataclasses.replace(hw, gpus=new_gpus)
+
+
 def recommend_vmax_runtime_config(
     *,
     hardware: HardwareProfile | None = None,
@@ -238,7 +323,7 @@ def recommend_vmax_runtime_config(
     use_cache: bool = False,
 ) -> VMaxRuntimeConfig:
     """Computes conservative hardware-adaptive ceilings for V-MaxFX eval & training."""
-    hw = detect_hardware(use_cache=use_cache) if hardware is None else hardware
+    hw = _adjust_hardware_for_self_allocators(detect_hardware(use_cache=use_cache)) if hardware is None else hardware
     base_rec = recommend_runtime_config(
         hardware=hw,
         backend=backend,

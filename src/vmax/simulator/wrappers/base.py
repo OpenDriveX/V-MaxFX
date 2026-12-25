@@ -33,6 +33,17 @@ class Wrapper(waymax_env.PlanningAgentEnvironment):
             return self.env._observe_with_max_rg_sq(state)
         return self.env.observe(state), jnp.float32(jnp.inf)
 
+    def _observe_with_grid_cache(
+        self,
+        state: datatypes.SimulatorState,
+        grid_cache: tuple[jax.Array, ...] | None,
+    ) -> types.Observation:
+        if grid_cache is None or type(self).observe is not Wrapper.observe:
+            return self.observe(state)
+        if hasattr(self.env, "_observe_with_grid_cache"):
+            return self.env._observe_with_grid_cache(state, grid_cache)
+        return self.env.observe(state)
+
     def step(self, state: datatypes.SimulatorState, action: datatypes.Action):
         return self.env.step(state, action)
 

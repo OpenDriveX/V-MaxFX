@@ -405,6 +405,12 @@ def make_gym_env(
     # Add SDC V-Max metrics
     metrics_to_run += metrics._VMAX_METRICS_REGISTRY.keys()
 
+    # Register V-Max metrics with Waymax so standalone make_gym_env works without a prior make_env call
+    registered = set(waymax_metrics.get_metric_names())
+    for key in metrics._VMAX_METRICS_REGISTRY:
+        if key not in registered:
+            waymax_metrics.register_metric(key, metrics.get_metrics(key))
+
     env_config = _config.EnvironmentConfig(
         max_num_objects=max_num_objects,
         metrics=_config.MetricsConfig(metrics_to_run=metrics_to_run),
@@ -421,20 +427,22 @@ def make_gym_env(
 
 def _add_observation_wrapper(
     env: env.PlanningAgentEnvironment,
-    type: str,
-    config: dict,
+    type: str | None,
+    config: dict | None,
 ) -> env.PlanningAgentEnvironment:
     """Wrap the environment with the specified observation wrapper.
 
     Args:
         env: Environment to wrap.
-        type: Observation type.
+        type: Observation type (``None`` or ``"none"`` leaves ``env`` unwrapped).
         config: Observation configuration.
 
     Returns:
         The wrapped environment.
 
     """
+    if type is None or (isinstance(type, str) and type.strip().lower() == "none"):
+        return env
     if config is None:
         return wrappers.ObservationWrapper(env, type)
 

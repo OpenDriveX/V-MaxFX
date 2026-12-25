@@ -38,6 +38,10 @@ _TARGETS = (
     ("vmax_expert_episode_cuda", "VmaxExpertEpisodeFfi"),
     ("vmax_ai_init_cuda", "VmaxAiInitFfi"),
     ("vmax_ai_step_cuda", "VmaxAiStepFfi"),
+    ("vmax_all14_metrics_grid_cuda", "VmaxAll14MetricsGridFfi"),
+    ("vmax_vec_obs_grid_cuda", "VmaxVecObsGridFfi"),
+    ("vmax_ext_init_cuda", "VmaxExtInitFfi"),
+    ("vmax_ext_step_cuda", "VmaxExtStepFfi"),
 )
 
 
@@ -84,6 +88,136 @@ def is_available() -> bool:
         except Exception:
             _AVAILABLE = False
         return _AVAILABLE
+
+
+class VmaxExtStepDirectArgs(ctypes.Structure):
+    """C-ABI parameter struct for ``VmaxExtStepDirect`` (matches ``_cuda_r15_episode.cuh``)."""
+
+    _fields_ = [
+        ("stream_ptr", ctypes.c_void_p),
+        ("sdc_buf", ctypes.c_void_p),
+        ("in_obs_buf", ctypes.c_void_p),
+        ("in_win_vals_buf", ctypes.c_void_p),
+        ("in_win_valid_buf", ctypes.c_void_p),
+        ("in_win_start_buf", ctypes.c_void_p),
+        ("in_done_buf", ctypes.c_void_p),
+        ("in_steps_buf", ctypes.c_void_p),
+        ("out_obs_buf", ctypes.c_void_p),
+        ("out_win_vals_buf", ctypes.c_void_p),
+        ("out_win_valid_buf", ctypes.c_void_p),
+        ("out_win_start_buf", ctypes.c_void_p),
+        ("out_done_buf", ctypes.c_void_p),
+        ("out_steps_buf", ctypes.c_void_p),
+        ("out_timestep_buf", ctypes.c_void_p),
+        ("prog_max_buf", ctypes.c_void_p),
+        ("prev_rl_buf", ctypes.c_void_p),
+        ("ep_metrics", ctypes.c_void_p),
+        ("actions", ctypes.c_void_p),
+        ("log_x", ctypes.c_void_p),
+        ("log_y", ctypes.c_void_p),
+        ("log_z", ctypes.c_void_p),
+        ("log_vx", ctypes.c_void_p),
+        ("log_vy", ctypes.c_void_p),
+        ("log_yaw", ctypes.c_void_p),
+        ("log_l", ctypes.c_void_p),
+        ("log_w", ctypes.c_void_p),
+        ("log_v", ctypes.c_void_p),
+        ("is_sdc", ctypes.c_void_p),
+        ("obj_types", ctypes.c_void_p),
+        ("rg_x", ctypes.c_void_p),
+        ("rg_y", ctypes.c_void_p),
+        ("rg_dx", ctypes.c_void_p),
+        ("rg_dy", ctypes.c_void_p),
+        ("rg_ids", ctypes.c_void_p),
+        ("rg_types", ctypes.c_void_p),
+        ("rg_valid", ctypes.c_void_p),
+        ("sp_x", ctypes.c_void_p),
+        ("sp_y", ctypes.c_void_p),
+        ("sp_arc", ctypes.c_void_p),
+        ("sp_ids", ctypes.c_void_p),
+        ("sp_valid", ctypes.c_void_p),
+        ("sp_on_route", ctypes.c_void_p),
+        ("tl_x", ctypes.c_void_p),
+        ("tl_y", ctypes.c_void_p),
+        ("tl_state", ctypes.c_void_p),
+        ("tl_lane_ids", ctypes.c_void_p),
+        ("tl_valid", ctypes.c_void_p),
+        ("g_xyzi", ctypes.c_void_p),
+        ("g_dir", ctypes.c_void_p),
+        ("cell_offs", ctypes.c_void_p),
+        ("lc_qm", ctypes.c_void_p),
+        ("occ_bits", ctypes.c_void_p),
+        ("grid_origin", ctypes.c_void_p),
+        ("sdc_info", ctypes.c_void_p),
+        ("max_exp_spd", ctypes.c_void_p),
+        ("exp_cum", ctypes.c_void_p),
+        ("sp_start_d", ctypes.c_void_p),
+        ("sp_end_d", ctypes.c_void_p),
+        ("sp_last_valid", ctypes.c_void_p),
+        ("sp_chunk_bbox", ctypes.c_void_p),
+        ("obj_feat_packed", ctypes.c_int64),
+        ("device_id", ctypes.c_int32),
+        ("step_s_val", ctypes.c_int32),
+        ("B", ctypes.c_int32),
+        ("N", ctypes.c_int32),
+        ("T", ctypes.c_int32),
+        ("P", ctypes.c_int32),
+        ("M_paths", ctypes.c_int32),
+        ("L_pts", ctypes.c_int32),
+        ("C_ch", ctypes.c_int32),
+        ("N_tl", ctypes.c_int32),
+        ("init_steps", ctypes.c_int32),
+        ("num_steps", ctypes.c_int32),
+        ("dynamics_mode", ctypes.c_int32),
+        ("obs_mode", ctypes.c_int32),
+        ("win_steps", ctypes.c_int32),
+        ("dt", ctypes.c_float),
+        ("max_accel", ctypes.c_float),
+        ("max_steering", ctypes.c_float),
+        ("normalize_actions", ctypes.c_int32),
+        ("allow_injection", ctypes.c_int32),
+        ("term_mask", ctypes.c_int32),
+        ("past_steps", ctypes.c_int32),
+        ("num_closest_obj", ctypes.c_int32),
+        ("rg_top_k", ctypes.c_int32),
+        ("num_closest_tl", ctypes.c_int32),
+        ("num_target_pts", ctypes.c_int32),
+        ("points_gap", ctypes.c_int32),
+        ("max_meters", ctypes.c_float),
+        ("rg_feat_packed", ctypes.c_int32),
+        ("tl_feat_packed", ctypes.c_int32),
+        ("has_path_target", ctypes.c_int32),
+        ("obj_feat_dim", ctypes.c_int32),
+        ("rg_feat_dim", ctypes.c_int32),
+        ("tl_feat_dim", ctypes.c_int32),
+        ("obs_dim", ctypes.c_int32),
+    ]
+
+
+_DIRECT_LIB_CONFIGURED = False
+_DIRECT_LIB_OK = False
+
+
+def get_direct_lib() -> Any | None:
+    """Return the loaded ``libvmax_cuda.so`` ctypes handle for direct stream launches, or ``None``."""
+    global _DIRECT_LIB_CONFIGURED, _DIRECT_LIB_OK
+    if not is_available() or _LIB is None:
+        return None
+    if not _DIRECT_LIB_CONFIGURED:
+        with _LOCK:
+            if not _DIRECT_LIB_CONFIGURED:
+                try:
+                    sync_fn = _LIB.VmaxDirectStreamSync
+                    sync_fn.argtypes = [ctypes.c_int32, ctypes.c_void_p]
+                    sync_fn.restype = ctypes.c_int32
+                    step_fn = _LIB.VmaxExtStepDirect
+                    step_fn.argtypes = [ctypes.POINTER(VmaxExtStepDirectArgs)]
+                    step_fn.restype = ctypes.c_int32
+                    _DIRECT_LIB_OK = True
+                except AttributeError:
+                    _DIRECT_LIB_OK = False
+                _DIRECT_LIB_CONFIGURED = True
+    return _LIB if _DIRECT_LIB_OK else None
 
 
 def _is_ad_tracer(obj: Any) -> bool:
@@ -458,26 +592,32 @@ def rg_grid_build_cuda(
 ) -> tuple[jax.Array, ...]:
     """Build exact 32x32+overflow+NaN 2D roadgraph spatial grid and static episode caches."""
     is_available()
-    b_dim, _, t_dim = log_x.shape
-    p_dim = rg_x.shape[1]
-    m_paths, l_pts = sp_x.shape[1], sp_x.shape[2]
+    batch_shape = log_x.shape[:-2]
+    t_dim = log_x.shape[-1]
+    p_dim = rg_x.shape[-1]
+    m_paths, l_pts = sp_x.shape[-2], sp_x.shape[-1]
     c_ch = (l_pts + 31) // 32
     out_specs = (
-        jax.ShapeDtypeStruct((b_dim, p_dim, 4), jnp.float32),
-        jax.ShapeDtypeStruct((b_dim, p_dim, 2), jnp.float32),
-        jax.ShapeDtypeStruct((b_dim, 3, 1027), jnp.int32),
-        jax.ShapeDtypeStruct((b_dim, 1026), jnp.uint8),
-        jax.ShapeDtypeStruct((b_dim, 3, 32), jnp.uint32),
-        jax.ShapeDtypeStruct((b_dim, 2), jnp.float32),
-        jax.ShapeDtypeStruct((b_dim, 4), jnp.int32),
-        jax.ShapeDtypeStruct((b_dim,), jnp.float32),
-        jax.ShapeDtypeStruct((b_dim, t_dim), jnp.float32),
-        jax.ShapeDtypeStruct((b_dim, m_paths), jnp.float32),
-        jax.ShapeDtypeStruct((b_dim, m_paths), jnp.float32),
-        jax.ShapeDtypeStruct((b_dim, m_paths), jnp.int32),
-        jax.ShapeDtypeStruct((b_dim, 2, m_paths, c_ch, 4), jnp.float32),
+        jax.ShapeDtypeStruct((*batch_shape, p_dim, 4), jnp.float32),
+        jax.ShapeDtypeStruct((*batch_shape, p_dim, 2), jnp.float32),
+        jax.ShapeDtypeStruct((*batch_shape, 3, 1027), jnp.int32),
+        jax.ShapeDtypeStruct((*batch_shape, 1026), jnp.uint8),
+        jax.ShapeDtypeStruct((*batch_shape, 3, 32), jnp.uint32),
+        jax.ShapeDtypeStruct((*batch_shape, 2), jnp.float32),
+        jax.ShapeDtypeStruct((*batch_shape, 4), jnp.int32),
+        jax.ShapeDtypeStruct(batch_shape, jnp.float32),
+        jax.ShapeDtypeStruct((*batch_shape, t_dim), jnp.float32),
+        jax.ShapeDtypeStruct((*batch_shape, m_paths), jnp.float32),
+        jax.ShapeDtypeStruct((*batch_shape, m_paths), jnp.float32),
+        jax.ShapeDtypeStruct((*batch_shape, m_paths), jnp.int32),
+        jax.ShapeDtypeStruct((*batch_shape, 2, m_paths, c_ch, 4), jnp.float32),
     )
-    call = ffi.ffi_call("vmax_rg_grid_build_cuda", out_specs, has_side_effect=False)
+    call = ffi.ffi_call(
+        "vmax_rg_grid_build_cuda",
+        out_specs,
+        has_side_effect=False,
+        vmap_method="broadcast_all",
+    )
     return call(
         log_x, log_y, log_vx, log_vy, is_sdc,
         rg_x, rg_y, rg_z, rg_dx, rg_dy, rg_types, rg_valid,
@@ -702,4 +842,336 @@ def ai_step_cuda(
         allow_injection=np.int32(int(allow_injection)),
         term_mask=np.int32(term_mask),
         **obs_attrs,
+    )
+
+
+def all14_metrics_grid_cuda(
+    sim_x: jax.Array,
+    sim_y: jax.Array,
+    sim_z: jax.Array,
+    sim_vx: jax.Array,
+    sim_vy: jax.Array,
+    sim_yaw: jax.Array,
+    sim_l: jax.Array,
+    sim_w: jax.Array,
+    sim_v: jax.Array,
+    log_x: jax.Array,
+    log_y: jax.Array,
+    log_v: jax.Array,
+    is_sdc: jax.Array,
+    obj_types: jax.Array,
+    timestep: jax.Array,
+    rg_x: jax.Array,
+    rg_y: jax.Array,
+    rg_dx: jax.Array,
+    rg_dy: jax.Array,
+    rg_ids: jax.Array,
+    rg_types: jax.Array,
+    sp_x: jax.Array,
+    sp_y: jax.Array,
+    sp_arc: jax.Array,
+    sp_ids: jax.Array,
+    sp_valid: jax.Array,
+    sp_on_route: jax.Array,
+    tl_state: jax.Array,
+    tl_lane_ids: jax.Array,
+    grid_pack: tuple[jax.Array, ...],
+    *,
+    need_comfort_reward: bool,
+    need_prev_prog: bool,
+) -> tuple[jax.Array, ...]:
+    """Single-launch 128-thread CTA computing all 14 metrics via a prebuilt 2D spatial grid."""
+    is_available()
+    batch_shape = sim_x.shape[:-2]
+    f32 = jax.ShapeDtypeStruct(batch_shape, jnp.float32)
+    b8 = jax.ShapeDtypeStruct(batch_shape, jnp.bool_)
+    out_specs = (
+        f32, b8,  # log_divergence
+        f32, b8,  # overlap
+        f32,      # offroad
+        f32, b8,  # sdc_wrongway
+        f32, b8,  # sdc_progression
+        f32, b8,  # sdc_off_route
+        f32,      # run_red_light
+        f32,      # ttc
+        f32,      # at_fault_collision
+        f32, b8,  # comfort
+        f32,      # speed_limit
+        f32,      # on_multiple_lanes
+        f32,      # driving_direction_compliance
+        f32,      # progress_ratio_nuplan
+        f32,      # comfort_reward
+        f32,      # prev_progression
+        f32,      # max_rg_sq
+    )
+    call = ffi.ffi_call(
+        "vmax_all14_metrics_grid_cuda",
+        out_specs,
+        has_side_effect=False,
+        vmap_method="broadcast_all",
+    )
+    return call(
+        sim_x, sim_y, sim_z, sim_vx, sim_vy, sim_yaw, sim_l, sim_w, sim_v,
+        log_x, log_y, log_v,
+        is_sdc, obj_types, timestep,
+        rg_x, rg_y, rg_dx, rg_dy, rg_ids, rg_types,
+        sp_x, sp_y, sp_arc, sp_ids, sp_valid, sp_on_route,
+        tl_state, tl_lane_ids,
+        *grid_pack,
+        need_comfort_reward=np.int32(int(need_comfort_reward)),
+        need_prev_prog=np.int32(int(need_prev_prog)),
+    )
+
+
+def vec_obs_grid_cuda(
+    sim_x: jax.Array,
+    sim_y: jax.Array,
+    sim_vx: jax.Array,
+    sim_vy: jax.Array,
+    sim_yaw: jax.Array,
+    sim_l: jax.Array,
+    sim_w: jax.Array,
+    sim_v: jax.Array,
+    obj_types: jax.Array,
+    timestep: jax.Array,
+    rg_x: jax.Array,
+    rg_y: jax.Array,
+    rg_dx: jax.Array,
+    rg_dy: jax.Array,
+    rg_ids: jax.Array,
+    rg_types: jax.Array,
+    rg_valid: jax.Array,
+    sp_x: jax.Array,
+    sp_y: jax.Array,
+    sp_valid: jax.Array,
+    sp_on_route: jax.Array,
+    tl_x: jax.Array,
+    tl_y: jax.Array,
+    tl_state: jax.Array,
+    tl_ids: jax.Array,
+    tl_valid: jax.Array,
+    g_xyzi: jax.Array,
+    cell_offs: jax.Array,
+    occ_bits: jax.Array,
+    grid_origin: jax.Array,
+    sdc_info: jax.Array,
+    sp_chunk_bbox: jax.Array,
+    *,
+    obs_attrs: dict[str, Any],
+) -> jax.Array:
+    """Single-launch 128-thread CTA extracting exact VecFeaturesExtractor obs via a 2D grid."""
+    is_available()
+    batch_shape = sim_x.shape[:-2]
+    obs_dim = int(obs_attrs["obs_dim"])
+    out_spec = jax.ShapeDtypeStruct((*batch_shape, obs_dim), jnp.float32)
+    call = ffi.ffi_call(
+        "vmax_vec_obs_grid_cuda",
+        out_spec,
+        has_side_effect=False,
+        vmap_method="broadcast_all",
+    )
+    return call(
+        sim_x, sim_y, sim_vx, sim_vy, sim_yaw, sim_l, sim_w, sim_v,
+        obj_types, timestep,
+        rg_x, rg_y, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
+        sp_x, sp_y, sp_valid, sp_on_route,
+        tl_x, tl_y, tl_state, tl_ids, tl_valid,
+        g_xyzi, cell_offs, occ_bits, grid_origin, sdc_info, sp_chunk_bbox,
+        **obs_attrs,
+    )
+
+
+_DUMMY_OBS_ATTRS = {
+    "past_steps": np.int32(1),
+    "num_closest_obj": np.int32(0),
+    "rg_top_k": np.int32(0),
+    "num_closest_tl": np.int32(0),
+    "num_target_pts": np.int32(0),
+    "points_gap": np.int32(1),
+    "max_meters": np.float32(50.0),
+    "obj_feat_packed": np.int64(0),
+    "rg_feat_packed": np.int32(0),
+    "tl_feat_packed": np.int32(0),
+    "has_path_target": np.int32(0),
+    "obj_feat_dim": np.int32(0),
+    "rg_feat_dim": np.int32(0),
+    "tl_feat_dim": np.int32(0),
+    "obs_dim": np.int32(1),
+}
+
+
+def ext_init_cuda(
+    log_x: jax.Array,
+    log_y: jax.Array,
+    log_vx: jax.Array,
+    log_vy: jax.Array,
+    log_yaw: jax.Array,
+    log_l: jax.Array,
+    log_w: jax.Array,
+    log_v: jax.Array,
+    obj_types: jax.Array,
+    rg_x: jax.Array,
+    rg_y: jax.Array,
+    rg_dx: jax.Array,
+    rg_dy: jax.Array,
+    rg_ids: jax.Array,
+    rg_types: jax.Array,
+    rg_valid: jax.Array,
+    sp_x: jax.Array,
+    sp_y: jax.Array,
+    sp_ids: jax.Array,
+    sp_valid: jax.Array,
+    sp_on_route: jax.Array,
+    tl_x: jax.Array,
+    tl_y: jax.Array,
+    tl_state: jax.Array,
+    tl_ids: jax.Array,
+    tl_valid: jax.Array,
+    g_xyzi: jax.Array,
+    cell_offs: jax.Array,
+    occ_bits: jax.Array,
+    grid_origin: jax.Array,
+    sdc_info: jax.Array,
+    exp_cum: jax.Array,
+    sp_last_valid: jax.Array,
+    sp_chunk_bbox: jax.Array,
+    *,
+    init_steps: int,
+    obs_mode: int,
+    win_steps: int,
+    obs_attrs: dict[str, Any] | None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Initialize compact external-policy session buffers (obs_mode: 0=none, 1=vec, 2=state_window)."""
+    is_available()
+    b_dim, n_obj, t_dim = log_x.shape
+    attrs = obs_attrs if (obs_mode == 1 and obs_attrs is not None) else _DUMMY_OBS_ATTRS
+    obs_dim = int(attrs["obs_dim"]) if obs_mode == 1 else 1
+    win_c = 7 if obs_mode == 2 else 1
+    win_n = n_obj if obs_mode == 2 else 1
+    win_h = int(win_steps) if obs_mode == 2 else 1
+    out_specs = (
+        jax.ShapeDtypeStruct((b_dim, 6, t_dim), jnp.float32),
+        jax.ShapeDtypeStruct((b_dim, obs_dim), jnp.float32),
+        jax.ShapeDtypeStruct((b_dim, win_c, win_n, win_h), jnp.float32),
+        jax.ShapeDtypeStruct((b_dim, win_n, win_h), jnp.bool_),
+        jax.ShapeDtypeStruct((b_dim,), jnp.int32),
+        jax.ShapeDtypeStruct((b_dim,), jnp.float32),
+        jax.ShapeDtypeStruct((b_dim,), jnp.int32),
+    )
+    call = ffi.ffi_call("vmax_ext_init_cuda", out_specs, has_side_effect=False)
+    return call(
+        log_x, log_y, log_vx, log_vy, log_yaw, log_l, log_w, log_v, obj_types,
+        rg_x, rg_y, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
+        sp_x, sp_y, sp_ids, sp_valid, sp_on_route,
+        tl_x, tl_y, tl_state, tl_ids, tl_valid,
+        g_xyzi, cell_offs, occ_bits, grid_origin, sdc_info, exp_cum, sp_last_valid, sp_chunk_bbox,
+        init_steps=np.int32(init_steps),
+        obs_mode=np.int32(obs_mode),
+        win_steps=np.int32(win_steps),
+        **attrs,
+    )
+
+
+def ext_step_cuda(
+    sdc_buf: jax.Array,
+    obs_buf: jax.Array,
+    win_vals_buf: jax.Array,
+    win_valid_buf: jax.Array,
+    win_start_buf: jax.Array,
+    done_buf: jax.Array,
+    steps_buf: jax.Array,
+    prog_max_buf: jax.Array,
+    prev_rl_buf: jax.Array,
+    ep_metrics: jax.Array,
+    actions: jax.Array,
+    step_s: jax.Array,
+    log_x: jax.Array,
+    log_y: jax.Array,
+    log_z: jax.Array,
+    log_vx: jax.Array,
+    log_vy: jax.Array,
+    log_yaw: jax.Array,
+    log_l: jax.Array,
+    log_w: jax.Array,
+    log_v: jax.Array,
+    is_sdc: jax.Array,
+    obj_types: jax.Array,
+    rg_x: jax.Array,
+    rg_y: jax.Array,
+    rg_dx: jax.Array,
+    rg_dy: jax.Array,
+    rg_ids: jax.Array,
+    rg_types: jax.Array,
+    rg_valid: jax.Array,
+    sp_x: jax.Array,
+    sp_y: jax.Array,
+    sp_arc: jax.Array,
+    sp_ids: jax.Array,
+    sp_valid: jax.Array,
+    sp_on_route: jax.Array,
+    tl_x: jax.Array,
+    tl_y: jax.Array,
+    tl_state: jax.Array,
+    tl_lane_ids: jax.Array,
+    tl_valid: jax.Array,
+    grid_pack: tuple[jax.Array, ...],
+    *,
+    init_steps: int,
+    num_steps: int,
+    dynamics_mode: int,
+    obs_mode: int,
+    win_steps: int,
+    dt: float,
+    max_accel: float,
+    max_steering: float,
+    normalize_actions: bool,
+    allow_injection: bool,
+    term_mask: int,
+    obs_attrs: dict[str, Any] | None = None,
+    alias_outputs: bool = False,
+) -> tuple[jax.Array, ...]:
+    """Single fused in-place external-policy step supporting bicycle/state dynamics and none/vec/window obs."""
+    is_available()
+    attrs = obs_attrs if (obs_mode == 1 and obs_attrs is not None) else _DUMMY_OBS_ATTRS
+    out_specs = (
+        jax.ShapeDtypeStruct(sdc_buf.shape, jnp.float32),
+        jax.ShapeDtypeStruct(obs_buf.shape, jnp.float32),
+        jax.ShapeDtypeStruct(win_vals_buf.shape, jnp.float32),
+        jax.ShapeDtypeStruct(win_valid_buf.shape, jnp.bool_),
+        jax.ShapeDtypeStruct(win_start_buf.shape, jnp.int32),
+        jax.ShapeDtypeStruct(done_buf.shape, jnp.bool_),
+        jax.ShapeDtypeStruct(steps_buf.shape, jnp.int32),
+        jax.ShapeDtypeStruct(prog_max_buf.shape, jnp.float32),
+        jax.ShapeDtypeStruct(prev_rl_buf.shape, jnp.int32),
+        jax.ShapeDtypeStruct(ep_metrics.shape, jnp.float32),
+    )
+    aliases = {i: i for i in range(10)} if alias_outputs else {0: 0, 7: 7, 8: 8, 9: 9}
+    call = ffi.ffi_call(
+        "vmax_ext_step_cuda",
+        out_specs,
+        has_side_effect=False,
+        input_output_aliases=aliases,
+    )
+    return call(
+        sdc_buf, obs_buf, win_vals_buf, win_valid_buf, win_start_buf,
+        done_buf, steps_buf, prog_max_buf, prev_rl_buf, ep_metrics,
+        actions, step_s,
+        log_x, log_y, log_z, log_vx, log_vy, log_yaw, log_l, log_w, log_v,
+        is_sdc, obj_types,
+        rg_x, rg_y, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
+        sp_x, sp_y, sp_arc, sp_ids, sp_valid, sp_on_route,
+        tl_x, tl_y, tl_state, tl_lane_ids, tl_valid,
+        *grid_pack,
+        init_steps=np.int32(init_steps),
+        num_steps=np.int32(num_steps),
+        dynamics_mode=np.int32(dynamics_mode),
+        obs_mode=np.int32(obs_mode),
+        win_steps=np.int32(win_steps),
+        dt=np.float32(dt),
+        max_accel=np.float32(max_accel),
+        max_steering=np.float32(max_steering),
+        normalize_actions=np.int32(int(normalize_actions)),
+        allow_injection=np.int32(int(allow_injection)),
+        term_mask=np.int32(term_mask),
+        **attrs,
     )

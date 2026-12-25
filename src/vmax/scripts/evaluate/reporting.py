@@ -57,8 +57,18 @@ def write_video(run_path: str, episode_images: list, idx: int, is_noisy: bool = 
         print(f"Error writing video: {e}")
 
 
-def write_generator_result(save_path: str, num_scenarios: int, metrics: dict):
-    """Save evaluation results and metrics."""
+def write_generator_result(
+    save_path: str,
+    num_scenarios: int,
+    metrics: dict,
+    *,
+    trackio: bool = False,
+    trackio_dir: str | None = None,
+    trackio_project: str | None = None,
+    trackio_run_name: str | None = None,
+    trackio_config: dict[str, Any] | None = None,
+):
+    """Save evaluation results and metrics (plus optional opt-in local Trackio summary)."""
     # Create DataFrame directly from metrics
     df = pd.DataFrame(metrics)
     df.index.name = "scenario_index"
@@ -92,6 +102,25 @@ def write_generator_result(save_path: str, num_scenarios: int, metrics: dict):
 
         for key, value in metrics_mean.items():
             txtfile.write(f"{key:<{key_width}} {value:>{value_width}.5f}\n")
+
+    if trackio:
+        from vmax.scripts.training.train_utils import log_eval_summary_trackio
+
+        summary_payload: dict[str, Any] = {"eval/num_scenarios": int(num_scenarios)}
+        for key, value in metrics_mean.items():
+            summary_payload[f"eval/{key}"] = value
+        cfg = {"num_scenarios": int(num_scenarios), "save_path": str(save_path)}
+        if trackio_config:
+            cfg.update(trackio_config)
+        log_eval_summary_trackio(
+            summary_payload,
+            log_dir=save_path,
+            enabled=True,
+            project=trackio_project or "vmaxfx-eval",
+            run_name=trackio_run_name,
+            trackio_dir=trackio_dir,
+            config=cfg,
+        )
 
 
 def plot_scene(env, env_transition, sdc_pov: bool):
@@ -322,6 +351,7 @@ def _can_reduce_on_gpu(
         or first.ndim != 2
         or first.shape[0] < batch_size
         or first.shape[1] <= 0
+        or first.dtype not in (jnp.float32, jnp.float64)
     ):
         return False
     max_t = first.shape[1]
@@ -447,16 +477,23 @@ def append_episode_metrics(steps_done, eval_metrics, episode_metrics, term_keys,
                 steps_sub, reduced_host, orig_keys, eval_metrics, term_keys, batch_size,
             )
 
-    steps_host, metrics_host = jax.device_get((steps_done, episode_metrics))
-    steps_np = np.asarray(steps_host)
-    metrics_np = {k: np.asarray(metrics_host[k]) for k in orig_keys}
+    if isinstance(steps_done, np.ndarray) and all(isinstance(episode_metrics[k], np.ndarray) for k in orig_keys):
+        steps_np = steps_done
+        metrics_np = {k: episode_metrics[k] for k in orig_keys}
+    else:
+        steps_host, metrics_host = jax.device_get((steps_done, episode_metrics))
+        steps_np = np.asarray(steps_host)
+        metrics_np = {k: np.asarray(metrics_host[k]) for k in orig_keys}
 
     if batch_size > 0 and metrics_np:
         steps_1d = steps_np[:batch_size, 0] if steps_np.ndim >= 2 else steps_np[:batch_size]
         can_vectorize = (
             bool(np.all(steps_1d > 0))
             and all(k in _STANDARD_VECTORIZED_KEYS for k in metrics_np)
-            and all(v.ndim == 2 and v.shape[0] >= batch_size for v in metrics_np.values())
+            and all(
+                v.ndim == 2 and v.shape[0] >= batch_size and v.dtype in (np.float32, np.float64)
+                for v in metrics_np.values()
+            )
             and len({v.shape[1] for v in metrics_np.values()}) == 1
             and int(np.max(steps_1d)) <= next(iter(metrics_np.values())).shape[1]
         )

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -17,6 +18,7 @@ import numpy as np
 from waymax import config as wm_config
 from waymax import datatypes as wm_datatypes
 from waymax import dynamics as wm_dynamics
+from waymax import env as wm_env
 from waymax.env.planning_agent_types import PlanningAgentDynamics
 from waymax.metrics import metric_factory as _wm_metric_factory
 
@@ -78,11 +80,36 @@ def _find_obs_wrapper(inner_env: Any) -> _ObsWrapper | None:
     cur = inner_env
     while cur is not None:
         if isinstance(cur, _ObsWrapper):
-            return cur
+            return cur if type(cur).observe is _ObsWrapper.observe else None
         if isinstance(cur, _BaseWrapper) and type(cur).observe is _BaseWrapper.observe:
             cur = cur.env
         else:
             return None
+    return None
+
+
+def _unwrap_cuda_planning_env(env: Any) -> wm_env.PlanningAgentEnvironment | None:
+    cur = env
+    while hasattr(cur, "env"):
+        if not (
+            isinstance(cur, _BaseWrapper)
+            and type(cur).metrics is _BaseWrapper.metrics
+            and type(cur).step is _BaseWrapper.step
+            and type(cur).reset is _BaseWrapper.reset
+            and type(cur).truncation is _BaseWrapper.truncation
+        ):
+            return None
+        cur = cur.env
+    if (
+        isinstance(cur, wm_env.PlanningAgentEnvironment)
+        and type(cur).metrics is wm_env.PlanningAgentEnvironment.metrics
+        and type(cur).step is wm_env.PlanningAgentEnvironment.step
+        and type(cur).reset is wm_env.PlanningAgentEnvironment.reset
+        and type(cur).truncation is wm_env.PlanningAgentEnvironment.truncation
+        and hasattr(cur, "config")
+        and hasattr(cur, "_compute_metrics_impl")
+    ):
+        return cur
     return None
 
 
@@ -107,14 +134,17 @@ def _check_base_env_for_cuda(env: Any) -> tuple[Any, Any, int, tuple[str, ...]] 
         return None
     if not (
         isinstance(env, wrappers.VmapWrapper)
+        and type(env).step is wrappers.VmapWrapper.step
+        and type(env).reset is wrappers.VmapWrapper.reset
         and isinstance(env.env, wrappers.BraxWrapper)
         and type(env.env).step is wrappers.BraxWrapper.step
         and type(env.env).reset is wrappers.BraxWrapper.reset
         and type(env.env).termination is wrappers.BraxWrapper.termination
         and type(env.env).metrics is wrappers.BraxWrapper.metrics
+        and type(env.env).truncation is _BaseWrapper.truncation
     ):
         return None
-    base_env = _vmax_metrics._unwrap_planning_env(env.env.env)
+    base_env = _unwrap_cuda_planning_env(env.env.env)
     if (
         base_env is None
         or base_env._sim_agent_actors
@@ -253,14 +283,25 @@ def _resolve_cuda_obs_attrs(
     p_rg = int(sc.roadgraph_points.x.shape[1])
     l_pts = int(sc.sdc_paths.x.shape[2])
     n_tl = int(sc.log_traffic_light.state.shape[1])
+    max_meters = float(fe._max_meters)
     if (
         n_obj > 256
         or n_tl > 256
+        or not (math.isfinite(max_meters) and max_meters > 0.0)
         or not (1 <= fe._obs_past_num_steps <= init_steps)
+        or fe._num_closest_objects < 0
         or (fe._num_closest_objects + 1) > n_obj
         or not (0 <= fe._roadgraph_top_k <= min(256, p_rg))
+        or fe._num_closest_traffic_lights < 0
         or fe._num_closest_traffic_lights > n_tl
+        or fe._num_target_path_points < 0
+        or fe._points_gap < 0
         or (fe._path_target_features_key and l_pts < 299)
+        or (
+            fe._path_target_features_key
+            and fe._num_target_path_points > 0
+            and (fe._points_gap < 1 or fe._points_gap * fe._num_target_path_points >= 299)
+        )
     ):
         return None
     obj_pack = _pack_feature_codes(fe._object_features_key, _OBJ_FEAT_CODES)

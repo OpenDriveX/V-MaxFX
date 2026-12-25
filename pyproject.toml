@@ -46,6 +46,7 @@ dependencies = [
     "av>=14.0",
     "pandas>=2.2",
     "psutil>=6.0",
+    "safetensors>=0.8.0",
     "tqdm>=4.66",
     "trackio>=0.46.0",
 ]

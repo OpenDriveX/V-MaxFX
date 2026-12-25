@@ -524,6 +524,51 @@ def _can_use_all14_metrics_cuda(
     return True, extra_names
 
 
+def _grid_cache_valid_for_state(
+    state: datatypes.SimulatorState,
+    grid_cache: tuple[jax.Array, ...] | None,
+) -> bool:
+    if not isinstance(grid_cache, tuple) or len(grid_cache) != 13:
+        return False
+    (
+        g_xyzi, g_dir, cell_offs, lc_qm, occ_bits, grid_origin, sdc_info,
+        max_exp_spd, exp_cum, sp_start_d, sp_end_d, sp_last_valid, sp_chunk_bbox,
+    ) = grid_cache
+    t_dim = state.sim_trajectory.x.shape[1]
+    p_dim = state.roadgraph_points.x.shape[0]
+    m_paths, l_pts = state.sdc_paths.x.shape[0], state.sdc_paths.x.shape[1]
+    c_ch = (l_pts + 31) // 32
+    return (
+        g_xyzi.shape == (p_dim, 4)
+        and g_xyzi.dtype == jnp.float32
+        and g_dir.shape == (p_dim, 2)
+        and g_dir.dtype == jnp.float32
+        and cell_offs.shape == (3, 1027)
+        and cell_offs.dtype == jnp.int32
+        and lc_qm.shape == (1026,)
+        and lc_qm.dtype == jnp.uint8
+        and occ_bits.shape == (3, 32)
+        and occ_bits.dtype == jnp.uint32
+        and grid_origin.shape == (2,)
+        and grid_origin.dtype == jnp.float32
+        and sdc_info.shape == (4,)
+        and sdc_info.dtype == jnp.int32
+        and max_exp_spd.shape == ()
+        and max_exp_spd.dtype == jnp.float32
+        and exp_cum.shape == (t_dim,)
+        and exp_cum.dtype == jnp.float32
+        and sp_start_d.shape == (m_paths,)
+        and sp_start_d.dtype == jnp.float32
+        and sp_end_d.shape == (m_paths,)
+        and sp_end_d.dtype == jnp.float32
+        and sp_last_valid.shape == (m_paths,)
+        and sp_last_valid.dtype == jnp.int32
+        and sp_chunk_bbox.shape == (2, m_paths, c_ch, 4)
+        and sp_chunk_bbox.dtype == jnp.float32
+        and _ck.can_use_cuda_ffi(g_xyzi, g_dir, max_exp_spd, exp_cum)
+    )
+
+
 def _compute_all14_metrics_cuda(
     state: datatypes.SimulatorState,
     metrics_to_run: tuple[str, ...],
@@ -532,6 +577,7 @@ def _compute_all14_metrics_cuda(
     need_comfort_reward: bool,
     need_prev_progression: bool,
     return_max_rg_sq: bool,
+    grid_cache: tuple[jax.Array, ...] | None = None,
 ) -> tuple[dict[str, abstract_metric.MetricResult], dict[str, jax.Array]]:
     st, lt, rg, sp, tl = (
         state.sim_trajectory,
@@ -540,21 +586,39 @@ def _compute_all14_metrics_cuda(
         state.sdc_paths,
         state.log_traffic_light,
     )
-    use_prior = rg_prior is not None
-    p_dx, p_dy, p_same = rg_prior if use_prior else (rg.dir_x, rg.dir_y, rg.valid)
     sp_on_route_1d = sp.on_route[:, 0] if sp.on_route.ndim == 2 else sp.on_route
-    outs = _ck.all14_metrics_algo_cuda(
-        st.x, st.y, st.z, st.vel_x, st.vel_y, st.yaw, st.length, st.width, st.valid,
-        lt.x, lt.y, lt.vel_x, lt.vel_y, lt.valid,
-        state.object_metadata.is_sdc, state.object_metadata.object_types, state.timestep,
-        rg.x, rg.y, rg.z, rg.dir_x, rg.dir_y, rg.ids, rg.types, rg.valid,
-        p_dx, p_dy, p_same,
-        sp.x, sp.y, sp.arc_length, sp.ids, sp.valid, sp_on_route_1d,
-        tl.state, tl.lane_ids,
-        use_rg_prior=use_prior,
-        need_comfort_reward=need_comfort_reward,
-        need_prev_prog=need_prev_progression,
-    )
+    if (
+        grid_cache is not None
+        and rg_prior is None
+        and not return_max_rg_sq
+        and _grid_cache_valid_for_state(state, grid_cache)
+    ):
+        outs = _ck.all14_metrics_grid_cuda(
+            st.x, st.y, st.z, st.vel_x, st.vel_y, st.yaw, st.length, st.width, st.valid,
+            lt.x, lt.y, lt.valid,
+            state.object_metadata.is_sdc, state.object_metadata.object_types, state.timestep,
+            rg.x, rg.y, rg.dir_x, rg.dir_y, rg.ids, rg.types,
+            sp.x, sp.y, sp.arc_length, sp.ids, sp.valid, sp_on_route_1d,
+            tl.state, tl.lane_ids,
+            grid_cache,
+            need_comfort_reward=need_comfort_reward,
+            need_prev_prog=need_prev_progression,
+        )
+    else:
+        use_prior = rg_prior is not None
+        p_dx, p_dy, p_same = rg_prior if use_prior else (rg.dir_x, rg.dir_y, rg.valid)
+        outs = _ck.all14_metrics_algo_cuda(
+            st.x, st.y, st.z, st.vel_x, st.vel_y, st.yaw, st.length, st.width, st.valid,
+            lt.x, lt.y, lt.vel_x, lt.vel_y, lt.valid,
+            state.object_metadata.is_sdc, state.object_metadata.object_types, state.timestep,
+            rg.x, rg.y, rg.z, rg.dir_x, rg.dir_y, rg.ids, rg.types, rg.valid,
+            p_dx, p_dy, p_same,
+            sp.x, sp.y, sp.arc_length, sp.ids, sp.valid, sp_on_route_1d,
+            tl.state, tl.lane_ids,
+            use_rg_prior=use_prior,
+            need_comfort_reward=need_comfort_reward,
+            need_prev_prog=need_prev_progression,
+        )
     (
         ld_v, ld_m, ov_v, ov_m, off_v, ww_v, ww_m, pr_v, pr_m, or_v, or_m,
         rl_v, ttc_v, afc_v, cmf_v, cmf_m, sl_v, oml_v, ddc_v, prn_v,
@@ -599,6 +663,7 @@ def _try_all14_metrics_cuda(
     need_comfort_reward: bool,
     need_prev_progression: bool,
     return_max_rg_sq: bool,
+    grid_cache: tuple[jax.Array, ...] | None = None,
 ) -> tuple[dict[str, abstract_metric.MetricResult], dict[str, jax.Array]] | None:
     with _mode.precision_mode(_mode.get_precision_mode(base_env.config.precision_mode)):
         use_all14_cuda, extra_names = _can_use_all14_metrics_cuda(state, metrics_tuple, rg_prior)
@@ -606,7 +671,11 @@ def _try_all14_metrics_cuda(
             return None
         std_keys = tuple(k for k in _ALL14_METRIC_CLASSES if k in set(metrics_tuple))
 
-        def _pure_std(s: datatypes.SimulatorState, rp: tuple[jax.Array, jax.Array, jax.Array] | None):
+        def _pure_std(
+            s: datatypes.SimulatorState,
+            rp: tuple[jax.Array, jax.Array, jax.Array] | None,
+            _gc: tuple[jax.Array, ...] | None,
+        ):
             m_pure, e_pure = _compute_shared_metrics_pure(
                 base_env,
                 s,
@@ -627,7 +696,11 @@ def _try_all14_metrics_cuda(
             return ordered_m, ordered_e
 
         @jax.custom_jvp
-        def _cuda_std(s: datatypes.SimulatorState, rp: tuple[jax.Array, jax.Array, jax.Array] | None):
+        def _cuda_std(
+            s: datatypes.SimulatorState,
+            rp: tuple[jax.Array, jax.Array, jax.Array] | None,
+            gc: tuple[jax.Array, ...] | None,
+        ):
             return _compute_all14_metrics_cuda(
                 s,
                 std_keys,
@@ -635,13 +708,14 @@ def _try_all14_metrics_cuda(
                 need_comfort_reward=need_comfort_reward,
                 need_prev_progression=need_prev_progression,
                 return_max_rg_sq=return_max_rg_sq,
+                grid_cache=gc,
             )
 
         @_cuda_std.defjvp
         def _cuda_std_jvp(primals, tangents):
             return jax.jvp(_pure_std, primals, tangents)
 
-        metric_dict, extras = _cuda_std(state, rg_prior)
+        metric_dict, extras = _cuda_std(state, rg_prior, grid_cache)
         if extra_names:
             metric_dict = dict(metric_dict)
             metric_dict.update(base_env._compute_metrics_impl(state, metrics_to_run=extra_names))
@@ -739,6 +813,7 @@ def compute_shared_metrics(
     need_prev_progression: bool = False,
     rg_prior: tuple[jax.Array, jax.Array, jax.Array] | None = None,
     return_max_rg_sq: bool = False,
+    grid_cache: tuple[jax.Array, ...] | None = None,
 ) -> tuple[dict[str, abstract_metric.MetricResult], dict[str, jax.Array]]:
     """Compute environment metrics sharing ego state, lane-center lookup, route scans, and SavGol kinematics.
 
@@ -759,6 +834,7 @@ def compute_shared_metrics(
         need_comfort_reward=need_comfort_reward,
         need_prev_progression=need_prev_progression,
         return_max_rg_sq=return_max_rg_sq,
+        grid_cache=grid_cache,
     )
     if cuda_res is not None:
         return cuda_res

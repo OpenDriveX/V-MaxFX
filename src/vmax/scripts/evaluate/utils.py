@@ -3,13 +3,12 @@
 
 """Utility functions for evaluation script."""
 
+import dataclasses
 import inspect
-import io
+import json
 import math
 import os
-import pickle
 import re
-import sys
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -17,6 +16,8 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import yaml
+from flax.traverse_util import unflatten_dict
+from safetensors import safe_open
 from waymax import datatypes as wm_datatypes
 from waymax import dynamics
 
@@ -52,6 +53,7 @@ __all__ = [
     "get_model_path",
     "load_model",
     "load_params",
+    "load_policy_params",
     "load_yaml_config",
     "make_step_fn",
     "plot_scene",
@@ -767,7 +769,7 @@ def setup_evaluation(
         model_path, model_name = get_model_path(run_path + "model/")
 
         # Construct eval path more efficiently
-        model_name_clean = model_name.replace(".pkl", "")
+        model_name_clean = Path(model_name).stem
         run_path_clean = run_path.replace(f"{source_dir}/", "")
 
         eval_path = f"{eval_name}/ai/{path_dataset}/{run_path_clean}{model_name_clean}/"
@@ -860,11 +862,12 @@ def load_model(env, algorithm, config, model_path):
             network_config=config,
         )
 
-    # Create policy function.
+    # Create policy function (lazy policy-only load skips critic/target weights).
     make_policy = make_inference_fn(network)
-    params = load_params(model_path)
+    params = load_params(model_path, policy_only=True)
+    policy_params = params.policy if hasattr(params, "policy") else params["policy"]
 
-    return make_policy(params.policy, deterministic=True)
+    return make_policy(policy_params, deterministic=True)
 
 
 def make_step_fn(env, type_step: str, policy_fn=None) -> callable:
@@ -885,59 +888,134 @@ def make_step_fn(env, type_step: str, policy_fn=None) -> callable:
         raise ValueError(f"Invalid type step: {type_step}")
 
 
-def load_params(path: str) -> Any:
-    """Load serialized parameters with optimized error handling."""
-    try:
-        with Path(path).open("rb") as fin:
-            buf = fin.read()
+def _reject_legacy_pickle(path: str | Path) -> Path:
+    file_path = Path(path)
+    if file_path.suffix.lower() == ".pkl":
+        raise ValueError(
+            f"Refusing to load legacy pickle checkpoint {str(file_path)!r}: "
+            "insecure pickle loading has been removed; convert checkpoints to .safetensors.",
+        )
+    return file_path
 
-        class ModuleCompatUnpickler(pickle.Unpickler):
-            def find_class(self, module, name):
-                # Map old module paths to new ones
-                if module.startswith("vmax.learning.algorithms"):
-                    new_module = module.replace("vmax.learning.algorithms.rl", "vmax.agents.learning.reinforcement")
-                    print(f"Remapping: {module} -> {new_module}")
-                    try:
-                        # Try to import the new module path
-                        __import__(new_module)
-                        # Get the mapped class from the new module
-                        return getattr(sys.modules[new_module], name)
-                    except (ImportError, AttributeError) as e:
-                        print(f"Error during remapping: {e}")
 
-                # Default behavior for other modules
-                return super().find_class(module, name)
+def _resolve_params_cls(cls_name: str | None) -> type | None:
+    if cls_name == "BCNetworkParams":
+        from vmax.agents.learning.imitation.bc.bc_factory import BCNetworkParams
 
-        # Use our custom unpickler to load the parameters
-        return ModuleCompatUnpickler(io.BytesIO(buf)).load()
+        return BCNetworkParams
+    if cls_name == "PPONetworkParams":
+        from vmax.agents.learning.reinforcement.ppo.ppo_factory import PPONetworkParams
 
-    except Exception as e:
-        print(f"Error loading parameters from {path}: {e}")
-        raise
+        return PPONetworkParams
+    if cls_name == "SACNetworkParams":
+        from vmax.agents.learning.reinforcement.sac.sac_factory import SACNetworkParams
+
+        return SACNetworkParams
+    if cls_name == "BCSACNetworkParams":
+        from vmax.agents.learning.hybrid.bc_sac.bc_sac_factory import BCSACNetworkParams
+
+        return BCSACNetworkParams
+    return None
+
+
+def _load_policy_tree_from_handle(handle: Any, path: str | Path) -> Any:
+    prefix = "policy/"
+    keys = list(handle.keys())
+    policy_keys = [k for k in keys if k.startswith(prefix)]
+    if policy_keys:
+        policy_flat = {k[len(prefix) :]: handle.get_tensor(k) for k in policy_keys}
+        return unflatten_dict(policy_flat, sep="/")
+    if "policy" in keys:
+        return handle.get_tensor("policy")
+    raise KeyError(f"Safetensors checkpoint {str(path)!r} does not contain 'policy/*' tensors.")
+
+
+def load_policy_params(path: str | Path, *, backend: str = "mmap") -> Any:
+    """Lazily load only ``policy/*`` tensors from a Flax Safetensors checkpoint."""
+    file_path = _reject_legacy_pickle(path)
+    with safe_open(str(file_path), framework="flax", backend=backend) as handle:
+        return _load_policy_tree_from_handle(handle, file_path)
+
+
+def _reconstruct_dataclass_params(
+    params_cls: type,
+    flat_tensors: dict[str, jax.Array],
+    metadata: dict[str, str],
+) -> Any:
+    field_names = [f.name for f in dataclasses.fields(params_cls)]
+    none_fields = set(json.loads(metadata["none_fields"])) if "none_fields" in metadata else set()
+    buckets: dict[str, dict[str, jax.Array]] = {name: {} for name in field_names}
+    direct_values: dict[str, jax.Array] = {}
+    for full_key, tensor in flat_tensors.items():
+        if "/" in full_key:
+            head, rest = full_key.split("/", 1)
+            if head in buckets:
+                buckets[head][rest] = tensor
+        elif full_key in buckets:
+            direct_values[full_key] = tensor
+
+    kwargs: dict[str, Any] = {}
+    for name in field_names:
+        if name in none_fields:
+            kwargs[name] = None
+        elif name in direct_values:
+            kwargs[name] = direct_values[name]
+        else:
+            kwargs[name] = unflatten_dict(buckets[name], sep="/")
+    return params_cls(**kwargs)
+
+
+def load_params(path: str | Path, *, policy_only: bool = False, backend: str = "mmap") -> Any:
+    """Load Flax/JAX parameters from a Safetensors checkpoint.
+
+    When ``policy_only=True``, uses ``safe_open(..., framework="flax")`` to read
+    only ``policy/*`` tensors from disk, skipping critic and target weights.
+    """
+    file_path = _reject_legacy_pickle(path)
+    with safe_open(str(file_path), framework="flax", backend=backend) as handle:
+        metadata = handle.metadata() or {}
+        params_cls = _resolve_params_cls(metadata.get("params_cls"))
+
+        if policy_only:
+            policy_tree = _load_policy_tree_from_handle(handle, file_path)
+            if params_cls is not None:
+                kwargs = {f.name: (policy_tree if f.name == "policy" else None) for f in dataclasses.fields(params_cls)}
+                return params_cls(**kwargs)
+            return {"policy": policy_tree}
+
+        flat_tensors = handle.get_tensors()
+        if params_cls is not None:
+            return _reconstruct_dataclass_params(params_cls, flat_tensors, metadata)
+
+        merged: dict[str, Any] = dict(flat_tensors)
+        if "scalars" in metadata:
+            merged.update(json.loads(metadata["scalars"]))
+        return unflatten_dict(merged, sep="/")
 
 
 def get_model_path(model_path: str) -> tuple[str, str]:
-    """Identify and return the latest model file path and its name with caching."""
-    try:
-        # Filter to get only files with .pkl extension
-        pkl_files = [f for f in os.listdir(model_path) if f.endswith(".pkl")]
+    """Identify and return the latest ``.safetensors`` model file path and its name."""
+    entries = os.listdir(model_path)
+    st_files = [f for f in entries if f.endswith(".safetensors")]
 
-        if "model_final.pkl" in pkl_files:
-            model_name = "model_final.pkl"
-        else:
-            # Sort files once with a more robust regex pattern
-            sorted_files = sorted(
-                pkl_files,
-                key=lambda f: int(re.search(r"\d+", f).group()) if re.search(r"\d+", f) else 0,
-            )
-            model_name = sorted_files[-1] if sorted_files else None
+    if "model_final.safetensors" in st_files:
+        model_name = "model_final.safetensors"
+    else:
+        sorted_files = sorted(
+            st_files,
+            key=lambda f: int(m.group()) if (m := re.search(r"\d+", f)) else 0,
+        )
+        model_name = sorted_files[-1] if sorted_files else None
 
-        if model_name:
-            print(f"-> Selecting latest weights: {model_name}")
-            return model_path + model_name, model_name
-        else:
-            raise FileNotFoundError(f"No valid model files found in {model_path}")
-    except Exception as e:
-        print(f"Error finding model in {model_path}: {e}")
-        raise
+    if model_name:
+        print(f"-> Selecting latest weights: {model_name}")
+        return os.path.join(model_path, model_name), model_name
+
+    legacy_pkl = [f for f in entries if f.endswith(".pkl")]
+    if legacy_pkl:
+        raise FileNotFoundError(
+            f"No valid .safetensors model files found in {model_path} "
+            f"(found {len(legacy_pkl)} legacy .pkl file(s); insecure pickle loading is disabled).",
+        )
+    raise FileNotFoundError(f"No valid .safetensors model files found in {model_path}")
 

@@ -1146,7 +1146,6 @@ def test_cuda_nan_propagation_neg_timestep_grad_jit_scan_and_guards(monkeypatch)
 
 def test_r15_fused_cuda_episodes_and_adversarial_grid_parity(monkeypatch):
     """R15 unified 2D-grid expert/constant/AI CUDA episodes match pure-JAX across normal & hostile inputs."""
-    from vmax import _cuda_kernels as vm_ck
     from vmax.agents.learning.reinforcement.sac import sac_factory
     from vmax.scripts.evaluate import _cuda_episode as ce
 
@@ -1211,7 +1210,7 @@ def test_r15_fused_cuda_episodes_and_adversarial_grid_parity(monkeypatch):
     params = net.policy_network.init(jax.random.PRNGKey(13))
     det_policy = sac_factory.make_inference_fn(net)(params, deterministic=True)
     sto_policy = sac_factory.make_inference_fn(net)(params, deterministic=False)
-    assert getattr(det_policy, "_is_vmax_pointwise", False)
+    assert not hasattr(det_policy, "_is_vmax_pointwise")
     _compare_runner(sc_b1, partial(vmax_inf.policy_step, env=env, policy_fn=det_policy), atol=5e-4)
     _compare_runner(sc_b1, partial(vmax_inf.policy_step, env=env, policy_fn=sto_policy), atol=5e-4)
 
@@ -1266,11 +1265,10 @@ def test_r15_fused_cuda_episodes_and_adversarial_grid_parity(monkeypatch):
         sc_nosdc_b1, partial(vmax_inf.expert_step, env=env_custom_term), atol=2e-5, env_override=env_custom_term,
     )
 
-    # 4. math_exact bypasses CUDA episode path cleanly
+    # 4. math_exact, mismatched max_num_objects, None fields, non-(B,2) policy, AD and vmap guards
     with vmax.precision_mode("math_exact"):
         assert ce._resolve_cuda_episode_spec(env, sc) is None
 
-    # 5. Mismatched max_num_objects, roadgraph_points=None, non-(B,2) policy, vmap, and grad(jit) guards
     env_mismatch = make_env_for_evaluation(
         max_num_objects=16,
         dynamics_model=wm_dyn.InvertibleBicycleModel(normalize_actions=True),
@@ -1285,7 +1283,6 @@ def test_r15_fused_cuda_episodes_and_adversarial_grid_parity(monkeypatch):
     def _bad_shape_policy(obs, rng=None):
         return jnp.zeros((obs.shape[0], 1, 2), dtype=jnp.float32), {}
 
-    _bad_shape_policy._is_vmax_pointwise = True
     assert ce.try_run_policy_cuda(
         sc, keys, env, partial(vmax_inf.policy_step, env=env, policy_fn=_bad_shape_policy), _bad_shape_policy, True,
     ) is None
@@ -1297,7 +1294,6 @@ def test_r15_fused_cuda_episodes_and_adversarial_grid_parity(monkeypatch):
         def _pol(obs, rng=None):
             return jnp.broadcast_to(bias[None, :], (obs.shape[0], 2)), {}
 
-        _pol._is_vmax_pointwise = True
         ep, _ = eval_utils.run_scenarios_batched(
             sc_b1, keys, env, partial(vmax_inf.policy_step, env=env, policy_fn=_pol),
         )
@@ -1315,14 +1311,247 @@ def test_r15_fused_cuda_episodes_and_adversarial_grid_parity(monkeypatch):
     assert st_v.shape == (2, 2, 1)
     np.testing.assert_array_equal(np.asarray(st_v[0]), np.asarray(st_v[1]))
 
-    # 6. Verify CUDA FFI is genuinely active when running on CUDA GPU
-    if (
+
+def test_r15_cuda_hostile_inf_target_wrapper_and_ffi_guards(monkeypatch):
+    """Regression tests for ±inf SDC obs, >128/L=299 path_target, wrapper overrides, and C++ FFI checks."""
+    from vmax import _cuda_kernels as vm_ck
+    from vmax.scripts.evaluate import _cuda_episode as ce
+    from vmax.simulator import wrappers as _wrappers
+    from vmax.simulator.wrappers.base import Wrapper as _BaseWrapper
+
+    env = make_env_for_evaluation(
+        max_num_objects=32,
+        dynamics_model=wm_dyn.InvertibleBicycleModel(normalize_actions=True),
+        sdc_paths_from_data=True,
+        observation_type="vec",
+        observation_config=OBS_CFG,
+        reward_type="linear",
+        reward_config=REW_CFG,
+        termination_keys=("offroad", "overlap"),
+    )
+    sc_b1 = _load_padded_state(batch_dims=(2, 1))
+    sc = jax.tree.map(lambda a: a[:, 0], sc_b1)
+    keys = jax.random.split(jax.random.PRNGKey(19), 2)
+    rg = sc.roadgraph_points
+    sdc_i = int(jnp.argmax(sc.object_metadata.is_sdc[0]))
+    ex0 = sc.log_trajectory.x[0, sdc_i, 10]
+    ey0 = sc.log_trajectory.y[0, sdc_i, 10]
+
+    def _compare_runner(state_b1, step_fn, use_env, *, atol: float = 5e-4):
+        ep_cur, st_cur = jax.jit(partial(eval_utils.run_scenarios_batched, env=use_env, step_fn=step_fn))(
+            state_b1, keys,
+        )
+        monkeypatch.setenv("VMAX_DISABLE_CUDA_KERNELS", "1")
+        try:
+            ep_ref, st_ref = jax.jit(partial(eval_utils.run_scenarios_batched, env=use_env, step_fn=step_fn))(
+                state_b1, keys,
+            )
+        finally:
+            monkeypatch.delenv("VMAX_DISABLE_CUDA_KERNELS", raising=False)
+        np.testing.assert_array_equal(np.asarray(st_cur), np.asarray(st_ref))
+        for k in ep_ref:
+            np.testing.assert_allclose(
+                np.asarray(ep_cur[k]), np.asarray(ep_ref[k]), rtol=atol, atol=atol, equal_nan=True, err_msg=k,
+            )
+
+    def _tail_policy(obs, rng=None):
+        acc = jnp.tanh(jnp.mean(obs[:, -200:], axis=-1))
+        steer = jnp.tanh(jnp.mean(obs[:, -100:], axis=-1))
+        return jnp.stack([acc, steer], axis=-1).astype(jnp.float32), {}
+
+    _tail_policy._deterministic = True
+
+    # 1. Hostile sdc_x/sdc_y = ±inf and NaN with all-valid finite roadgraph (must not OOB in CUDA obs!)
+    rg_all_valid = rg.replace(
+        x=jnp.where(rg.valid, rg.x, ex0 + 1.0),
+        y=jnp.where(rg.valid, rg.y, ey0 + 1.0),
+        z=jnp.where(rg.valid, rg.z, jnp.float32(0.0)),
+        valid=jnp.ones_like(rg.valid),
+    )
+    sc_nf_cases = (
+        sc.replace(
+            log_trajectory=sc.log_trajectory.replace(x=sc.log_trajectory.x.at[0, sdc_i, 10].set(jnp.inf)),
+            roadgraph_points=rg_all_valid,
+        ),
+        sc.replace(
+            log_trajectory=sc.log_trajectory.replace(y=sc.log_trajectory.y.at[0, sdc_i, 10].set(-jnp.inf)),
+            roadgraph_points=rg_all_valid,
+        ),
+        sc.replace(
+            log_trajectory=sc.log_trajectory.replace(x=sc.log_trajectory.x.at[0, sdc_i, 10].set(jnp.nan)),
+            roadgraph_points=rg_all_valid,
+        ),
+    )
+    for sc_nf in sc_nf_cases:
+        sc_nf_b1 = jax.tree.map(lambda a: a[:, None], sc_nf)
+        _compare_runner(sc_nf_b1, partial(vmax_inf.policy_step, env=env, policy_fn=_tail_policy), env)
+
+    # 2. path_target with num_target_path_points > 128 (stride-128 loop) on L_pts == 299 and L_pts == 300
+    obs_cfg_150 = {**OBS_CFG, "path_target": {"features": ["waypoints"], "num_points": 150, "points_gap": 1}}
+    env_pt150 = make_env_for_evaluation(
+        max_num_objects=32,
+        dynamics_model=wm_dyn.InvertibleBicycleModel(normalize_actions=True),
+        sdc_paths_from_data=True,
+        observation_type="vec",
+        observation_config=obs_cfg_150,
+        reward_type="linear",
+        reward_config=REW_CFG,
+        termination_keys=("offroad", "overlap"),
+    )
+    sc_l299 = sc.replace(
+        sdc_paths=jax.tree.map(
+            lambda a: a[..., :299] if (hasattr(a, "ndim") and a.ndim == 3 and a.shape[-1] >= 299) else a,
+            sc.sdc_paths,
+        ),
+    )
+    for sc_pt in (sc, sc_l299):
+        sc_pt_b1 = jax.tree.map(lambda a: a[:, None], sc_pt)
+        _compare_runner(sc_pt_b1, partial(vmax_inf.policy_step, env=env_pt150, policy_fn=_tail_policy), env_pt150)
+
+    # Invalid ObsConfig guards (points_gap * num_target_pts >= 299, <= 0, max_meters <= 0, negative counts)
+    for bad_obs_cfg in (
+        {**OBS_CFG, "path_target": {"features": ["waypoints"], "num_points": 10, "points_gap": 30}},
+        {**OBS_CFG, "path_target": {"features": ["waypoints"], "num_points": 10, "points_gap": 0}},
+        {**OBS_CFG, "path_target": {"features": ["waypoints"], "num_points": 10, "points_gap": -1}},
+        {**OBS_CFG, "roadgraphs": {**OBS_CFG["roadgraphs"], "max_meters": 0.0}},
+        {**OBS_CFG, "roadgraphs": {**OBS_CFG["roadgraphs"], "max_meters": -10.0}},
+        {**OBS_CFG, "objects": {**OBS_CFG["objects"], "num_closest_objects": -1}},
+        {**OBS_CFG, "traffic_lights": {**OBS_CFG["traffic_lights"], "num_closest_traffic_lights": -1}},
+        {**OBS_CFG, "path_target": {"features": ["waypoints"], "num_points": -1, "points_gap": 5}},
+    ):
+        env_bad_obs = make_env_for_evaluation(
+            max_num_objects=32,
+            dynamics_model=wm_dyn.InvertibleBicycleModel(normalize_actions=True),
+            sdc_paths_from_data=True,
+            observation_type="vec",
+            observation_config=bad_obs_cfg,
+        )
+        assert ce._resolve_cuda_obs_attrs(env_bad_obs, sc_l299, 11) is None
+        assert ce._resolve_cuda_obs_attrs(env_bad_obs, sc, 11) is None
+
+    # 3. Intermediate .step/.reset/.truncation wrapper overrides & noisy_init bypass CUDA cleanly
+    env_noisy = make_env_for_evaluation(
+        max_num_objects=32,
+        dynamics_model=wm_dyn.InvertibleBicycleModel(normalize_actions=True),
+        sdc_paths_from_data=True,
+        observation_type="vec",
+        observation_config=OBS_CFG,
+        noisy_init=True,
+    )
+    assert ce._resolve_cuda_episode_spec(env_noisy, sc) is None
+
+    class _StepOverrideWrapper(_BaseWrapper):
+        def step(self, state, action):
+            return self.env.step(state, action)
+
+    class _ResetOverrideWrapper(_BaseWrapper):
+        def reset(self, state, rng=None):
+            return self.env.reset(state, rng)
+
+    class _TruncOverrideWrapper(_BaseWrapper):
+        def truncation(self, state):
+            return self.env.truncation(state)
+
+    for wrap_cls in (_StepOverrideWrapper, _ResetOverrideWrapper, _TruncOverrideWrapper):
+        wrapped = _wrappers.VmapWrapper(_wrappers.BraxWrapper(wrap_cls(env.env.env), termination_keys=("offroad",)))
+        assert ce._resolve_cuda_episode_spec(wrapped, sc) is None
+
+    # 4. CUDA FFI active check + C++ FFI validation rejections on CUDA GPU
+    if not (
         jax.default_backend() == "gpu"
         and "cuda" in getattr(jax.devices()[0].client, "platform_version", "").lower()
         and vm_ck.is_available()
     ):
-        assert ce._resolve_cuda_episode_spec(env, sc) is not None
-        assert ce._resolve_cuda_obs_attrs(env, sc, 11) is not None
+        return
+    assert ce._resolve_cuda_episode_spec(env, sc) is not None
+    assert ce._resolve_cuda_obs_attrs(env, sc, 11) is not None
+    lt, rg_s, sp_s, tl_s = sc.log_trajectory, sc.roadgraph_points, sc.sdc_paths, sc.log_traffic_light
+    sp_onr = ce._sp_on_route_2d(sp_s)
+    with pytest.raises(jax.errors.JaxRuntimeError):
+        jax.block_until_ready(
+            vm_ck.rg_grid_build_cuda(
+                lt.x, lt.y, lt.vel_x, lt.vel_y, sc.object_metadata.is_sdc,
+                rg_s.x, rg_s.y, rg_s.z, rg_s.dir_x, rg_s.dir_y, rg_s.types, rg_s.valid,
+                sp_s.x, sp_s.y, sp_s.arc_length, sp_s.valid, sp_onr,
+                init_steps=10,
+                build_other=True,
+            ),
+        )
+    with pytest.raises(jax.errors.JaxRuntimeError):
+        jax.block_until_ready(
+            vm_ck.rg_grid_build_cuda(
+                lt.x, lt.y, lt.vel_x, lt.vel_y, sc.object_metadata.is_sdc,
+                rg_s.x, rg_s.y[:, :-1], rg_s.z, rg_s.dir_x, rg_s.dir_y, rg_s.types, rg_s.valid,
+                sp_s.x, sp_s.y, sp_s.arc_length, sp_s.valid, sp_onr,
+                init_steps=11,
+                build_other=True,
+            ),
+        )
+    valid_grid = vm_ck.rg_grid_build_cuda(
+        lt.x, lt.y, lt.vel_x, lt.vel_y, sc.object_metadata.is_sdc,
+        rg_s.x, rg_s.y, rg_s.z, rg_s.dir_x, rg_s.dir_y, rg_s.types, rg_s.valid,
+        sp_s.x, sp_s.y, sp_s.arc_length, sp_s.valid, sp_onr,
+        init_steps=11,
+        build_other=True,
+    )
+    valid_obs_attrs = ce._resolve_cuda_obs_attrs(env, sc, 11)
+    bad_obs_attrs = {**valid_obs_attrs, "points_gap": np.int32(30), "num_target_pts": np.int32(10)}
+    with pytest.raises(jax.errors.JaxRuntimeError):
+        jax.block_until_ready(
+            vm_ck.ai_init_cuda(
+                lt.x, lt.y, lt.vel_x, lt.vel_y, lt.yaw, lt.length, lt.width, lt.valid,
+                sc.object_metadata.object_types,
+                rg_s.x, rg_s.y, rg_s.dir_x, rg_s.dir_y, rg_s.ids, rg_s.types, rg_s.valid,
+                sp_s.x, sp_s.y, sp_s.ids, sp_s.valid, sp_onr,
+                tl_s.x, tl_s.y, tl_s.state, tl_s.lane_ids, tl_s.valid,
+                valid_grid[0], valid_grid[2], valid_grid[4], valid_grid[5], valid_grid[6],
+                valid_grid[8], valid_grid[11], valid_grid[12],
+                init_steps=11,
+                obs_attrs=bad_obs_attrs,
+            ),
+        )
+    with pytest.raises(jax.errors.JaxRuntimeError):
+        jax.block_until_ready(
+            vm_ck.ai_init_cuda(
+                lt.x, lt.y, lt.vel_x, lt.vel_y, lt.yaw, lt.length, lt.width, lt.valid,
+                sc.object_metadata.object_types,
+                rg_s.x, rg_s.y, rg_s.dir_x, rg_s.dir_y, rg_s.ids, rg_s.types, rg_s.valid,
+                sp_s.x, sp_s.y, sp_s.ids, sp_s.valid, sp_onr,
+                tl_s.x, tl_s.y, tl_s.state, tl_s.lane_ids, tl_s.valid,
+                valid_grid[0], valid_grid[2], valid_grid[4], valid_grid[5], valid_grid[6],
+                valid_grid[8], valid_grid[11], valid_grid[12],
+                init_steps=10,
+                obs_attrs=valid_obs_attrs,
+            ),
+        )
+    init_sdc, init_obs, init_pmax, init_prl = vm_ck.ai_init_cuda(
+        lt.x, lt.y, lt.vel_x, lt.vel_y, lt.yaw, lt.length, lt.width, lt.valid,
+        sc.object_metadata.object_types,
+        rg_s.x, rg_s.y, rg_s.dir_x, rg_s.dir_y, rg_s.ids, rg_s.types, rg_s.valid,
+        sp_s.x, sp_s.y, sp_s.ids, sp_s.valid, sp_onr,
+        tl_s.x, tl_s.y, tl_s.state, tl_s.lane_ids, tl_s.valid,
+        valid_grid[0], valid_grid[2], valid_grid[4], valid_grid[5], valid_grid[6],
+        valid_grid[8], valid_grid[11], valid_grid[12],
+        init_steps=11,
+        obs_attrs=valid_obs_attrs,
+    )
+    with pytest.raises(jax.errors.JaxRuntimeError):
+        jax.block_until_ready(
+            vm_ck.ai_step_cuda(
+                init_sdc, init_obs, jnp.zeros((1,), jnp.bool_), jnp.zeros((2,), jnp.int32),
+                init_pmax, init_prl, jnp.full((14, 2, 80), -2.0, jnp.float32),
+                jnp.zeros((2, 2), jnp.float32), jnp.int32(0),
+                lt.x, lt.y, lt.z, lt.vel_x, lt.vel_y, lt.yaw, lt.length, lt.width, lt.valid,
+                sc.object_metadata.is_sdc, sc.object_metadata.object_types,
+                rg_s.x, rg_s.y, rg_s.dir_x, rg_s.dir_y, rg_s.ids, rg_s.types, rg_s.valid,
+                sp_s.x, sp_s.y, sp_s.arc_length, sp_s.ids, sp_s.valid, sp_onr,
+                tl_s.x, tl_s.y, tl_s.state, tl_s.lane_ids, tl_s.valid,
+                valid_grid,
+                init_steps=11, num_steps=80, dt=0.1, max_accel=6.0, max_steering=0.3,
+                normalize_actions=True, allow_injection=True, term_mask=6,
+                obs_attrs=valid_obs_attrs,
+            ),
+        )
 
 
 def test_r15_gpu_reporting_padded_eval_and_build_gate(tmp_path):
@@ -1391,9 +1620,87 @@ def test_r15_gpu_reporting_padded_eval_and_build_gate(tmp_path):
     assert list(out_dev.keys()) == list(out_cpu.keys())
     for k in out_cpu:
         np.testing.assert_allclose(np.asarray(out_dev[k]), np.asarray(out_cpu[k]), rtol=1e-6, atol=1e-6, equal_nan=True)
-    # Defensive shape guards in _can_reduce_on_gpu
+    # Defensive shape and non-f32/f64 dtype guards in _can_reduce_on_gpu (bool, int32, float16, bfloat16)
     assert not reporting._can_reduce_on_gpu(jnp.zeros((1, 1), jnp.int32), ep, tuple(ep.keys()), 2)
     assert not reporting._can_reduce_on_gpu(steps, {"overlap": jnp.zeros((3, 0), jnp.float32)}, ("overlap",), 2)
+
+    steps_short = jnp.array([[2], [4]], dtype=jnp.int32)
+    ep_bool = {
+        k: jnp.ones((2, 4), dtype=jnp.bool_)
+        if k in ("comfort", "ttc", "progress_ratio_nuplan")
+        else jnp.zeros((2, 4), dtype=jnp.bool_)
+        for k in ep
+    }
+    assert not reporting._can_reduce_on_gpu(steps_short, ep_bool, tuple(ep_bool.keys()), 2)
+    out_bool = reporting.append_episode_metrics(
+        steps_short, {"episode_length": [], "accuracy": []}, ep_bool, ("offroad",), 2,
+    )
+    assert out_bool["offroad"] == [False, False]
+    assert out_bool["accuracy"] == [1, 1]
+
+    ep_i32 = {
+        k: jnp.array([[0, 0, 1, 1], [0, 1, 0, 0]], dtype=jnp.int32)
+        if k == "offroad"
+        else jnp.ones((2, 4), dtype=jnp.int32)
+        for k in ep
+    }
+    assert not reporting._can_reduce_on_gpu(steps_short, ep_i32, tuple(ep_i32.keys()), 2)
+    out_i32 = reporting.append_episode_metrics(
+        steps_short, {"episode_length": [], "accuracy": []}, ep_i32, ("offroad",), 2,
+    )
+    assert out_i32["offroad"] == [0, 1]
+    assert out_i32["accuracy"] == [1, 0]
+
+    steps_f16 = jnp.array([[2501], [2503]], dtype=jnp.int32)
+    ep_f16 = {
+        k: jnp.ones((2, 3000), dtype=jnp.float16)
+        if k in ("on_multiple_lanes", "comfort", "ttc", "progress_ratio_nuplan")
+        else jnp.zeros((2, 3000), dtype=jnp.float16)
+        for k in ep
+    }
+    assert not reporting._can_reduce_on_gpu(steps_f16, ep_f16, tuple(ep_f16.keys()), 2)
+    out_f16 = reporting.append_episode_metrics(
+        steps_f16, {"episode_length": [], "accuracy": []}, ep_f16, (), 2,
+    )
+    np.testing.assert_allclose(out_f16["time_on_multiple_lanes"], [250.1, 250.3], rtol=1e-12, atol=1e-12)
+
+    steps_bf16 = jnp.array([[257], [259]], dtype=jnp.int32)
+    ep_bf16 = {
+        k: jnp.ones((2, 300), dtype=jnp.bfloat16)
+        if k in ("on_multiple_lanes", "comfort", "ttc", "progress_ratio_nuplan")
+        else jnp.zeros((2, 300), dtype=jnp.bfloat16)
+        for k in ep
+    }
+    assert not reporting._can_reduce_on_gpu(steps_bf16, ep_bf16, tuple(ep_bf16.keys()), 2)
+    out_bf16 = reporting.append_episode_metrics(
+        steps_bf16, {"episode_length": [], "accuracy": []}, ep_bf16, (), 2,
+    )
+    np.testing.assert_allclose(out_bf16["time_on_multiple_lanes"], [25.7, 25.9], rtol=1e-12, atol=1e-12)
+
+    # 2b. evaluate.main() uses make_data_generator with seed when scenario_indexes is provided even with render=False
+    called: list[tuple[str, dict]] = []
+    orig_parse = eval_mod.parse_eval_args
+    orig_get_ds = eval_mod.datasets.get_dataset
+    orig_mdg = eval_mod.make_data_generator
+    orig_mebg = eval_mod.make_eval_batch_generator
+    orig_setup = eval_mod.utils.setup_evaluation
+    orig_run = eval_mod.run_evaluation
+    try:
+        eval_mod.parse_eval_args = lambda: orig_parse(["--scenario_indexes", "0", "2", "--seed", "7"])
+        eval_mod.datasets.get_dataset = lambda _name: "dummy.tfrecord"
+        eval_mod.make_data_generator = lambda **kw: called.append(("make_data_generator", kw)) or iter(())
+        eval_mod.make_eval_batch_generator = lambda **kw: called.append(("make_eval_batch_generator", kw)) or iter(())
+        eval_mod.utils.setup_evaluation = lambda *a, **kw: (None, None, str(tmp_path), ())
+        eval_mod.run_evaluation = lambda *a, **kw: {"accuracy": [1.0]}
+        eval_mod.main()
+    finally:
+        eval_mod.parse_eval_args = orig_parse
+        eval_mod.datasets.get_dataset = orig_get_ds
+        eval_mod.make_data_generator = orig_mdg
+        eval_mod.make_eval_batch_generator = orig_mebg
+        eval_mod.utils.setup_evaluation = orig_setup
+        eval_mod.run_evaluation = orig_run
+    assert len(called) == 1 and called[0][0] == "make_data_generator" and called[0][1]["seed"] == 7
 
     # 3. Zero-JAX import gate for vmax._build_cuda + VMAX_SKIP_CUDA_BUILD=1
     env_sub = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "JAX_PLATFORMS": "cpu", "VMAX_SKIP_CUDA_BUILD": "1"}
