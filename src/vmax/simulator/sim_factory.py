@@ -343,7 +343,8 @@ def make_multi_agent_env_for_evaluation(
 
     init_steps = 1 if noisy_init else 11
 
-    waymax_env = env.MultiAgentEnvironment(
+    multi_agent_cls = getattr(env, "MultiAgentEnvironment", env.BaseEnvironment)
+    waymax_env = multi_agent_cls(
         dynamics_model=dynamics_model,
         config=dataclasses.replace(
             _config.EnvironmentConfig(),

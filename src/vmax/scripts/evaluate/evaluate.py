@@ -12,9 +12,12 @@ import jax
 import numpy as np
 from tqdm import tqdm
 
+from vmax import _cpu_kernels as _cpuk
 from vmax import hardware as _hardware
 from vmax import mode as _mode
+from vmax.agents.pipeline import inference as _inference
 from vmax.scripts.evaluate import utils
+from vmax.scripts.evaluate.external import BatchedEvalSession
 from vmax.scripts.training.train_utils import str2bool
 from vmax.simulator import datasets, make_data_generator, make_eval_batch_generator
 
@@ -208,6 +211,55 @@ def parse_eval_args(
     return args
 
 
+def _try_build_cpu_ai_runner(env, step_fn, jit_runner):
+    if not (step_fn.func is _inference.policy_step and _cpuk.is_available()):
+        return None
+    bound_args = utils._bind_step_partial(step_fn)
+    pfn = bound_args.get("policy_fn") if bound_args is not None else None
+    if pfn is None:
+        return None
+    try:
+        session = BatchedEvalSession(env, obs_mode="vec", framework="jax")
+    except ValueError:
+        return None
+    is_det = utils._is_policy_deterministic(pfn)
+    env_pm = _mode.resolve_env_precision_mode(env)
+
+    @_mode.mode_aware_jit
+    def _eval_det(obs):
+        act_data, _ = pfn(obs, None)
+        return jax.numpy.asarray(act_data, dtype=jax.numpy.float32)
+
+    @_mode.mode_aware_jit
+    def _eval_stoch(obs, c_rng):
+        splits = jax.vmap(lambda k: jax.random.split(k, 2))(c_rng)
+        next_rng, step_keys = splits[:, 0], splits[:, 1]
+        act_data = jax.vmap(lambda o, k: pfn(o[jax.numpy.newaxis], k)[0][0])(obs, step_keys)
+        return jax.numpy.asarray(act_data, dtype=jax.numpy.float32), next_rng
+
+    def _run_cpu_ai_batch(scenarios, rng_keys):
+        try:
+            batch = session.reset(scenarios)
+            if not session.using_native_cpu:
+                session.close()
+                return jit_runner(scenarios, rng_keys)
+            rng_carry = None if is_det else jax.vmap(lambda k: jax.random.split(k, 2))(rng_keys)[:, 0]
+            with _mode.precision_mode(_mode.get_precision_mode(env_pm)):
+                for _ in range(session.num_steps):
+                    if is_det:
+                        act_data = _eval_det(batch.obs)
+                    else:
+                        act_data, rng_carry = _eval_stoch(batch.obs, rng_carry)
+                    batch = session.step(act_data)
+                    if session.all_done():
+                        break
+            return session.finalize()
+        finally:
+            session.close()
+
+    return _run_cpu_ai_batch
+
+
 def _build_eval_runner(env, step_fn, rendering: bool, render_pov: bool):
     if rendering:
         jitted_step_fn = _mode.mode_aware_jit(step_fn)
@@ -220,7 +272,9 @@ def _build_eval_runner(env, step_fn, rendering: bool, render_pov: bool):
             render_pov=render_pov,
         )
     if utils.can_run_scenarios_batched(env, step_fn):
-        return _mode.mode_aware_jit(partial(utils.run_scenarios_batched, env=env, step_fn=step_fn))
+        jit_runner = _mode.mode_aware_jit(partial(utils.run_scenarios_batched, env=env, step_fn=step_fn))
+        cpu_runner = _try_build_cpu_ai_runner(env, step_fn, jit_runner)
+        return cpu_runner if cpu_runner is not None else jit_runner
     run_fn = jax.vmap(partial(utils.run_scenario_jit, step_fn=step_fn, reset_fn=env.reset))
     return _mode.mode_aware_jit(run_fn)
 

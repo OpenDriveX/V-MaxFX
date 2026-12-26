@@ -831,7 +831,22 @@ def test_recommend_external_eval_config_tiers_cpu_fallback_and_overrides():
 
     assert c24.backend == "gpu" and 64 <= c24.eval_batch_size <= 384
     assert c8.backend == "gpu" and 16 <= c8.eval_batch_size < c24.eval_batch_size
-    assert ccpu.backend == "cpu" and 1 <= ccpu.eval_batch_size <= 4
+    if vmax_hw._has_vmax_cpu_eval_accelerator():
+        assert ccpu.backend == "cpu" and ccpu.eval_batch_size == 16
+        old_dis = os.environ.get("VMAX_DISABLE_CPU_KERNELS")
+        os.environ["VMAX_DISABLE_CPU_KERNELS"] = "1"
+        try:
+            ccpu_fb = vmax_hw.recommend_vmax_runtime_config(
+                hardware=hw_cpu, policy_type="external", max_num_objects=128,
+            )
+            assert ccpu_fb.backend == "cpu" and 1 <= ccpu_fb.eval_batch_size <= 4
+        finally:
+            if old_dis is None:
+                os.environ.pop("VMAX_DISABLE_CPU_KERNELS", None)
+            else:
+                os.environ["VMAX_DISABLE_CPU_KERNELS"] = old_dis
+    else:
+        assert ccpu.backend == "cpu" and 1 <= ccpu.eval_batch_size <= 4
 
     # Explicit manual overrides always win
     c_man = recommend_external_eval_config(batch_size=77, num_workers=3, prefetch_size=5, backend="cpu")
@@ -1326,3 +1341,125 @@ def test_self_allocator_vram_credit_and_reversed_reward_wrapper_order(monkeypatc
     assert _find_reward_config(stacked) == rew_cfg
 
 
+@pytest.mark.skipif(jax.default_backend() != "gpu", reason="CUDA GPU required")
+def test_direct_torch_finalize_after_jax_session_no_cudagraph_error():
+    """Regression: reusing _unpack_finalize_cuda across jax then direct-torch sessions."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("PyTorch CUDA not available")
+
+    env = make_env_for_evaluation(
+        max_num_objects=8,
+        dynamics_model=dynamics.InvertibleBicycleModel(normalize_actions=True),
+        sdc_paths_from_data=True,
+        observation_type=None,
+        termination_keys=("offroad", "overlap"),
+    )
+    sc_b = _stack_scenarios(
+        [_make_synthetic_scenario(seed=i, num_timesteps=25) for i in range(8)],
+        with_extra_dim=False,
+    )
+    act_np = np.full((8, 2), 0.05, dtype=np.float32)
+
+    # First compile & run _unpack_finalize_cuda via a JAX session at B=8.
+    sess_j = BatchedEvalSession(env, obs_mode="state_window", window_steps=6, framework="jax")
+    sess_j.reset(sc_b)
+    act_j = jnp.asarray(act_np)
+    for _ in range(5):
+        sess_j.step(act_j)
+    ep_j, st_j = sess_j.finalize()
+
+    # Then run a direct-CUDA PyTorch session at the exact same B=8 and finalize().
+    # Previously passing non-zero-offset PyTorch slice meta_i32[1] via DLPack triggered
+    # CUDA_ERROR_INVALID_VALUE on cuGraphExecMemcpyNodeSetParams.
+    sess_t = BatchedEvalSession(env, obs_mode="state_window", window_steps=6, framework="torch")
+    sess_t.reset(sc_b)
+    assert sess_t.using_direct_cuda is True
+    act_t = torch.as_tensor(act_np, device="cuda")
+    for _ in range(5):
+        sess_t.step(act_t)
+    ep_t, st_t = sess_t.finalize()
+
+    np.testing.assert_array_equal(np.asarray(st_t), np.asarray(st_j))
+    for k in ep_j:
+        np.testing.assert_array_equal(np.asarray(ep_t[k]), np.asarray(ep_j[k]))
+    sess_t.close()
+    sess_j.close()
+
+
+@pytest.mark.skipif(jax.default_backend() != "gpu", reason="CUDA GPU required")
+@pytest.mark.parametrize("obs_mode", ["vec", "state_window", "none"])
+def test_direct_torch_dynamic_batch_nondefault_stream_parity(obs_mode):
+    """Regression: direct-torch reset/step/all_done/finalize across dynamic B on non-default stream."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("PyTorch CUDA not available")
+
+    env = make_env_for_evaluation(
+        max_num_objects=8,
+        dynamics_model=dynamics.InvertibleBicycleModel(normalize_actions=True),
+        sdc_paths_from_data=True,
+        observation_type="vec" if obs_mode == "vec" else None,
+        observation_config=_OBS_CFG if obs_mode == "vec" else None,
+        termination_keys=("offroad", "overlap"),
+    )
+    sess_t = BatchedEvalSession(env, obs_mode=obs_mode, window_steps=6, framework="torch")
+    sess_j = BatchedEvalSession(env, obs_mode=obs_mode, window_steps=6, framework="jax")
+    rng = np.random.default_rng(77)
+    s_nd = torch.cuda.Stream()
+
+    for b_dim in (4, 1, 8, 2):
+        sc_b = _stack_scenarios(
+            [_make_synthetic_scenario(seed=100 + b_dim * 10 + i, num_timesteps=22) for i in range(b_dim)],
+            with_extra_dim=False,
+        )
+        with torch.cuda.stream(s_nd):
+            sb_t = sess_t.reset(sc_b)
+        sb_j = sess_j.reset(sc_b)
+        assert sess_t.using_direct_cuda is True
+        s_nd.synchronize()
+        np.testing.assert_array_equal(sb_t.done.cpu().numpy(), np.asarray(sb_j.done))
+        np.testing.assert_array_equal(sb_t.steps.cpu().numpy(), np.asarray(sb_j.steps))
+
+        # Step-0 finalize parity
+        ep0_t, st0_t = sess_t.finalize()
+        ep0_j, st0_j = sess_j.finalize()
+        np.testing.assert_array_equal(np.asarray(st0_t), np.asarray(st0_j))
+        for k in ep0_j:
+            np.testing.assert_array_equal(np.asarray(ep0_t[k]), np.asarray(ep0_j[k]))
+
+        for step_i in range(6):
+            act_np = rng.uniform(-0.2, 0.2, size=(b_dim, 2)).astype(np.float32)
+            with torch.cuda.stream(s_nd):
+                if step_i == 2:
+                    # Also verify passing a jax.Array action into direct-torch session.
+                    sb_t = sess_t.step(jnp.asarray(act_np))
+                else:
+                    sb_t = sess_t.step(torch.as_tensor(act_np, device="cuda"))
+            sb_j = sess_j.step(jnp.asarray(act_np))
+            # Calling all_done() outside s_nd (on default stream) must sync cleanly.
+            assert sess_t.all_done() == sess_j.all_done()
+            s_nd.synchronize()
+            np.testing.assert_array_equal(sb_t.done.cpu().numpy(), np.asarray(sb_j.done))
+            np.testing.assert_array_equal(sb_t.steps.cpu().numpy(), np.asarray(sb_j.steps))
+            if obs_mode == "vec":
+                np.testing.assert_array_equal(sb_t.obs.cpu().numpy(), np.asarray(sb_j.obs))
+            elif obs_mode == "state_window":
+                np.testing.assert_array_equal(
+                    sb_t.state_window.hist_vals.cpu().numpy(), np.asarray(sb_j.state_window.hist_vals),
+                )
+            if step_i == 2:
+                epm_t, stm_t = sess_t.finalize()
+                epm_j, stm_j = sess_j.finalize()
+                np.testing.assert_array_equal(np.asarray(stm_t), np.asarray(stm_j))
+                for k in epm_j:
+                    np.testing.assert_array_equal(np.asarray(epm_t[k]), np.asarray(epm_j[k]))
+
+        ep_t, st_t = sess_t.finalize()
+        ep_j, st_j = sess_j.finalize()
+        np.testing.assert_array_equal(np.asarray(st_t), np.asarray(st_j))
+        for k in ep_j:
+            np.testing.assert_array_equal(np.asarray(ep_t[k]), np.asarray(ep_j[k]))
+
+    sess_t.close()
+    sess_j.close()

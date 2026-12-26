@@ -15,9 +15,12 @@ evaluation (``eval_batch_size``), multi-device RL/IL training (``num_envs``,
 from __future__ import annotations
 
 import dataclasses
+import importlib.machinery
 import math
+import os
 import sys
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any, Literal
 
 from waymax.hardware import (
@@ -31,6 +34,7 @@ from waymax.hardware import (
     _validate_positive_int,
     clear_hardware_cache,
     detect_hardware,
+    estimate_scenario_host_bytes,
     is_auto,
     recommend_runtime_config,
 )
@@ -54,6 +58,13 @@ _EVAL_MAX_GPU_BATCH_SIZE_RULE = 512
 _EVAL_MAX_GPU_BATCH_SIZE = _EVAL_MAX_GPU_BATCH_SIZE_RULE
 _EVAL_MAX_CPU_AI_BATCH_SIZE = 4
 _EVAL_MAX_CPU_RULE_BATCH_SIZE = 8
+# Empirically calibrated on a 72-core WOMD v1.3.1 CPU sweep with vmax._cpu_eval_c:
+# external/rule bs=64 delivers 4,230 sc/s (9.2x faster than bs=4) with only
+# +125 MiB peak RSS (1,256 -> 1,380 MiB), while built-in JAX CPU AI policies
+# stay capped conservatively at <= 16 to avoid heavy CPU NN memory/cache pressure.
+_EVAL_MAX_CPU_NATIVE_AI_BATCH_SIZE = 16
+_EVAL_MAX_CPU_NATIVE_RULE_BATCH_SIZE = 64
+_EVAL_MAX_CPU_NATIVE_EXTERNAL_BATCH_SIZE = 64
 
 _TRAIN_GPU_BASE_OVERHEAD_BYTES = int(1.5 * GIB)
 _TRAIN_GPU_SAFETY_FRACTION = 0.60
@@ -118,6 +129,24 @@ def _object_memory_scale(max_num_objects: int) -> float:
     return min(1.5, max(0.75, (max(1, int(max_num_objects)) / 64.0) * 0.35 + 0.65))
 
 
+def _has_vmax_cpu_eval_accelerator(env: Mapping[str, str] | None = None) -> bool:
+    """Detects native ``vmax._cpu_eval_c`` without importing JAX or CUDA."""
+    environ = os.environ if env is None else env
+    disabled = environ.get("VMAX_DISABLE_CPU_KERNELS", "").strip().lower()
+    if disabled in ("1", "true", "yes", "on"):
+        return False
+    if "vmax._cpu_eval_c" in sys.modules:
+        return sys.modules["vmax._cpu_eval_c"] is not None
+    pkg_dir = Path(__file__).resolve().parent
+    try:
+        return any(
+            (pkg_dir / f"_cpu_eval_c{suffix}").is_file()
+            for suffix in importlib.machinery.EXTENSION_SUFFIXES
+        )
+    except OSError:
+        return False
+
+
 def _clamp_eval_batch_to_scenarios(
     batch_size: int,
     num_scenarios: int | None,
@@ -177,17 +206,30 @@ def _resolve_eval_batch_size(
         return _clamp_eval_batch_to_scenarios(rec.batch_size, num_scenarios, "gpu"), False
 
     eff_cores = max(1, math.floor(hw.effective_cores))
-    max_cpu_bs = _EVAL_MAX_CPU_AI_BATCH_SIZE if is_ai else _EVAL_MAX_CPU_RULE_BATCH_SIZE
-    core_bs = _floor_power_of_2(max(1, eff_cores // (4 if is_ai else 2)), 1, max_cpu_bs)
-    ram_rec = recommend_runtime_config(
-        hardware=hw,
-        backend="cpu",
-        distributed=False,
+    native_cpu = _has_vmax_cpu_eval_accelerator()
+    if native_cpu:
+        if is_external:
+            max_cpu_bs = _EVAL_MAX_CPU_NATIVE_EXTERNAL_BATCH_SIZE
+            core_bs = _floor_power_of_2(max(1, eff_cores), 1, max_cpu_bs)
+        elif norm_policy == "ai":
+            max_cpu_bs = _EVAL_MAX_CPU_NATIVE_AI_BATCH_SIZE
+            core_bs = _floor_power_of_2(max(1, eff_cores // 4), 1, max_cpu_bs)
+        else:
+            max_cpu_bs = _EVAL_MAX_CPU_NATIVE_RULE_BATCH_SIZE
+            core_bs = _floor_power_of_2(max(1, eff_cores), 1, max_cpu_bs)
+    else:
+        max_cpu_bs = _EVAL_MAX_CPU_AI_BATCH_SIZE if is_ai else _EVAL_MAX_CPU_RULE_BATCH_SIZE
+        core_bs = _floor_power_of_2(max(1, eff_cores // (4 if is_ai else 2)), 1, max_cpu_bs)
+    scenario_host_bytes = estimate_scenario_host_bytes(
         max_num_objects=max_num_objects,
         include_sdc_paths=include_sdc_paths,
-        max_cpu_batch_size=max_cpu_bs,
     )
-    return _clamp_eval_batch_to_scenarios(min(core_bs, ram_rec.batch_size), num_scenarios, "cpu"), False
+    host_budget = max(64 * MIB, int(hw.available_ram_bytes * 0.25))
+    # Reserve 8x scenario footprint per batch element (prefetch + C++ spatial grids
+    # + aligned slabs + user custom model headroom) so tight containers never OOM.
+    max_by_ram = max(1, host_budget // max(1, scenario_host_bytes * 8))
+    ram_bs = _floor_power_of_2(max_by_ram, 1, max_cpu_bs)
+    return _clamp_eval_batch_to_scenarios(min(core_bs, ram_bs), num_scenarios, "cpu"), False
 
 
 def _resolve_train_num_envs(
@@ -221,8 +263,15 @@ def _resolve_train_num_envs(
         )
         return min(_TRAIN_MAX_GPU_NUM_ENVS, max(1, rec.batch_dims[0])), False
 
+    # CPU training does not use waymaxFX's native C++ eval accelerator; disable
+    # its batch boost so standalone and linked modes produce identical num_envs.
+    train_hw = (
+        dataclasses.replace(hw, cpu_eval_accelerator_available=False)
+        if hasattr(hw, "cpu_eval_accelerator_available")
+        else hw
+    )
     ram_rec = recommend_runtime_config(
-        hardware=hw,
+        hardware=train_hw,
         backend="cpu",
         distributed=False,
         batch_dims=(AUTO, ep_per_epoch),

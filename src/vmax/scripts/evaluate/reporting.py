@@ -90,7 +90,7 @@ def write_generator_result(
         )
 
     # Format and write results.
-    key_width = max(len(key) for key in metrics_mean)
+    key_width = max((len(key) for key in metrics_mean), default=len("Metric"))
     value_width = 10
 
     with open(save_path + "/evaluation_results.txt", "w") as txtfile:
@@ -194,9 +194,7 @@ def _reduce_vectorized_metric(key, arr, mask, b_idx, last_idx, steps_int, batch_
         batch_cols[key] = arr[b_idx, last_idx]
         return
     if key in ("log_divergence", "sdc_off_route", "sdc_wrongway"):
-        batch_cols[key] = np.where(mask, arr, arr.dtype.type(0)).sum(axis=1, dtype=arr.dtype) / steps_int.astype(
-            arr.dtype,
-        )
+        batch_cols[key] = np.where(mask, arr, 0.0).sum(axis=1, dtype=np.float64) / steps_int.astype(np.float64)
         return
     if key in ("offroad", "overlap", "at_fault_collision", "run_red_light"):
         batch_cols[key] = np.where(mask, arr, -np.inf).max(axis=1).astype(arr.dtype)
@@ -211,10 +209,9 @@ def _reduce_vectorized_metric(key, arr, mask, b_idx, last_idx, steps_int, batch_
         return
     if key == "ttc":
         batch_cols["min_ttc"] = np.where(mask, arr, np.inf).min(axis=1).astype(arr.dtype)
-        batch_cols["average_ttc"] = np.where(mask, arr, arr.dtype.type(0)).sum(
-            axis=1,
-            dtype=arr.dtype,
-        ) / steps_int.astype(arr.dtype)
+        batch_cols["average_ttc"] = np.where(mask, arr, 0.0).sum(axis=1, dtype=np.float64) / steps_int.astype(
+            np.float64,
+        )
         batch_cols["ttc_within_bound"] = np.all(
             np.where(mask, (arr >= 0.95) & (arr <= np.inf), True),
             axis=1,
@@ -226,7 +223,7 @@ def _reduce_vectorized_metric(key, arr, mask, b_idx, last_idx, steps_int, batch_
         batch_cols["max_overspeed_km_per_h"] = 3.6 * max_ov.astype(np.float64)
         dur = dt * (steps_int - 1)
         safe_dur = np.where(dur == 0, 1.0, dur)
-        s_sum = np.where(mask, arr, 0.0).sum(axis=1)
+        s_sum = np.where(mask, arr, 0.0).sum(axis=1, dtype=np.float64)
         raw_score = 1.0 - (dt * s_sum) / (2.23 * safe_dur)
         batch_cols["nuplan_speed_compliance"] = np.where(
             dur == 0,
@@ -235,16 +232,13 @@ def _reduce_vectorized_metric(key, arr, mask, b_idx, last_idx, steps_int, batch_
         )
         return
     if key == "on_multiple_lanes":
-        batch_cols["distance_on_multiple_lanes"] = np.where(mask, arr, arr.dtype.type(0)).sum(
-            axis=1,
-            dtype=arr.dtype,
-        )
+        batch_cols["distance_on_multiple_lanes"] = np.where(mask, arr, 0.0).sum(axis=1, dtype=np.float64)
         t_spent = dt * np.sum(mask & (arr > 0), axis=1)
         batch_cols["time_on_multiple_lanes"] = t_spent
         batch_cols["multiple_lanes_score"] = 1.0 * (t_spent <= 3.4) + 0.5 * (t_spent > 3.0) * (t_spent <= 5.7)
         return
     if key == "driving_direction_compliance":
-        d_on = np.where(mask, arr, arr.dtype.type(0)).sum(axis=1, dtype=arr.dtype)
+        d_on = np.where(mask, arr, 0.0).sum(axis=1, dtype=np.float64)
         batch_cols["distance_into_oncoming_traffic"] = d_on
         batch_cols["nuplan_driving_direction_compliance"] = 1.0 * (d_on <= 2.0) + 0.5 * (d_on > 2.0) * (d_on <= 6.0)
 

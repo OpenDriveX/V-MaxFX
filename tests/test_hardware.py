@@ -216,7 +216,8 @@ def test_vmax_multi_gpu_cpu_only_and_cgroup_throttling():
     assert rec_cpu_ai.eval_batch_size == 2
     assert rec_cpu_ai.num_envs == 1
     assert rec_cpu_ai.num_workers == 4
-    assert rec_cpu_rule.eval_batch_size == 4
+    expected_rule_bs = 8 if vmax_hw._has_vmax_cpu_eval_accelerator() else 4
+    assert rec_cpu_rule.eval_batch_size == expected_rule_bs
 
     # Larger CPU host scales num_envs gently while staying capped <= 4.
     hw_cpu_32 = _make_hw(physical_cores=32, available_ram_gib=128.0, gpus=(), jax_gpu_available=False)
@@ -304,7 +305,8 @@ def test_evaluate_cli_auto_and_manual_override_precedence():
     assert args_8g.num_workers == 6
 
     args_cpu = eval_script.parse_eval_args(["--sdc_actor", "expert"], hardware=hw_cpu)
-    assert args_cpu.batch_size == 2
+    expected_cpu4_bs = 4 if vmax_hw._has_vmax_cpu_eval_accelerator() else 2
+    assert args_cpu.batch_size == expected_cpu4_bs
     assert args_cpu.num_workers == 2
 
     # Explicit manual overrides ALWAYS win.
@@ -878,3 +880,67 @@ def test_vmax_eval_zero_numerical_invariance_and_no_gpu_init():
     assert np.array_equal(np.asarray(steps_ref), np.asarray(steps_auto))
     for k in m_ref:
         np.testing.assert_array_equal(np.asarray(m_ref[k]), np.asarray(m_auto[k]))
+
+
+def test_vmax_native_cpu_eval_scaling_ram_caps_and_disable_env(monkeypatch):
+    """Native C++ CPU engine scales multi-core external/rule defaults safely up to 64."""
+    # 1. With native CPU engine disabled -> exact conservative legacy ceilings (ai/ext<=4, rule<=8).
+    monkeypatch.setenv("VMAX_DISABLE_CPU_KERNELS", "1")
+    assert vmax_hw._has_vmax_cpu_eval_accelerator() is False
+    hw_64 = _make_hw(physical_cores=64, available_ram_gib=128.0, gpus=(), jax_gpu_available=False)
+    assert vmax_hw.recommend_vmax_runtime_config(hardware=hw_64, policy_type="external").eval_batch_size == 4
+    assert vmax_hw.recommend_vmax_runtime_config(hardware=hw_64, policy_type="ai").eval_batch_size == 4
+    assert vmax_hw.recommend_vmax_runtime_config(hardware=hw_64, policy_type="expert").eval_batch_size == 8
+    hw_4 = _make_hw(physical_cores=4, available_ram_gib=16.0, gpus=(), jax_gpu_available=False)
+    assert vmax_hw.recommend_vmax_runtime_config(hardware=hw_4, policy_type="expert").eval_batch_size == 2
+
+    # 2. With native CPU engine enabled -> monotonic scaling matching worker thread count,
+    #    keeping heavy JAX CPU AI neural-network eval <= 16 and training num_envs <= 4.
+    monkeypatch.delenv("VMAX_DISABLE_CPU_KERNELS", raising=False)
+    monkeypatch.setattr(vmax_hw, "_has_vmax_cpu_eval_accelerator", lambda env=None: True)
+    for cores, exp_ext, exp_ai in (
+        (4, 4, 1),
+        (8, 8, 2),
+        (16, 16, 4),
+        (32, 32, 8),
+        (64, 64, 16),
+        (72, 64, 16),
+    ):
+        hw_c = _make_hw(physical_cores=cores, available_ram_gib=128.0, gpus=(), jax_gpu_available=False)
+        rec_ext = vmax_hw.recommend_vmax_runtime_config(hardware=hw_c, policy_type="external")
+        rec_rule = vmax_hw.recommend_vmax_runtime_config(hardware=hw_c, policy_type="expert")
+        rec_ai = vmax_hw.recommend_vmax_runtime_config(hardware=hw_c, policy_type="ai")
+        assert rec_ext.eval_batch_size == exp_ext, f"cores={cores}"
+        assert rec_rule.eval_batch_size == exp_ext, f"cores={cores}"
+        assert rec_ai.eval_batch_size == exp_ai, f"cores={cores}"
+        assert rec_ai.num_envs <= 4
+
+    # 3. Tight cgroup RAM strictly clamps native CPU batch_size to prevent OOM.
+    hw_tight = _make_hw(
+        physical_cores=64,
+        total_ram_gib=2.0,
+        available_ram_gib=1.5,
+        cgroup_memory_limit_gib=2.0,
+        gpus=(),
+        jax_gpu_available=False,
+    )
+    rec_tight = vmax_hw.recommend_vmax_runtime_config(hardware=hw_tight, policy_type="external")
+    assert rec_tight.eval_batch_size <= 16
+
+    # 4. Explicit manual override always wins.
+    rec_man = vmax_hw.recommend_vmax_runtime_config(
+        hardware=hw_64, policy_type="external", eval_batch_size=9,
+    )
+    assert rec_man.eval_batch_size == 9
+    assert "eval_batch_size" in rec_man.overrides
+
+    # 5. Linked-mode waymaxFX cpu_eval_accelerator_available must NOT alter CPU training num_envs.
+    hw_8 = _make_hw(physical_cores=8, available_ram_gib=16.0, gpus=(), jax_gpu_available=False)
+    rec_train_off = vmax_hw.recommend_vmax_runtime_config(hardware=hw_8, workload="train")
+    if hasattr(hw_8, "cpu_eval_accelerator_available"):
+        import dataclasses
+
+        hw_8_linked = dataclasses.replace(hw_8, cpu_eval_accelerator_available=True)
+        rec_train_on = vmax_hw.recommend_vmax_runtime_config(hardware=hw_8_linked, workload="train")
+        assert rec_train_on.num_envs == rec_train_off.num_envs == 1
+

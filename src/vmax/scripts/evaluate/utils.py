@@ -27,7 +27,7 @@ from vmax.agents import pipeline
 from vmax.agents.pipeline import inference as _inference
 from vmax.agents.rule_based import idm as _idm
 from vmax.agents.rule_based import pdm as _pdm
-from vmax.scripts.evaluate import _cuda_episode
+from vmax.scripts.evaluate import _cpu_episode, _cuda_episode
 from vmax.scripts.evaluate.reporting import (
     _check_episode_success,
     _process_metric,
@@ -622,6 +622,9 @@ def run_scenarios_batched(scenarios, rng_keys: jax.Array, env, step_fn: partial)
     cuda_exp_res = _cuda_episode.try_run_expert_or_constant_cuda(sc, env, step_fn)
     if cuda_exp_res is not None:
         return cuda_exp_res
+    cpu_exp_res = _cpu_episode.try_run_expert_or_constant_cpu(sc, env, step_fn)
+    if cpu_exp_res is not None:
+        return cpu_exp_res
     if step_fn.func is _inference.policy_step:
         bound_args = _bind_step_partial(step_fn)
         if bound_args is not None and bound_args.get("policy_fn") is not None:

@@ -1207,21 +1207,29 @@ ffi::Error VmaxAll14MetricsAlgoImpl(
     ffi::ResultBuffer<ffi::F32> out_max_rg_sq,
     int32_t use_rg_prior, int32_t need_comfort_reward, int32_t need_prev_prog) {
   auto sd = sim_x.dimensions();
+  auto rgd = rg_x.dimensions();
+  auto spd = sp_x.dimensions();
+  auto tld = tl_state.dimensions();
+  if (sd.size() < 2 || rgd.size() < 1 || spd.size() < 2 || tld.size() < 2) {
+    return ffi::Error::InvalidArgument("vmax_all14_metrics_algo_cuda: invalid tensor ranks");
+  }
   const int32_t T = static_cast<int32_t>(sd[sd.size() - 1]);
   const int32_t N = static_cast<int32_t>(sd[sd.size() - 2]);
-  const int32_t B = (N > 0 && T > 0) ? static_cast<int32_t>(sim_x.element_count() / (static_cast<int64_t>(N) * T)) : 0;
-  const int32_t P = static_cast<int32_t>(rg_x.dimensions().back());
-  auto spd = sp_x.dimensions();
+  int64_t B64 = 1;
+  for (size_t i = 0; i + 2 < sd.size(); ++i) {
+    B64 *= sd[i];
+  }
+  const int32_t B = static_cast<int32_t>(B64);
+  const int32_t P = static_cast<int32_t>(rgd[rgd.size() - 1]);
   const int32_t L_pts = static_cast<int32_t>(spd[spd.size() - 1]);
   const int32_t M_paths = static_cast<int32_t>(spd[spd.size() - 2]);
-  auto tld = tl_state.dimensions();
   const int32_t N_tl = static_cast<int32_t>(tld[tld.size() - 2]);
   const int32_t ts_is_scalar = (timestep.element_count() == 1) ? 1 : 0;
-  if (B == 0) {
-    return ffi::Error::Success();
-  }
   if (N == 0 || T < 11 || T > 128 || P == 0 || M_paths == 0 || M_paths > 128 || L_pts == 0 || N_tl == 0) {
     return ffi::Error::InvalidArgument("vmax_all14_metrics_algo_cuda: invalid or unsupported tensor dimensions");
+  }
+  if (B == 0) {
+    return ffi::Error::Success();
   }
   if (P <= 4096) {
     vmax_all14_metrics_algo_kernel<2><<<B, 256, 0, stream>>>(
@@ -1536,11 +1544,15 @@ ffi::Error VmaxRgTopkSortedImpl(
   auto dims = rg_x.dimensions();
   if (dims.size() < 1) return ffi::Error::InvalidArgument("rg_x must have >= 1 dim");
   const int32_t P = static_cast<int32_t>(dims[dims.size() - 1]);
-  const int32_t B = (P > 0) ? static_cast<int32_t>(rg_x.element_count() / P) : 0;
-  if (B == 0) return ffi::Error::Success();
-  if (k <= 0 || k > P || (return_kplus1 && k >= P)) {
+  int64_t B64 = 1;
+  for (size_t i = 0; i + 1 < dims.size(); ++i) {
+    B64 *= dims[i];
+  }
+  const int32_t B = static_cast<int32_t>(B64);
+  if (P <= 0 || k <= 0 || k > P || (return_kplus1 && k >= P)) {
     return ffi::Error::InvalidArgument("invalid topk k vs P");
   }
+  if (B == 0) return ffi::Error::Success();
   vmax_rg_topk_sorted_kernel<<<B, 256, 0, stream>>>(
       rg_x.typed_data(), rg_y.typed_data(), rg_z.typed_data(),
       reinterpret_cast<const uint8_t*>(rg_valid.typed_data()),
