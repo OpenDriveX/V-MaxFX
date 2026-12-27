@@ -20,6 +20,7 @@ import copy
 import dataclasses
 import importlib
 import importlib.util
+import inspect
 import logging
 import math
 import os
@@ -35,6 +36,7 @@ from unittest import mock
 import jax
 import jax.numpy as jnp
 import numpy as np
+import optax
 import pytest
 import yaml
 from flax.traverse_util import flatten_dict
@@ -57,6 +59,7 @@ from vmax.agents.learning.imitation.bc.bc_factory import BCNetworkParams
 from vmax.agents.learning.reinforcement import sac
 from vmax.agents.learning.reinforcement.ppo.ppo_factory import PPONetworkParams
 from vmax.agents.learning.reinforcement.sac.sac_factory import SACNetworkParams
+from vmax.agents.networks import gradient as vmax_grad
 from vmax.agents.pipeline import inference as vmax_inf
 from vmax.scripts.evaluate import _cpu_episode as cpu_ep
 from vmax.scripts.evaluate import _cuda_episode as cuda_ep
@@ -3356,3 +3359,70 @@ def test_bug_135_math_exact_fp64_ode_lower_error_than_fp32_jax(
     ffi_err_jax = float(ep_ffi_jax["log_divergence"][0, 79])
     assert ffi_err_cpu < 1e-5
     assert ffi_err_cpu < ffi_err_jax, f"vmax_expert_episode_cpu err ({ffi_err_cpu}) >= FP32 JAX err ({ffi_err_jax})"
+
+
+# ===========================================================================
+# Gate 2 Regression Tests
+# ===========================================================================
+
+
+@pytest.mark.parametrize("param_dtype", [jnp.float32, jnp.bfloat16])
+def test_gate2_flat_adam_bf16_grads_finite_and_matches_optax(param_dtype):
+    """flat_adam_step & FlatAdamOptimizer.update remain finite and match optax.adam on bfloat16 gradients."""
+    params = {"w": jnp.array([1.0, -2.0, 0.5], dtype=param_dtype)}
+    grads = {"w": jnp.array([0.1, -0.2, 0.05], dtype=jnp.bfloat16)}
+
+    opt_flat = vmax_grad.flat_adam(1e-3)
+    opt_ref = optax.adam(1e-3)
+    st_flat = opt_flat.init(params)
+    st_ref = opt_ref.init(params)
+
+    u_flat, st_flat_next = opt_flat.update(grads, st_flat, params)
+    u_ref, _ = opt_ref.update(grads, st_ref, params)
+    assert np.all(np.isfinite(np.asarray(u_flat["w"], dtype=np.float32)))
+    assert np.all(np.isfinite(np.asarray(st_flat_next.mu, dtype=np.float32)))
+    assert np.all(np.isfinite(np.asarray(st_flat_next.nu, dtype=np.float32)))
+    tol = 1e-4 if param_dtype == jnp.float32 else 2e-3
+    np.testing.assert_allclose(
+        np.asarray(u_flat["w"], dtype=np.float32),
+        np.asarray(u_ref["w"], dtype=np.float32),
+        atol=tol,
+        rtol=1e-2,
+    )
+
+    new_fp, st_step_next = vmax_grad.flat_adam_step(params["w"], grads["w"], st_flat, 1e-3)
+    expected_fp = params["w"] + u_ref["w"].astype(param_dtype)
+    assert np.all(np.isfinite(np.asarray(new_fp, dtype=np.float32)))
+    assert np.all(np.isfinite(np.asarray(st_step_next.mu, dtype=np.float32)))
+    assert np.all(np.isfinite(np.asarray(st_step_next.nu, dtype=np.float32)))
+    np.testing.assert_allclose(
+        np.asarray(new_fp, dtype=np.float32),
+        np.asarray(expected_fp, dtype=np.float32),
+        atol=tol,
+        rtol=1e-2,
+    )
+
+
+def test_gate2_ffi_wrappers_have_no_var_positional_args():
+    """vmax._cpu_kernels.expert_episode_cpu and vmax._cuda_kernels FFI wrappers expose explicit signatures."""
+    cpu_params = inspect.signature(_cpuk.expert_episode_cpu).parameters.values()
+    assert not any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in cpu_params)
+
+    cuda_wrappers = (
+        _ck.fused_rg_scan_cuda,
+        _ck.all14_metrics_algo_cuda,
+        _ck.rg_topk_sorted_cuda,
+        _ck.rg_grid_build_cuda,
+        _ck.expert_episode_cuda,
+        _ck.ai_init_cuda,
+        _ck.ai_step_cuda,
+        _ck.all14_metrics_grid_cuda,
+        _ck.vec_obs_grid_cuda,
+        _ck.ext_init_cuda,
+        _ck.ext_step_cuda,
+    )
+    for fn in cuda_wrappers:
+        params = inspect.signature(fn).parameters.values()
+        assert not any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params), (
+            f"{fn.__name__} must not use *args"
+        )
