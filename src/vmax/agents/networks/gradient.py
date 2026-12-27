@@ -54,19 +54,29 @@ def _flat_adam_update(
     b1: float,
     b2: float,
     eps: float,
+    *,
+    acc_dtype: Any = None,
 ) -> tuple[jax.Array, FlatAdamState]:
-    dtype = flat_g.dtype
+    dtype = jnp.result_type(opt_state.mu.dtype, flat_g.dtype, jnp.float32) if acc_dtype is None else acc_dtype
+    g = flat_g.astype(dtype)
     one = jnp.asarray(1.0, dtype=dtype)
-    b1_a, b2_a, eps_a = jnp.asarray(b1, dtype=dtype), jnp.asarray(b2, dtype=dtype), jnp.asarray(eps, dtype=dtype)
-    lr_a = jnp.asarray(learning_rate(opt_state.count) if callable(learning_rate) else learning_rate, dtype=dtype)
+    b1_a = jnp.asarray(b1, dtype=dtype)
+    b2_a = jnp.asarray(b2, dtype=dtype)
+    eps_a = jnp.asarray(eps, dtype=dtype)
+    step_lr = learning_rate(opt_state.count) if callable(learning_rate) else learning_rate
+    lr_a = jnp.asarray(step_lr, dtype=dtype)
     max_i32 = jnp.int32(jnp.iinfo(jnp.int32).max)
     count = jnp.where(opt_state.count < max_i32, opt_state.count + jnp.int32(1), opt_state.count)
-    mu = b1_a * opt_state.mu + (one - b1_a) * flat_g
-    nu = b2_a * opt_state.nu + (one - b2_a) * (flat_g * flat_g)
+    mu = b1_a * opt_state.mu.astype(dtype) + (one - b1_a) * g
+    nu = b2_a * opt_state.nu.astype(dtype) + (one - b2_a) * (g * g)
     m_hat = mu / (one - b1_a**count)
     v_hat = nu / (one - b2_a**count)
     updates = (-lr_a) * (m_hat / (jnp.sqrt(v_hat) + eps_a))
-    return updates, FlatAdamState(count=count, mu=mu, nu=nu)
+    return updates, FlatAdamState(
+        count=count,
+        mu=mu.astype(opt_state.mu.dtype),
+        nu=nu.astype(opt_state.nu.dtype),
+    )
 
 
 def flat_adam_step(
@@ -82,7 +92,16 @@ def flat_adam_step(
     tau: float | None = None,
 ):
     """Fused single-kernel Adam update + parameter apply (+ optional target EMA)."""
-    updates, new_state = _flat_adam_update(flat_grads, opt_state, learning_rate, b1, b2, eps)
+    acc_dtype = jnp.result_type(flat_params.dtype, opt_state.mu.dtype, jnp.float32)
+    updates, new_state = _flat_adam_update(
+        flat_grads,
+        opt_state,
+        learning_rate,
+        b1,
+        b2,
+        eps,
+        acc_dtype=acc_dtype,
+    )
     new_params = flat_params + updates.astype(flat_params.dtype)
     if target_flat_params is not None and tau is not None:
         dtype = flat_params.dtype
@@ -120,8 +139,16 @@ class FlatAdamOptimizer:
             return fallback.update(updates, state, params)
         del params
         flat_g, unravel = flatten_util.ravel_pytree(updates)
-        flat_step, new_state = _flat_adam_update(flat_g, state, self.learning_rate, self.b1, self.b2, self.eps)
-        return unravel(flat_step), new_state
+        flat_step, new_state = _flat_adam_update(
+            flat_g,
+            state,
+            self.learning_rate,
+            self.b1,
+            self.b2,
+            self.eps,
+        )
+        out_dtype = jnp.result_type(state.mu.dtype, flat_g.dtype)
+        return unravel(flat_step.astype(out_dtype)), new_state
 
 
 def flat_adam(
