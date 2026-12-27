@@ -64,8 +64,15 @@ def compile_data_parallel(
     n_dev = jax.local_device_count() if num_devices is None else num_devices
     if n_dev == 1 and jax.process_count() == 1:
 
+        def _squeeze_single(x):
+            if hasattr(x, "shape") and (len(x.shape) < 1 or x.shape[0] != 1):
+                raise ValueError(
+                    f"Single-device compile_data_parallel expects leading axis size 1, got shape {x.shape}",
+                )
+            return x[0]
+
         def _single_device_wrapper(*args):
-            squeezed = jax.tree.map(lambda x: x[0], args)
+            squeezed = jax.tree.map(_squeeze_single, args)
             with _bypass_collective_axis(axis_name):
                 out = fun(*squeezed)
             return jax.tree.map(lambda x: jnp.expand_dims(x, axis=0), out)
@@ -133,18 +140,22 @@ def synchronize_hosts() -> None:
     assert x[0] == jax.device_count()
 
 
-def _fingerprint(x: Any) -> float:
-    """Compute a fingerprint by summing the values in a pytree.
+def _fingerprint(x: Any) -> jax.Array:
+    """Compute a multi-moment order-sensitive fingerprint over a pytree.
 
-    Args:
-        x: A pytree of arrays.
-
-    Returns:
-        The computed fingerprint as a float.
-
+    Combining sum, sum-of-squares, and position/leaf-weighted sum prevents
+    cancellation collisions such as ``[1, -1]`` vs ``[0, 0]`` or permutations.
     """
-    sums = jax.tree.map(jnp.sum, x)
-    return jax.tree.reduce(lambda x, y: x + y, sums)
+    leaves = jax.tree.leaves(x)
+    if not leaves:
+        return jnp.zeros((3,), dtype=jnp.float32)
+    acc = jnp.zeros((3,), dtype=jnp.float32)
+    for leaf_idx, leaf in enumerate(leaves):
+        flat = jnp.ravel(jnp.asarray(leaf, dtype=jnp.float32))
+        idx_w = (jnp.arange(flat.size, dtype=jnp.float32) + 1.0) * (1.0 + 0.13 * leaf_idx)
+        leaf_fp = jnp.stack([jnp.sum(flat), jnp.sum(flat * flat), jnp.sum(flat * idx_w)])
+        acc = acc + leaf_fp
+    return acc
 
 
 def is_replicated(x: Any, axis_name: str) -> jax.Array:
@@ -161,7 +172,7 @@ def is_replicated(x: Any, axis_name: str) -> jax.Array:
 
     """
     fp = _fingerprint(x)
-    return jax.lax.pmin(fp, axis_name=axis_name) == jax.lax.pmax(fp, axis_name=axis_name)
+    return jnp.all(jax.lax.pmin(fp, axis_name=axis_name) == jax.lax.pmax(fp, axis_name=axis_name))
 
 
 def assert_is_replicated(x: Any, debug: Any = None):

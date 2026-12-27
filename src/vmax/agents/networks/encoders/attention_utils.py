@@ -39,7 +39,8 @@ class FeedForward(nn.Module):
 
         x = nn.Dense(features * self.mult, dtype=compute_dtype, param_dtype=jnp.float32)(x)
         x = nn.gelu(x)
-        x = nn.Dropout(self.dropout)(x, deterministic=deterministic)
+        use_deterministic = deterministic or (self.dropout <= 0.0) or (not self.has_rng("dropout"))
+        x = nn.Dropout(self.dropout)(x, deterministic=use_deterministic)
         x = nn.Dense(features, dtype=compute_dtype, param_dtype=jnp.float32)(x)
 
         return x
@@ -144,16 +145,24 @@ class AttentionLayer(nn.Module):
         if mask_k is not None:
             big_neg = jnp.finfo(jnp.float32).min
             sim = jnp.where(mask_k[:, None, None, :], sim, big_neg)
-        if mask_q is not None:
+        if mask_q is not None and not _mode.is_math_exact():
             big_neg = jnp.finfo(jnp.float32).min
             sim = jnp.where(mask_q[:, None, :, None], sim, big_neg)
 
         attn = nn.softmax(sim, axis=-1).astype(compute_dtype)
+        # In math_exact, zero weights for masked keys (when an entire row was masked)
+        # and masked queries so masked queries cannot uniformly attend over invalid keys.
+        if _mode.is_math_exact():
+            if mask_k is not None:
+                attn = jnp.where(mask_k[:, None, None, :], attn, jnp.asarray(0.0, compute_dtype))
+            if mask_q is not None:
+                attn = jnp.where(mask_q[:, None, :, None], attn, jnp.asarray(0.0, compute_dtype))
         out = jnp.einsum("b h i j, b j h d -> b i h d", attn, v)
         out = out.reshape(out.shape[0], out.shape[1], h * self.head_features)
 
         out = nn.Dense(x.shape[-1], dtype=compute_dtype, param_dtype=jnp.float32)(out)
-        out = nn.Dropout(self.dropout)(out, deterministic=deterministic)
+        use_deterministic = deterministic or (self.dropout <= 0.0) or (not self.has_rng("dropout"))
+        out = nn.Dropout(self.dropout)(out, deterministic=use_deterministic)
 
         return out
 
@@ -230,6 +239,7 @@ class LocalAttentionLayer(nn.Module):
         out = out.reshape(bs, nq, h * self.head_features)  # [B,Nq,d]
 
         out = nn.Dense(x.shape[-1], dtype=compute_dtype, param_dtype=jnp.float32)(out)
-        out = nn.Dropout(self.dropout)(out, deterministic=deterministic)
+        use_deterministic = deterministic or (self.dropout <= 0.0) or (not self.has_rng("dropout"))
+        out = nn.Dropout(self.dropout)(out, deterministic=use_deterministic)
 
         return out

@@ -52,7 +52,10 @@ def _is_lane_center(roadgraph: datatypes.RoadgraphPoints) -> jax.Array:
         Boolean mask for lane center points.
 
     """
-    return roadgraph.types == datatypes.MapElementIds.LANE_SURFACE_STREET
+    return jnp.logical_or(
+        roadgraph.types == datatypes.MapElementIds.LANE_SURFACE_STREET,
+        roadgraph.types == datatypes.MapElementIds.LANE_FREEWAY,
+    )
 
 
 def get_sdc_lane(
@@ -77,10 +80,11 @@ def get_sdc_lane(
     roadgraph_ids = roadgraph.ids
     roadgraph_dir = roadgraph.dir_xy
     roadgraph_yaw = jnp.arctan2(roadgraph_dir[:, 1], roadgraph_dir[:, 0])
-    roadgraph_yaw = jnp.roll(roadgraph_yaw, -1)
+    # Wrap angular difference to [-pi, pi] so headings across +-pi match cleanly.
+    yaw_diff = jnp.arctan2(jnp.sin(roadgraph_yaw - sdc_yaw), jnp.cos(roadgraph_yaw - sdc_yaw))
 
     # Mask lane that are in the same direction as the sdc
-    mask_lane = jnp.logical_and(mask_lane, jnp.abs(roadgraph_yaw - sdc_yaw) < 0.1)
+    mask_lane = jnp.logical_and(mask_lane, jnp.abs(yaw_diff) < 0.1)
 
     centerlane_xy = jnp.where(mask_lane[:, None], roadgraph_xy, jnp.inf)
     centerlane_dist = jnp.linalg.vector_norm(centerlane_xy - sdc_xy, axis=-1)
@@ -131,28 +135,41 @@ def get_next_lane(
     # Mask roadgraph points that are not the same lane
     lanes_xy = jnp.where(roadgraph.ids[:, None] != previous_lane_id, lanes_xy, jnp.inf)
 
-    # Mask roadgraph points that are not in the same direction
-    mask = jnp.sum(roadgraph.dir_xy, axis=-1) != 0
+    # Mask roadgraph points that have a nonzero direction vector
+    mask = jnp.linalg.vector_norm(roadgraph.dir_xy, axis=-1) > 0
     masked_xy = jnp.where(mask[:, None], lanes_xy, jnp.inf)
 
     # Get the index of the lane center points that are the same as the lane center
     dist = jnp.round(jnp.linalg.vector_norm(masked_xy - previous_lane_point, axis=-1), decimals=4)
     all_idx = jnp.argwhere(dist == 0, size=3, fill_value=-1)[:, 0]
 
-    # Add an offset of 4 to get the next point
+    # Add an offset of 4 to get the next point without wrapping negative indices
+    num_pts = roadgraph.ids.shape[0]
     next_point_idx = jnp.where(all_idx == -1, -1, all_idx + 4)
-    next_point_idx = jnp.where(next_point_idx >= roadgraph.ids.shape[0], -1, next_point_idx)
+    next_point_idx = jnp.where(next_point_idx >= num_pts, -1, next_point_idx)
 
     # Get the closest point to the sdc trajectory in the next lane
-    dist_sdc_traj = jnp.linalg.vector_norm(masked_xy[next_point_idx] - sdc_trajectory[-1], axis=-1)
-    closest_idx_sdc_traj = all_idx[jnp.argmin(dist_sdc_traj)]
-    closest_id_sdc_traj = roadgraph.ids[closest_idx_sdc_traj]
+    safe_next_idx = jnp.clip(next_point_idx, 0, num_pts - 1)
+    raw_dist = jnp.linalg.vector_norm(masked_xy[safe_next_idx] - sdc_trajectory[-1], axis=-1)
+    dist_sdc_traj = jnp.where(next_point_idx >= 0, raw_dist, jnp.inf)
+    has_match = jnp.any(all_idx >= 0)
+    best_slot = jnp.argmin(dist_sdc_traj)
+    closest_idx_sdc_traj = jnp.where(has_match, all_idx[best_slot], jnp.int32(-1))
+    valid_match = closest_idx_sdc_traj >= 0
+    safe_closest = jnp.clip(closest_idx_sdc_traj, 0, num_pts - 1)
+    closest_id_sdc_traj = jnp.where(valid_match, roadgraph.ids[safe_closest], jnp.int32(-1))
 
     lane_id = jnp.where(closest_id_sdc_traj == -1, -2, closest_id_sdc_traj)
-    lane_size = jnp.sum(lane_id == roadgraph.ids) - 1
-    lane_point = roadgraph.xy[closest_idx_sdc_traj + lane_size]
+    lane_size = jnp.maximum(jnp.sum(lane_id == roadgraph.ids) - 1, 0)
+    end_idx = jnp.clip(safe_closest + lane_size, 0, num_pts - 1)
+    lane_point = jnp.where(valid_match, roadgraph.xy[end_idx], previous_lane_point)
+    idx_range = jnp.where(
+        valid_match,
+        jnp.array([closest_idx_sdc_traj, end_idx], dtype=jnp.int32),
+        jnp.array([0, -1], dtype=jnp.int32),
+    )
 
-    return masked_xy, lane_id, lane_point, jnp.array([closest_idx_sdc_traj, closest_idx_sdc_traj + lane_size])
+    return masked_xy, lane_id, lane_point, idx_range
 
 
 def get_path_target_lane_ids(simulator_state: datatypes.SimulatorState) -> jax.Array:
@@ -185,7 +202,7 @@ def get_path_target_lane_ids(simulator_state: datatypes.SimulatorState) -> jax.A
         return (lanes_xy, next_id, next_point), tuple_idx
 
     # Mask roadgraph points that are not lane center
-    lanes_xy = jnp.where(roadgraph.types[:, None] == datatypes.MapElementIds.LANE_SURFACE_STREET, roadgraph.xy, jnp.inf)
+    lanes_xy = jnp.where(_is_lane_center(roadgraph)[:, None], roadgraph.xy, jnp.inf)
 
     _id, next_point, _tuple_idx = get_sdc_lane(roadgraph, sdc_xy, sdc_yaw)
 
@@ -212,14 +229,19 @@ def build_path_target(simulator_state: datatypes.SimulatorState) -> tuple[jax.Ar
 
         def test_fn(i, val):
             j, x, y, ids, valids = val
-            x = x.at[j].set(simulator_state.roadgraph_points.x[i])
-            y = y.at[j].set(simulator_state.roadgraph_points.y[i])
-            ids = ids.at[j].set(simulator_state.roadgraph_points.ids[i])
-            valids = valids.at[j].set(simulator_state.roadgraph_points.valid[i])
+            in_cap = j < 300
+            safe_j = jnp.minimum(j, 299)
+            x = jnp.where(in_cap, x.at[safe_j].set(simulator_state.roadgraph_points.x[i]), x)
+            y = jnp.where(in_cap, y.at[safe_j].set(simulator_state.roadgraph_points.y[i]), y)
+            ids = jnp.where(in_cap, ids.at[safe_j].set(simulator_state.roadgraph_points.ids[i]), ids)
+            valids = jnp.where(in_cap, valids.at[safe_j].set(simulator_state.roadgraph_points.valid[i]), valids)
 
-            return j + 1, x, y, ids, valids
+            return jnp.where(in_cap, j + 1, j), x, y, ids, valids
 
-        updated = jax.lax.fori_loop(start, end, test_fn, carry)
+        valid_span = (start >= 0) & (end >= start)
+        loop_start = jnp.where(valid_span, start, 0)
+        loop_end = jnp.where(valid_span, end + 1, 0)
+        updated = jax.lax.fori_loop(loop_start, loop_end, test_fn, carry)
 
         return updated, None
 
@@ -257,10 +279,12 @@ def add_sdc_path_to_simulator_state(state: datatypes.SimulatorState) -> datatype
     ids = ids[None, :].astype(jnp.int32)
     # (1, 300)
     valid = valids[None, :].astype(jnp.bool_)
-    # (299)
-    arc_length = jnp.cumsum(jnp.linalg.vector_norm(path_target[1:] - path_target[:-1], axis=1))
+    # (299): mask arc-length steps on padded tail so invalid zeros don't add jump distances.
+    step_valid = valid[0, 1:] & valid[0, :-1]
+    step_dists = jnp.where(step_valid, jnp.linalg.vector_norm(path_target[1:] - path_target[:-1], axis=1), 0.0)
+    arc_length = jnp.cumsum(step_dists)
     # (1, 300)
-    arc_length = jnp.concatenate([jnp.array([0]), arc_length])[None, :]
+    arc_length = jnp.concatenate([jnp.array([0.0], dtype=arc_length.dtype), arc_length])[None, :]
     # (1, 1)
     on_route = jnp.ones((1, 1)).astype(jnp.bool_)
 

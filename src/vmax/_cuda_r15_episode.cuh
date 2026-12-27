@@ -104,39 +104,80 @@ __device__ __forceinline__ int32_t classify_rg_cell(
   return kCellOverflow;
 }
 
+__device__ __forceinline__ int32_t safe_floor_clamp_grid(float q, float o) {
+  const float f = floorf((q - o) * kGridInvCellSize);
+  if (!(f >= 0.0f)) return 0;
+  if (f >= static_cast<float>(kGridG - 1)) return kGridG - 1;
+  return static_cast<int32_t>(f);
+}
+
+__device__ __forceinline__ bool non_sdc_valid_at(
+    const uint8_t* __restrict__ log_v, int64_t obj_base, int32_t t0, int32_t t, int32_t allow_injection) {
+  if (allow_injection || t <= t0) return log_v[obj_base + t] != 0;
+  for (int32_t tau = t0; tau <= t; ++tau) {
+    if (!log_v[obj_base + tau]) return false;
+  }
+  return true;
+}
+
 __device__ __forceinline__ float box_cell_min_sq_2d(
     float qx_min, float qx_max, float qy_min, float qy_max,
     float ox, float oy, int32_t gx, int32_t gy) {
-  const float x_lo = ox + static_cast<float>(gx) * kGridCellSize;
+  const float rx_min = qx_min - ox;
+  const float rx_max = qx_max - ox;
+  const float ry_min = qy_min - oy;
+  const float ry_max = qy_max - oy;
+  if (!isfinite(rx_min) || !isfinite(rx_max) || !isfinite(ry_min) || !isfinite(ry_max)) return 0.0f;
+  const float x_lo = static_cast<float>(gx) * kGridCellSize;
   const float x_hi = x_lo + kGridCellSize;
-  const float y_lo = oy + static_cast<float>(gy) * kGridCellSize;
+  const float y_lo = static_cast<float>(gy) * kGridCellSize;
   const float y_hi = y_lo + kGridCellSize;
-  const float dx = (qx_max < x_lo) ? (x_lo - qx_max) : ((qx_min > x_hi) ? (qx_min - x_hi) : 0.0f);
-  const float dy = (qy_max < y_lo) ? (y_lo - qy_max) : ((qy_min > y_hi) ? (qy_min - y_hi) : 0.0f);
-  return dx * dx + dy * dy;
+  const float mx = 1e-4f + 1e-6f * fmaxf(fabsf(rx_min), fabsf(rx_max));
+  const float my = 1e-4f + 1e-6f * fmaxf(fabsf(ry_min), fabsf(ry_max));
+  const float dx_raw = (rx_max < x_lo) ? (x_lo - rx_max) : ((rx_min > x_hi) ? (rx_min - x_hi) : 0.0f);
+  const float dy_raw = (ry_max < y_lo) ? (y_lo - ry_max) : ((ry_min > y_hi) ? (ry_min - y_hi) : 0.0f);
+  const float dx = fmaxf(0.0f, dx_raw - mx);
+  const float dy = fmaxf(0.0f, dy_raw - my);
+  return (dx * dx + dy * dy) * 0.9995f;
 }
 
 __device__ __forceinline__ float box_ring_lb_sq_2d(
     float qx_min, float qx_max, float qy_min, float qy_max,
     float ox, float oy, int32_t gcx, int32_t gcy, int32_t r_next) {
+  const float rx_min = qx_min - ox;
+  const float rx_max = qx_max - ox;
+  const float ry_min = qy_min - oy;
+  const float ry_max = qy_max - oy;
+  if (!isfinite(rx_min) || !isfinite(rx_max) || !isfinite(ry_min) || !isfinite(ry_max)) return 0.0f;
   const int32_t lo_x = max(0, gcx - (r_next - 1));
   const int32_t hi_x = min(kGridG, gcx + r_next);
   const int32_t lo_y = max(0, gcy - (r_next - 1));
   const int32_t hi_y = min(kGridG, gcy + r_next);
-  const float bx_lo = ox + static_cast<float>(lo_x) * kGridCellSize;
-  const float bx_hi = ox + static_cast<float>(hi_x) * kGridCellSize;
-  const float by_lo = oy + static_cast<float>(lo_y) * kGridCellSize;
-  const float by_hi = oy + static_cast<float>(hi_y) * kGridCellSize;
-  const float d = fminf(fminf(qx_min - bx_lo, bx_hi - qx_max), fminf(qy_min - by_lo, by_hi - qy_max));
+  const float bx_lo = static_cast<float>(lo_x) * kGridCellSize;
+  const float bx_hi = static_cast<float>(hi_x) * kGridCellSize;
+  const float by_lo = static_cast<float>(lo_y) * kGridCellSize;
+  const float by_hi = static_cast<float>(hi_y) * kGridCellSize;
+  const float mx = 1e-4f + 1e-6f * fmaxf(fabsf(rx_min), fabsf(rx_max));
+  const float my = 1e-4f + 1e-6f * fmaxf(fabsf(ry_min), fabsf(ry_max));
+  const float dx = fminf(rx_min - bx_lo, bx_hi - rx_max) - mx;
+  const float dy = fminf(ry_min - by_lo, by_hi - ry_max) - my;
+  const float d = fminf(dx, dy);
   if (!(d > 0.0f)) return 0.0f;
   return d * d * 0.9995f;
 }
 
 __device__ __forceinline__ float box_overflow_lb_sq_2d(
     float qx_min, float qx_max, float qy_min, float qy_max, float ox, float oy) {
-  const float d = fminf(
-      fminf(qx_min - ox, (ox + kGridFullSpan) - qx_max),
-      fminf(qy_min - oy, (oy + kGridFullSpan) - qy_max));
+  const float rx_min = qx_min - ox;
+  const float rx_max = qx_max - ox;
+  const float ry_min = qy_min - oy;
+  const float ry_max = qy_max - oy;
+  if (!isfinite(rx_min) || !isfinite(rx_max) || !isfinite(ry_min) || !isfinite(ry_max)) return 0.0f;
+  const float mx = 1e-4f + 1e-6f * fmaxf(fabsf(rx_min), fabsf(rx_max));
+  const float my = 1e-4f + 1e-6f * fmaxf(fabsf(ry_min), fabsf(ry_max));
+  const float dx = fminf(rx_min, kGridFullSpan - rx_max) - mx;
+  const float dy = fminf(ry_min, kGridFullSpan - ry_max) - my;
+  const float d = fminf(dx, dy);
   if (!(d > 0.0f)) return 0.0f;
   return d * d * 0.9995f;
 }
@@ -653,8 +694,8 @@ __device__ __forceinline__ void warp_grid_search_lc(
     }
     if (lc_offs[kCellOverflow + 1] > lc_offs[kCellOverflow]) scan_cell(kCellOverflow, true, true, true);
   } else {
-    const int32_t gcx = clamp_i32(static_cast<int32_t>(floorf((ex - ox) * kGridInvCellSize)), 0, kGridG - 1);
-    const int32_t gcy = clamp_i32(static_cast<int32_t>(floorf((ey - oy) * kGridInvCellSize)), 0, kGridG - 1);
+    const int32_t gcx = safe_floor_clamp_grid(ex, ox);
+    const int32_t gcy = safe_floor_clamp_grid(ey, oy);
     const int32_t max_r = max(max(gcx, kGridG - 1 - gcx), max(gcy, kGridG - 1 - gcy));
 
     float d_lane = warp_max_group(0, 0);
@@ -686,7 +727,7 @@ __device__ __forceinline__ void warp_grid_search_lc(
           const int32_t cell = gy * kGridG + gx;
           if (!need_lane && ((static_cast<uint32_t>(lc_qm[cell]) & req_qm) == 0u)) continue;
           if (isfinite(max_need)) {
-            const float clb = box_cell_min_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy, gx, gy) * 0.9995f;
+            const float clb = box_cell_min_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy, gx, gy);
             if (clb > max_need) continue;
           }
           scan_cell(cell, need_lane, need_al, need_mi);
@@ -810,8 +851,8 @@ __device__ __forceinline__ void warp_grid_search_ed(
   } else {
     float d_max = warp_max4();
     bool need_ed = (d_max != -INFINITY);
-    const int32_t gcx = clamp_i32(static_cast<int32_t>(floorf((ex - ox) * kGridInvCellSize)), 0, kGridG - 1);
-    const int32_t gcy = clamp_i32(static_cast<int32_t>(floorf((ey - oy) * kGridInvCellSize)), 0, kGridG - 1);
+    const int32_t gcx = safe_floor_clamp_grid(ex, ox);
+    const int32_t gcy = safe_floor_clamp_grid(ey, oy);
     const int32_t max_r = max(max(gcx, kGridG - 1 - gcx), max(gcy, kGridG - 1 - gcy));
 
     for (int32_t r = 0; r <= max_r && need_ed; ++r) {
@@ -830,7 +871,7 @@ __device__ __forceinline__ void warp_grid_search_ed(
           rm &= rm - 1u;
           const int32_t cell = gy * kGridG + gx;
           if (isfinite(d_max)) {
-            const float clb = box_cell_min_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy, gx, gy) * 0.9995f;
+            const float clb = box_cell_min_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy, gx, gy);
             if (clb > d_max) continue;
           }
           scan_cell(cell);
@@ -979,7 +1020,8 @@ __device__ __forceinline__ void block128_eval_step_metrics(
     const int32_t* __restrict__ sp_last_valid_b,
     const float4* __restrict__ sp_chunk_bbox_b,  // [M_paths, C_ch]
     bool use_cached_rl_prev, int32_t cached_prev_rl_id,
-    StepMetricsOut* __restrict__ s_out) {
+    StepMetricsOut* __restrict__ s_out,
+    int32_t allow_injection = 1) {
   const int32_t wid = tid >> 5;
   const int32_t lane = tid & 31;
 
@@ -1106,8 +1148,7 @@ __device__ __forceinline__ void block128_eval_step_metrics(
       const int64_t toff = (tl_base + k) * T + t_cur;
       const int32_t st = tl_state[toff];
       const bool is_red = (st == 1) || (st == 4) || (st == 7);
-      const int32_t lid = is_red ? tl_lane_ids[toff] : -2;
-      if (lid == cur_id) closed_hit = true;
+      if (is_red && tl_lane_ids[toff] == cur_id) closed_hit = true;
     }
     const uint32_t any_closed = __ballot_sync(0xFFFFFFFFu, closed_hit);
     if (lane == 0) {
@@ -1137,8 +1178,11 @@ __device__ __forceinline__ void block128_eval_step_metrics(
       const bool is_sdc_j = (is_sdc[b_obj + j] != 0);
       if (is_self && is_sdc_j) continue;
 
-      const int64_t joff = (b_obj + j) * T + t_cur;
-      const uint8_t jv = (is_self && has_sdc) ? (sdc_buf[sb + 5 * T + t_cur] != 0.0f ? 1u : 0u) : log_v[joff];
+      const int64_t jbase = (b_obj + j) * T;
+      const int64_t joff = jbase + t_cur;
+      const uint8_t jv = (is_self && has_sdc)
+          ? (sdc_buf[sb + 5 * T + t_cur] != 0.0f ? 1u : 0u)
+          : (non_sdc_valid_at(log_v, jbase, t0, t_cur, allow_injection) ? 1u : 0u);
       if (!jv) continue;
 
       const float xb = (is_self && has_sdc) ? xa : log_x[joff];
@@ -1152,11 +1196,11 @@ __device__ __forceinline__ void block128_eval_step_metrics(
       const float cb = cosf(yawb), sb_ang = sinf(yawb);
 
       bool hit_ov = false;
-      if (has_sdc && !is_sdc_j && ego_nonzero && hlb > 0.0f && hwb > 0.0f) {
+      if (has_sdc && !is_self && ego_nonzero && hlb > 0.0f && hwb > 0.0f) {
         const float r_sum = ra_bound + hlb + hwb + 1e-3f;
         if (fabsf(xb - xa) <= r_sum && fabsf(yb - ya) <= r_sum) {
-          hit_ov = upstream_corner_overlap_1v1(xa, ya, el, ew, eyaw, xb, yb, lb, wb, yawb);
-          if (hit_ov) ov_hit = 1u;
+          hit_ov = rel_center_overlap_1v1(xa, ya, hla, hwa, ca, sa, xb, yb, hlb, hwb, cb, sb_ang);
+          if (hit_ov && !is_sdc_j) ov_hit = 1u;
         }
       }
 
@@ -1168,8 +1212,7 @@ __device__ __forceinline__ void block128_eval_step_metrics(
           af_cert += 1;
         } else if (!ego_stopped) {
           const float rdx = xb - rear_x, rdy = yb - rear_y;
-          const float inv_rn = rsqrtf(rdx * rdx + rdy * rdy);
-          const float rel_ang = acosf((rdx * ca + rdy * sa) * inv_rn);
+          const float rel_ang = rel_angle_f32(rdx, rdy, ca, sa);
           const bool is_rear = (rel_ang > kDeg150Rad);
           const bool is_front = upstream_corner_overlap_1v1(bump_x, bump_y, 0.0f, ew, eyaw, xb, yb, lb, wb, yawb);
           if (is_front) af_cert += 1;
@@ -1179,8 +1222,7 @@ __device__ __forceinline__ void block128_eval_step_metrics(
 
       if (!is_self && ego_nonzero && hlb > 0.0f && hwb > 0.0f) {
         const float rdx = xb - rear_x, rdy = yb - rear_y;
-        const float inv_rn = rsqrtf(rdx * rdx + rdy * rdy);
-        const float rel_ang = acosf((rdx * ca + rdy * sa) * inv_rn);
+        const float rel_ang = rel_angle_f32(rdx, rdy, ca, sa);
         if (rel_ang < kDeg30Rad) {
           const float r_cc = fabsf(ca * cb + sa * sb_ang);
           const float r_cs = fabsf(ca * sb_ang - sa * cb);
@@ -1201,17 +1243,9 @@ __device__ __forceinline__ void block128_eval_step_metrics(
             const float p2 = fabsf(a2 + b2 * tk);
             const float p3 = fabsf(a3 + b3 * tk);
             const float p4 = fabsf(a4 + b4 * tk);
-            if (p1 < r1 + 1e-2f && p2 < r2 + 1e-2f && p3 < r3 + 1e-2f && p4 < r4 + 1e-2f) {
-              bool hit_k = (p1 < r1 - 1e-2f && p2 < r2 - 1e-2f && p3 < r3 - 1e-2f && p4 < r4 - 1e-2f);
-              if (!hit_k) {
-                hit_k = upstream_corner_overlap_1v1(
-                    xa + vxa * tk, ya + vya * tk, el, ew, eyaw,
-                    xb + vxb * tk, yb + vyb * tk, lb, wb, yawb);
-              }
-              if (hit_k) {
-                min_ttc = tk;
-                break;
-              }
+            if (p1 < r1 && p2 < r2 && p3 < r3 && p4 < r4) {
+              min_ttc = tk;
+              break;
             }
           }
         }
@@ -1583,7 +1617,7 @@ __global__ __launch_bounds__(128, 4) void vmax_expert_phase_b_metrics_kernel(
     float* __restrict__ out_ep_metrics,  // [14, B, num_steps]
     float* __restrict__ step_proj,       // [B, num_steps + 1]
     int32_t B, int32_t N, int32_t T, int32_t P, int32_t M_paths, int32_t L_pts, int32_t C_ch, int32_t N_tl,
-    int32_t init_steps, int32_t num_steps) {
+    int32_t init_steps, int32_t num_steps, int32_t allow_injection) {
   const int32_t bs = blockIdx.x;
   const int32_t b = bs / num_steps;
   const int32_t s = bs - b * num_steps;
@@ -1612,7 +1646,7 @@ __global__ __launch_bounds__(128, 4) void vmax_expert_phase_b_metrics_kernel(
       sp_end_d + static_cast<int64_t>(b) * M_paths,
       sp_last_valid + static_cast<int64_t>(b) * M_paths,
       reinterpret_cast<const float4*>(sp_chunk_bbox) + static_cast<int64_t>(b) * 2 * M_paths * C_ch,
-      false, 0, &s_out);
+      false, 0, &s_out, allow_injection);
 
   if (tid < 13) {
     out_ep_metrics[(static_cast<int64_t>(tid) * B + b) * num_steps + s] = s_out.m[tid];
@@ -1882,7 +1916,8 @@ __device__ __noinline__ void block128_extract_vec_obs(
     float ox, float oy,
     int32_t sdc_idx, int32_t has_sdc,
     const ObsConfig& cfg,
-    float* __restrict__ out_obs_b) {
+    float* __restrict__ out_obs_b,
+    int32_t allow_injection = 1) {
   __shared__ uint32_t s_key[1024];
   __shared__ int32_t s_idx[1024];
   __shared__ int32_t s_orig[256];
@@ -1932,8 +1967,11 @@ __device__ __noinline__ void block128_extract_vec_obs(
         int32_t idx_v = INT_MAX;
         if (tid < N) {
           const bool is_ctrl = (!USE_FULL_SIM) && (has_sdc && (tid == sdc_idx));
-          const int64_t joff = (b_obj + tid) * T + (start_t + H - 1);
-          const bool v = (is_ctrl ? (sdc_buf[sb + 5 * T + (start_t + H - 1)] != 0.0f) : (log_v[joff] != 0)) && pose_valid;
+          const int64_t jbase = (b_obj + tid) * T;
+          const int64_t joff = jbase + (start_t + H - 1);
+          const bool v = (is_ctrl
+              ? (sdc_buf[sb + 5 * T + (start_t + H - 1)] != 0.0f)
+              : (USE_FULL_SIM ? (log_v[joff] != 0) : non_sdc_valid_at(log_v, jbase, t0, start_t + H - 1, allow_injection))) && pose_valid;
           k = kInfKey;
           idx_v = tid;
           if (v) {
@@ -1954,8 +1992,11 @@ __device__ __noinline__ void block128_extract_vec_obs(
       int32_t idx_v = INT_MAX;
       if (tid < N) {
         const bool is_ctrl = (!USE_FULL_SIM) && (has_sdc && (tid == sdc_idx));
-        const int64_t joff = (b_obj + tid) * T + (start_t + H - 1);
-        const bool v = (is_ctrl ? (sdc_buf[sb + 5 * T + (start_t + H - 1)] != 0.0f) : (log_v[joff] != 0)) && pose_valid;
+        const int64_t jbase = (b_obj + tid) * T;
+        const int64_t joff = jbase + (start_t + H - 1);
+        const bool v = (is_ctrl
+            ? (sdc_buf[sb + 5 * T + (start_t + H - 1)] != 0.0f)
+            : (USE_FULL_SIM ? (log_v[joff] != 0) : non_sdc_valid_at(log_v, jbase, t0, start_t + H - 1, allow_injection))) && pose_valid;
         k = kInfKey;
         idx_v = tid;
         if (v) {
@@ -1974,8 +2015,11 @@ __device__ __noinline__ void block128_extract_vec_obs(
       for (int32_t j = tid; j < 256; j += 128) {
         if (j < N) {
           const bool is_ctrl = (!USE_FULL_SIM) && (has_sdc && (j == sdc_idx));
-          const int64_t joff = (b_obj + j) * T + (start_t + H - 1);
-          const bool v = (is_ctrl ? (sdc_buf[sb + 5 * T + (start_t + H - 1)] != 0.0f) : (log_v[joff] != 0)) && pose_valid;
+          const int64_t jbase = (b_obj + j) * T;
+          const int64_t joff = jbase + (start_t + H - 1);
+          const bool v = (is_ctrl
+              ? (sdc_buf[sb + 5 * T + (start_t + H - 1)] != 0.0f)
+              : (USE_FULL_SIM ? (log_v[joff] != 0) : non_sdc_valid_at(log_v, jbase, t0, start_t + H - 1, allow_injection))) && pose_valid;
           uint32_t k = kInfKey;
           if (v) {
             const float gx = is_ctrl ? sdc_buf[sb + 0 * T + (start_t + H - 1)] : log_x[joff];
@@ -2003,15 +2047,18 @@ __device__ __noinline__ void block128_extract_vec_obs(
       const int32_t ts = start_t + h;
       const int32_t tdim = USE_FULL_SIM ? ts : ((ts <= t0) ? ts : t0);
       const bool is_ctrl = (!USE_FULL_SIM) && (has_sdc && (j == sdc_idx));
-      const int64_t joff = (b_obj + j) * T + ts;
-      const int64_t jdim = (b_obj + j) * T + tdim;
+      const int64_t jbase = (b_obj + j) * T;
+      const int64_t joff = jbase + ts;
+      const int64_t jdim = jbase + tdim;
 
       const float gx = is_ctrl ? sdc_buf[sb + 0 * T + ts] : log_x[joff];
       const float gy = is_ctrl ? sdc_buf[sb + 1 * T + ts] : log_y[joff];
       const float gvx = is_ctrl ? sdc_buf[sb + 2 * T + ts] : log_vx[joff];
       const float gvy = is_ctrl ? sdc_buf[sb + 3 * T + ts] : log_vy[joff];
       const float gyaw = is_ctrl ? sdc_buf[sb + 4 * T + ts] : log_yaw[joff];
-      const bool gv = (is_ctrl ? (sdc_buf[sb + 5 * T + ts] != 0.0f) : (log_v[joff] != 0)) && pose_valid;
+      const bool gv = (is_ctrl
+          ? (sdc_buf[sb + 5 * T + ts] != 0.0f)
+          : (USE_FULL_SIM ? (log_v[joff] != 0) : non_sdc_valid_at(log_v, jbase, t0, ts, allow_injection))) && pose_valid;
 
       const float lx = gx * pc + gy * (-ps) + ptx;
       const float ly = gx * ps + gy * pc + pty;
@@ -2122,6 +2169,7 @@ __device__ __noinline__ void block128_extract_vec_obs(
               flush_staging();
             } else {
               max_possible_buf = s_buf_cnt;
+              sync_group<BAR_ID>();
             }
           }
           const int32_t i = base_i + tid;
@@ -2164,8 +2212,8 @@ __device__ __noinline__ void block128_extract_vec_obs(
       if (max_possible_buf > 0u) flush_staging();
     }
     if (q_xy_fin) {
-      const int32_t gcx = clamp_i32(static_cast<int32_t>(floorf((sdc_x - ox) * kGridInvCellSize)), 0, kGridG - 1);
-      const int32_t gcy = clamp_i32(static_cast<int32_t>(floorf((sdc_y - oy) * kGridInvCellSize)), 0, kGridG - 1);
+      const int32_t gcx = safe_floor_clamp_grid(sdc_x, ox);
+      const int32_t gcy = safe_floor_clamp_grid(sdc_y, oy);
       const int32_t max_r = max(max(gcx, kGridG - 1 - gcx), max(gcy, kGridG - 1 - gcy));
       bool need_more = true;
 
@@ -2186,7 +2234,7 @@ __device__ __noinline__ void block128_extract_vec_obs(
             rm &= rm - 1u;
             const int32_t cell = gy * kGridG + gx;
             if (isfinite(cur_tau_f)) {
-              const float clb = box_cell_min_sq_2d(sdc_x, sdc_x, sdc_y, sdc_y, ox, oy, gx, gy) * 0.9995f;
+              const float clb = box_cell_min_sq_2d(sdc_x, sdc_x, sdc_y, sdc_y, ox, oy, gx, gy);
               if (clb > cur_tau_f) continue;
             }
             scan_grid_cell_all3(cell);
@@ -2199,6 +2247,7 @@ __device__ __noinline__ void block128_extract_vec_obs(
             flush_staging();
           } else {
             max_possible_buf = s_buf_cnt;
+            sync_group<BAR_ID>();
           }
         }
         if (s_tau_key < kInfKey) {
@@ -2243,7 +2292,9 @@ __device__ __noinline__ void block128_extract_vec_obs(
           }
         }
         sync_group<BAR_ID>();
-        if (s_buf_cnt >= 640u) flush_staging();
+        const uint32_t cur_inf_cnt = s_buf_cnt;
+        sync_group<BAR_ID>();
+        if (cur_inf_cnt >= 640u) flush_staging();
       }
       if (s_buf_cnt > 0u) flush_staging();
       // If still slots unfilled (INT_MAX), fill with valid NaN points in ascending orig_idx
@@ -2262,7 +2313,9 @@ __device__ __noinline__ void block128_extract_vec_obs(
             }
           }
           sync_group<BAR_ID>();
-          if (s_buf_cnt >= 640u) flush_staging();
+          const uint32_t cur_nan_cnt = s_buf_cnt;
+          sync_group<BAR_ID>();
+          if (cur_nan_cnt >= 640u) flush_staging();
         }
         if (s_buf_cnt > 0u) flush_staging();
       }
@@ -2738,7 +2791,7 @@ __global__ __launch_bounds__(256, 2) void vmax_ai_step_kernel(
         sp_end_d + static_cast<int64_t>(b) * M_paths,
         sp_last_valid + static_cast<int64_t>(b) * M_paths,
         reinterpret_cast<const float4*>(sp_chunk_bbox) + static_cast<int64_t>(b) * 2 * M_paths * C_ch,
-        true, prev_rl_buf[b], &s_out);
+        true, prev_rl_buf[b], &s_out, allow_injection);
   } else if (s + 1 < num_steps) {
     block128_extract_vec_obs<2>(
         tid - 128, b, t_next, t0, N, T, P, M_paths, L_pts, C_ch, N_tl,
@@ -2751,7 +2804,7 @@ __global__ __launch_bounds__(256, 2) void vmax_ai_step_kernel(
         occ_bits + (static_cast<int64_t>(b) * 3 + 2) * 32,
         reinterpret_cast<const float4*>(sp_chunk_bbox) + (static_cast<int64_t>(b) * 2 + 1) * M_paths * C_ch,
         grid_origin[b * 2 + 0], grid_origin[b * 2 + 1],
-        sdc_idx, has_sdc, cfg, obs_buf + static_cast<int64_t>(b) * cfg.obs_dim);
+        sdc_idx, has_sdc, cfg, obs_buf + static_cast<int64_t>(b) * cfg.obs_dim, allow_injection);
   }
   __syncthreads();
 
@@ -3087,7 +3140,7 @@ ffi::Error VmaxExpertEpisodeImpl(
       grid_origin.typed_data(), sdc_info.typed_data(), max_exp_spd.typed_data(), exp_cum.typed_data(),
       sp_start_d.typed_data(), sp_end_d.typed_data(), sp_last_valid.typed_data(), sp_chunk_bbox.typed_data(),
       out_ep_metrics->typed_data(), scratch_proj->typed_data(),
-      B, N, T, P, M_paths, L_pts, C_ch, N_tl, init_steps, num_steps);
+      B, N, T, P, M_paths, L_pts, C_ch, N_tl, init_steps, num_steps, allow_injection);
   vmax_expert_phase_c_finalize_kernel<<<B, 128, 0, stream>>>(
       scratch_proj->typed_data(), exp_cum.typed_data(),
       out_ep_metrics->typed_data(), out_steps_done->typed_data(),
@@ -3519,8 +3572,7 @@ __global__ __launch_bounds__(128, 4) void vmax_all14_metrics_grid_kernel(
       const int64_t toff = (tl_base + k) * T + t_cur;
       const int32_t st = tl_state[toff];
       const bool is_red = (st == 1) || (st == 4) || (st == 7);
-      const int32_t lid = is_red ? tl_lane_ids[toff] : -2;
-      if (lid == cur_id) closed_hit = true;
+      if (is_red && tl_lane_ids[toff] == cur_id) closed_hit = true;
     }
     const uint32_t any_closed = __ballot_sync(0xFFFFFFFFu, closed_hit);
     if (lane == 0) {
@@ -3560,11 +3612,11 @@ __global__ __launch_bounds__(128, 4) void vmax_all14_metrics_grid_kernel(
       const float cb = cosf(yawb), sb_ang = sinf(yawb);
 
       bool hit_ov = false;
-      if (has_sdc && !is_sdc_j && ego_nonzero && hlb > 0.0f && hwb > 0.0f) {
+      if (has_sdc && !is_self && ego_nonzero && hlb > 0.0f && hwb > 0.0f) {
         const float r_sum = ra_bound + hlb + hwb + 1e-3f;
         if (fabsf(xb - xa) <= r_sum && fabsf(yb - ya) <= r_sum) {
-          hit_ov = upstream_corner_overlap_1v1(xa, ya, el, ew, eyaw, xb, yb, lb, wb, yawb);
-          if (hit_ov) ov_hit = 1u;
+          hit_ov = rel_center_overlap_1v1(xa, ya, hla, hwa, ca, sa, xb, yb, hlb, hwb, cb, sb_ang);
+          if (hit_ov && !is_sdc_j) ov_hit = 1u;
         }
       }
 
@@ -3576,8 +3628,7 @@ __global__ __launch_bounds__(128, 4) void vmax_all14_metrics_grid_kernel(
           af_cert += 1;
         } else if (!ego_stopped) {
           const float rdx = xb - rear_x, rdy = yb - rear_y;
-          const float inv_rn = rsqrtf(rdx * rdx + rdy * rdy);
-          const float rel_ang = acosf((rdx * ca + rdy * sa) * inv_rn);
+          const float rel_ang = rel_angle_f32(rdx, rdy, ca, sa);
           const bool is_rear = (rel_ang > kDeg150Rad);
           const bool is_front = upstream_corner_overlap_1v1(bump_x, bump_y, 0.0f, ew, eyaw, xb, yb, lb, wb, yawb);
           if (is_front) af_cert += 1;
@@ -3587,8 +3638,7 @@ __global__ __launch_bounds__(128, 4) void vmax_all14_metrics_grid_kernel(
 
       if (!is_self && ego_nonzero && hlb > 0.0f && hwb > 0.0f) {
         const float rdx = xb - rear_x, rdy = yb - rear_y;
-        const float inv_rn = rsqrtf(rdx * rdx + rdy * rdy);
-        const float rel_ang = acosf((rdx * ca + rdy * sa) * inv_rn);
+        const float rel_ang = rel_angle_f32(rdx, rdy, ca, sa);
         if (rel_ang < kDeg30Rad) {
           const float r_cc = fabsf(ca * cb + sa * sb_ang);
           const float r_cs = fabsf(ca * sb_ang - sa * cb);
@@ -3609,17 +3659,9 @@ __global__ __launch_bounds__(128, 4) void vmax_all14_metrics_grid_kernel(
             const float p2 = fabsf(a2 + b2 * tk);
             const float p3 = fabsf(a3 + b3 * tk);
             const float p4 = fabsf(a4 + b4 * tk);
-            if (p1 < r1 + 1e-2f && p2 < r2 + 1e-2f && p3 < r3 + 1e-2f && p4 < r4 + 1e-2f) {
-              bool hit_k = (p1 < r1 - 1e-2f && p2 < r2 - 1e-2f && p3 < r3 - 1e-2f && p4 < r4 - 1e-2f);
-              if (!hit_k) {
-                hit_k = upstream_corner_overlap_1v1(
-                    xa + vxa * tk, ya + vya * tk, el, ew, eyaw,
-                    xb + vxb * tk, yb + vyb * tk, lb, wb, yawb);
-              }
-              if (hit_k) {
-                min_ttc = tk;
-                break;
-              }
+            if (p1 < r1 && p2 < r2 && p3 < r3 && p4 < r4) {
+              min_ttc = tk;
+              break;
             }
           }
         }
@@ -4208,7 +4250,8 @@ __device__ __forceinline__ void block128_extract_state_window(
     const float* __restrict__ log_w, const uint8_t* __restrict__ log_v,
     float* __restrict__ out_win_vals_b,     // [7, N, H_win]
     uint8_t* __restrict__ out_win_valid_b,  // [N, H_win]
-    int32_t* __restrict__ out_win_start_b) {
+    int32_t* __restrict__ out_win_start_b,
+    int32_t allow_injection = 1) {
   const int32_t start_t = clamp_i32(t_cur - H_win + 1, 0, T - H_win);
   if (tid == 0) *out_win_start_b = start_t;
 
@@ -4232,8 +4275,9 @@ __device__ __forceinline__ void block128_extract_state_window(
     } else {
       const int32_t tdim = (ts <= t0) ? ts : t0;
       const bool is_ctrl = (has_sdc != 0) && (j == sdc_idx);
-      const int64_t joff = (b_obj + j) * T + ts;
-      const int64_t jdim = (b_obj + j) * T + tdim;
+      const int64_t jbase = (b_obj + j) * T;
+      const int64_t joff = jbase + ts;
+      const int64_t jdim = jbase + tdim;
 
       out_win_vals_b[0 * plane_stride + idx] = is_ctrl ? sdc_buf[sb + 0 * T + ts] : log_x[joff];
       out_win_vals_b[1 * plane_stride + idx] = is_ctrl ? sdc_buf[sb + 1 * T + ts] : log_y[joff];
@@ -4242,7 +4286,9 @@ __device__ __forceinline__ void block128_extract_state_window(
       out_win_vals_b[4 * plane_stride + idx] = is_ctrl ? sdc_buf[sb + 3 * T + ts] : log_vy[joff];
       out_win_vals_b[5 * plane_stride + idx] = log_l[jdim];
       out_win_vals_b[6 * plane_stride + idx] = log_w[jdim];
-      out_win_valid_b[idx] = is_ctrl ? ((sdc_buf[sb + 5 * T + ts] != 0.0f) ? 1u : 0u) : (log_v[joff] ? 1u : 0u);
+      out_win_valid_b[idx] = is_ctrl
+          ? ((sdc_buf[sb + 5 * T + ts] != 0.0f) ? 1u : 0u)
+          : (non_sdc_valid_at(log_v, jbase, t0, ts, allow_injection) ? 1u : 0u);
     }
   }
 }
@@ -4560,7 +4606,7 @@ __global__ __launch_bounds__(256, 2) void vmax_ext_step_kernel(
         sp_end_d + static_cast<int64_t>(b) * M_paths,
         sp_last_valid + static_cast<int64_t>(b) * M_paths,
         reinterpret_cast<const float4*>(sp_chunk_bbox) + static_cast<int64_t>(b) * 2 * M_paths * C_ch,
-        true, prev_rl_buf[b], &s_out);
+        true, prev_rl_buf[b], &s_out, allow_injection);
   } else if (obs_mode == 1) {
     block128_extract_vec_obs<2>(
         tid - 128, b, t_next, t0, N, T, P, M_paths, L_pts, C_ch, N_tl,
@@ -4573,14 +4619,14 @@ __global__ __launch_bounds__(256, 2) void vmax_ext_step_kernel(
         occ_bits + (static_cast<int64_t>(b) * 3 + 2) * 32,
         reinterpret_cast<const float4*>(sp_chunk_bbox) + (static_cast<int64_t>(b) * 2 + 1) * M_paths * C_ch,
         grid_origin[b * 2 + 0], grid_origin[b * 2 + 1],
-        sdc_idx, has_sdc, cfg, obs_buf + static_cast<int64_t>(b) * cfg.obs_dim);
+        sdc_idx, has_sdc, cfg, obs_buf + static_cast<int64_t>(b) * cfg.obs_dim, allow_injection);
   } else if (obs_mode == 2) {
     block128_extract_state_window(
         tid - 128, b, t_next, t0, N, T, win_steps, sdc_idx, has_sdc,
         sdc_buf, log_x, log_y, log_vx, log_vy, log_yaw, log_l, log_w, log_v,
         win_vals_buf + static_cast<int64_t>(b) * 7 * N * win_steps,
         win_valid_buf + static_cast<int64_t>(b) * N * win_steps,
-        win_start_buf + b);
+        win_start_buf + b, allow_injection);
   }
   __syncthreads();
 

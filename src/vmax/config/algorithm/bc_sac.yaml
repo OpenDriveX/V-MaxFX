@@ -26,6 +26,6 @@ network:
   value:
     layer_sizes: [256, 64, 32]
     activation: relu  # gelu, relu, selu
-    final_activation: relu  # tanh, relu
+    final_activation: null  # tanh, relu, null
     num_networks: 2
     shared_encoder: false

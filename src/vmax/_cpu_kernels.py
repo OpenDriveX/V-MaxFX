@@ -295,6 +295,7 @@ def expert_episode_cpu(
     sp_on_route: jax.Array,
     tl_state: jax.Array,
     tl_lane_ids: jax.Array,
+    tl_valid: jax.Array | None = None,
     *,
     action_mode: int,
     init_steps: int,
@@ -320,6 +321,8 @@ def expert_episode_cpu(
         has_side_effect=False,
         vmap_method="sequential",
     )
+    if tl_valid is None:
+        tl_valid = jnp.ones_like(tl_state, dtype=jnp.bool_)
     return call(
         _as_dtype(log_x, jnp.float32),
         _as_dtype(log_y, jnp.float32),
@@ -348,12 +351,13 @@ def expert_episode_cpu(
         _as_dtype(sp_on_route, jnp.bool_),
         _as_dtype(tl_state, jnp.int32),
         _as_dtype(tl_lane_ids, jnp.int32),
+        _as_dtype(tl_valid, jnp.bool_),
         action_mode=np.int32(action_mode),
         init_steps=np.int32(init_steps),
         num_steps=np.int32(num_steps),
-        dt=np.float32(dt),
-        max_accel=np.float32(max_accel),
-        max_steering=np.float32(max_steering),
+        dt=np.float64(dt),
+        max_accel=np.float64(max_accel),
+        max_steering=np.float64(max_steering),
         normalize_actions=np.int32(1 if normalize_actions else 0),
         allow_injection=np.int32(1 if allow_injection else 0),
         term_mask=np.int32(term_mask),

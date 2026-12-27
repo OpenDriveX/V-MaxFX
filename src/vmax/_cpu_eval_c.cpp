@@ -781,6 +781,9 @@ constexpr uint32_t kInfKey = 0x7F800000u;
 constexpr int8_t kRgTypeMap[20] = {
     0, 1, 2, 3, 0, 4, 4, 4, 4, 4, 4, 4, 4, 0, 5, 5, 6, 7, 8, 0};
 
+constexpr int8_t kRgTypeMapMath[21] = {
+    0, 1, 2, 3, 0, 0, 4, 4, 4, 4, 4, 4, 4, 4, 0, 5, 5, 6, 7, 8, 0};
+
 /* ---------------- Exact Math & Helper Primitives ---------------- */
 
 static inline float xla_hypot_f32(float x, float y) {
@@ -915,10 +918,27 @@ static inline void lc_query_qmasks(float edx, float edy, uint32_t& can_al, uint3
   }
 }
 
+static inline int32_t safe_floor_clamp_rg(float q, float o) {
+  const double f = std::floor((static_cast<double>(q) - static_cast<double>(o)) *
+                              static_cast<double>(kGridInvCellSize));
+  if (!(f >= 0.0)) return 0;
+  if (f >= static_cast<double>(kGridG - 1)) return kGridG - 1;
+  return static_cast<int32_t>(f);
+}
+
+static inline bool non_sdc_valid_cpu(
+    const uint8_t* lv, int64_t obj_base, int32_t t0, int32_t t, int32_t allow_inj) {
+  if (allow_inj || t <= t0) return lv[obj_base + t] != 0;
+  for (int32_t tau = t0; tau <= t; ++tau) {
+    if (!lv[obj_base + tau]) return false;
+  }
+  return true;
+}
+
 static inline int32_t classify_rg_cell(float px, float py, float pz, float ox, float oy) {
-  const float fx = (px - ox) * kGridInvCellSize;
-  const float fy = (py - oy) * kGridInvCellSize;
-  if (__builtin_expect((fx >= 0.0f) & (fx < 32.0f) & (fy >= 0.0f) & (fy < 32.0f) & (pz == pz), 1)) {
+  const double fx = (static_cast<double>(px) - static_cast<double>(ox)) * static_cast<double>(kGridInvCellSize);
+  const double fy = (static_cast<double>(py) - static_cast<double>(oy)) * static_cast<double>(kGridInvCellSize);
+  if (__builtin_expect((fx >= 0.0) & (fx < 32.0) & (fy >= 0.0) & (fy < 32.0) & (pz == pz), 1)) {
     return (static_cast<int32_t>(fy) << 5) | static_cast<int32_t>(fx);
   }
   if (std::isnan(px) || std::isnan(py) || std::isnan(pz)) return kCellNan;
@@ -928,39 +948,66 @@ static inline int32_t classify_rg_cell(float px, float py, float pz, float ox, f
 static inline float box_cell_min_sq_2d(
     float qx_min, float qx_max, float qy_min, float qy_max,
     float ox, float oy, int32_t gx, int32_t gy) {
-  const float x_lo = ox + static_cast<float>(gx) * kGridCellSize;
-  const float x_hi = x_lo + kGridCellSize;
-  const float y_lo = oy + static_cast<float>(gy) * kGridCellSize;
-  const float y_hi = y_lo + kGridCellSize;
-  const float dx = (qx_max < x_lo) ? (x_lo - qx_max) : ((qx_min > x_hi) ? (qx_min - x_hi) : 0.0f);
-  const float dy = (qy_max < y_lo) ? (y_lo - qy_max) : ((qy_min > y_hi) ? (qy_min - y_hi) : 0.0f);
-  return dx * dx + dy * dy;
+  const double rx_min = static_cast<double>(qx_min) - static_cast<double>(ox);
+  const double rx_max = static_cast<double>(qx_max) - static_cast<double>(ox);
+  const double ry_min = static_cast<double>(qy_min) - static_cast<double>(oy);
+  const double ry_max = static_cast<double>(qy_max) - static_cast<double>(oy);
+  if (!std::isfinite(rx_min) || !std::isfinite(rx_max) ||
+      !std::isfinite(ry_min) || !std::isfinite(ry_max)) return 0.0f;
+  const double x_lo = static_cast<double>(gx) * static_cast<double>(kGridCellSize);
+  const double x_hi = x_lo + static_cast<double>(kGridCellSize);
+  const double y_lo = static_cast<double>(gy) * static_cast<double>(kGridCellSize);
+  const double y_hi = y_lo + static_cast<double>(kGridCellSize);
+  const double mx = 1e-4 + 1e-6 * std::max(std::fabs(rx_min), std::fabs(rx_max));
+  const double my = 1e-4 + 1e-6 * std::max(std::fabs(ry_min), std::fabs(ry_max));
+  const double dx_raw = (rx_max < x_lo) ? (x_lo - rx_max) : ((rx_min > x_hi) ? (rx_min - x_hi) : 0.0);
+  const double dy_raw = (ry_max < y_lo) ? (y_lo - ry_max) : ((ry_min > y_hi) ? (ry_min - y_hi) : 0.0);
+  const double dx = std::max(0.0, dx_raw - mx);
+  const double dy = std::max(0.0, dy_raw - my);
+  return static_cast<float>((dx * dx + dy * dy) * 0.9995);
 }
 
 static inline float box_ring_lb_sq_2d(
     float qx_min, float qx_max, float qy_min, float qy_max,
     float ox, float oy, int32_t gcx, int32_t gcy, int32_t r_next) {
+  const double rx_min = static_cast<double>(qx_min) - static_cast<double>(ox);
+  const double rx_max = static_cast<double>(qx_max) - static_cast<double>(ox);
+  const double ry_min = static_cast<double>(qy_min) - static_cast<double>(oy);
+  const double ry_max = static_cast<double>(qy_max) - static_cast<double>(oy);
+  if (!std::isfinite(rx_min) || !std::isfinite(rx_max) ||
+      !std::isfinite(ry_min) || !std::isfinite(ry_max)) return 0.0f;
   const int32_t lo_x = std::max(0, gcx - (r_next - 1));
   const int32_t hi_x = std::min(kGridG, gcx + r_next);
   const int32_t lo_y = std::max(0, gcy - (r_next - 1));
   const int32_t hi_y = std::min(kGridG, gcy + r_next);
-  const float bx_lo = ox + static_cast<float>(lo_x) * kGridCellSize;
-  const float bx_hi = ox + static_cast<float>(hi_x) * kGridCellSize;
-  const float by_lo = oy + static_cast<float>(lo_y) * kGridCellSize;
-  const float by_hi = oy + static_cast<float>(hi_y) * kGridCellSize;
-  const float d = std::min(std::min(qx_min - bx_lo, bx_hi - qx_max),
-                           std::min(qy_min - by_lo, by_hi - qy_max));
-  if (!(d > 0.0f)) return 0.0f;
-  return d * d * 0.9995f;
+  const double bx_lo = static_cast<double>(lo_x) * static_cast<double>(kGridCellSize);
+  const double bx_hi = static_cast<double>(hi_x) * static_cast<double>(kGridCellSize);
+  const double by_lo = static_cast<double>(lo_y) * static_cast<double>(kGridCellSize);
+  const double by_hi = static_cast<double>(hi_y) * static_cast<double>(kGridCellSize);
+  const double mx = 1e-4 + 1e-6 * std::max(std::fabs(rx_min), std::fabs(rx_max));
+  const double my = 1e-4 + 1e-6 * std::max(std::fabs(ry_min), std::fabs(ry_max));
+  const double dx = std::min(rx_min - bx_lo, bx_hi - rx_max) - mx;
+  const double dy = std::min(ry_min - by_lo, by_hi - ry_max) - my;
+  const double d = std::min(dx, dy);
+  if (!(d > 0.0)) return 0.0f;
+  return static_cast<float>(d * d * 0.9995);
 }
 
 static inline float box_overflow_lb_sq_2d(
     float qx_min, float qx_max, float qy_min, float qy_max, float ox, float oy) {
-  const float d = std::min(
-      std::min(qx_min - ox, (ox + kGridFullSpan) - qx_max),
-      std::min(qy_min - oy, (oy + kGridFullSpan) - qy_max));
-  if (!(d > 0.0f)) return 0.0f;
-  return d * d * 0.9995f;
+  const double rx_min = static_cast<double>(qx_min) - static_cast<double>(ox);
+  const double rx_max = static_cast<double>(qx_max) - static_cast<double>(ox);
+  const double ry_min = static_cast<double>(qy_min) - static_cast<double>(oy);
+  const double ry_max = static_cast<double>(qy_max) - static_cast<double>(oy);
+  if (!std::isfinite(rx_min) || !std::isfinite(rx_max) ||
+      !std::isfinite(ry_min) || !std::isfinite(ry_max)) return 0.0f;
+  const double mx = 1e-4 + 1e-6 * std::max(std::fabs(rx_min), std::fabs(rx_max));
+  const double my = 1e-4 + 1e-6 * std::max(std::fabs(ry_min), std::fabs(ry_max));
+  const double dx = std::min(rx_min, static_cast<double>(kGridFullSpan) - rx_max) - mx;
+  const double dy = std::min(ry_min, static_cast<double>(kGridFullSpan) - ry_max) - my;
+  const double d = std::min(dx, dy);
+  if (!(d > 0.0)) return 0.0f;
+  return static_cast<float>(d * d * 0.9995);
 }
 
 /* ---------------- 64-Byte Aligned Recycled Buffer Pool (Zero-Copy DLPack) ---------------- */
@@ -1166,7 +1213,7 @@ struct ParallelTask {
 
 class CpuThreadPool {
  public:
-  int desired_threads = 1;
+  std::atomic<int> desired_threads{1};
 #if VM_CPU_HAVE_POSIX
   pthread_mutex_t call_mu = PTHREAD_MUTEX_INITIALIZER;
   pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1263,7 +1310,7 @@ class CpuThreadPool {
 
   void parallel_for(int total, int chunk, void (*fn)(void*, int, int), void* ctx) {
     if (total <= 0) return;
-    int n_th = desired_threads;
+    int n_th = desired_threads.load(std::memory_order_relaxed);
     if (n_th <= 1 || total <= chunk) {
       fn(ctx, 0, total);
       return;
@@ -1316,9 +1363,38 @@ class CpuThreadPool {
     pthread_mutex_unlock(&call_mu);
 #endif
   }
+
+#if VM_CPU_HAVE_POSIX
+  void atfork_prepare() {
+    pthread_mutex_lock(&call_mu);
+    pthread_mutex_lock(&mu);
+  }
+  void atfork_parent() {
+    pthread_mutex_unlock(&mu);
+    pthread_mutex_unlock(&call_mu);
+  }
+  void atfork_child() {
+    pthread_mutex_init(&call_mu, nullptr);
+    pthread_mutex_init(&mu, nullptr);
+    pthread_cond_init(&cv_start, nullptr);
+    pthread_cond_init(&cv_done, nullptr);
+    workers.clear();
+    cur_task.store(nullptr, std::memory_order_relaxed);
+    gen.store(0, std::memory_order_relaxed);
+    active.store(0, std::memory_order_relaxed);
+    sleeping.store(0, std::memory_order_relaxed);
+    stopping.store(false, std::memory_order_relaxed);
+  }
+#endif
 };
 
 static CpuThreadPool g_pool;
+
+#if VM_CPU_HAVE_POSIX
+static void vmax_pool_atfork_prepare(void) { g_pool.atfork_prepare(); }
+static void vmax_pool_atfork_parent(void) { g_pool.atfork_parent(); }
+static void vmax_pool_atfork_child(void) { g_pool.atfork_child(); }
+#endif
 
 /* ---------------- Overlap & Bicycle Dynamics (algo_exact & FP64 math_exact) ---------------- */
 
@@ -1493,10 +1569,18 @@ struct VmaxScenarioGrid {
     return ones << static_cast<uint32_t>(lo);
   }
 
+  static inline int32_t safe_floor_clamp_tk(float q, float o) {
+    const double f = std::floor((static_cast<double>(q) - static_cast<double>(o)) *
+                                static_cast<double>(kTkInvCellSize));
+    if (!(f >= 0.0)) return 0;
+    if (f >= static_cast<double>(kTkG - 1)) return kTkG - 1;
+    return static_cast<int32_t>(f);
+  }
+
   static inline int32_t classify_tk_cell(float px, float py, float ox, float oy) {
-    const float fx = (px - ox) * kTkInvCellSize;
-    const float fy = (py - oy) * kTkInvCellSize;
-    if (__builtin_expect((fx >= 0.0f) & (fx < 64.0f) & (fy >= 0.0f) & (fy < 64.0f), 1)) {
+    const double fx = (static_cast<double>(px) - static_cast<double>(ox)) * static_cast<double>(kTkInvCellSize);
+    const double fy = (static_cast<double>(py) - static_cast<double>(oy)) * static_cast<double>(kTkInvCellSize);
+    if (__builtin_expect((fx >= 0.0) & (fx < 64.0) & (fy >= 0.0) & (fy < 64.0), 1)) {
       return (static_cast<int32_t>(fy) << 6) | static_cast<int32_t>(fx);
     }
     if (std::isnan(px) || std::isnan(py)) return kTkNan;
@@ -1505,29 +1589,42 @@ struct VmaxScenarioGrid {
 
   static inline float tk_cell_min_sq_2d(
       float qx, float qy, float ox, float oy, int32_t gx, int32_t gy) {
-    const float x_lo = ox + static_cast<float>(gx) * kTkCellSize;
-    const float x_hi = x_lo + kTkCellSize;
-    const float y_lo = oy + static_cast<float>(gy) * kTkCellSize;
-    const float y_hi = y_lo + kTkCellSize;
-    const float dx = (qx < x_lo) ? (x_lo - qx) : ((qx > x_hi) ? (qx - x_hi) : 0.0f);
-    const float dy = (qy < y_lo) ? (y_lo - qy) : ((qy > y_hi) ? (qy - y_hi) : 0.0f);
-    return dx * dx + dy * dy;
+    const double rx = static_cast<double>(qx) - static_cast<double>(ox);
+    const double ry = static_cast<double>(qy) - static_cast<double>(oy);
+    if (!std::isfinite(rx) || !std::isfinite(ry)) return 0.0f;
+    const double x_lo = static_cast<double>(gx) * static_cast<double>(kTkCellSize);
+    const double x_hi = x_lo + static_cast<double>(kTkCellSize);
+    const double y_lo = static_cast<double>(gy) * static_cast<double>(kTkCellSize);
+    const double y_hi = y_lo + static_cast<double>(kTkCellSize);
+    const double mx = 1e-4 + 1e-6 * std::fabs(rx);
+    const double my = 1e-4 + 1e-6 * std::fabs(ry);
+    const double dx_raw = (rx < x_lo) ? (x_lo - rx) : ((rx > x_hi) ? (rx - x_hi) : 0.0);
+    const double dy_raw = (ry < y_lo) ? (y_lo - ry) : ((ry > y_hi) ? (ry - y_hi) : 0.0);
+    const double dx = std::max(0.0, dx_raw - mx);
+    const double dy = std::max(0.0, dy_raw - my);
+    return static_cast<float>((dx * dx + dy * dy) * 0.9995);
   }
 
   static inline float tk_ring_lb_sq_2d(
       float qx, float qy, float ox, float oy, int32_t gcx, int32_t gcy, int32_t r_next) {
+    const double rx = static_cast<double>(qx) - static_cast<double>(ox);
+    const double ry = static_cast<double>(qy) - static_cast<double>(oy);
+    if (!std::isfinite(rx) || !std::isfinite(ry)) return 0.0f;
     const int32_t lo_x = std::max(0, gcx - (r_next - 1));
     const int32_t hi_x = std::min(kTkG, gcx + r_next);
     const int32_t lo_y = std::max(0, gcy - (r_next - 1));
     const int32_t hi_y = std::min(kTkG, gcy + r_next);
-    const float bx_lo = ox + static_cast<float>(lo_x) * kTkCellSize;
-    const float bx_hi = ox + static_cast<float>(hi_x) * kTkCellSize;
-    const float by_lo = oy + static_cast<float>(lo_y) * kTkCellSize;
-    const float by_hi = oy + static_cast<float>(hi_y) * kTkCellSize;
-    const float d = std::min(std::min(qx - bx_lo, bx_hi - qx),
-                             std::min(qy - by_lo, by_hi - qy));
-    if (!(d > 0.0f)) return 0.0f;
-    return d * d * 0.9995f;
+    const double bx_lo = static_cast<double>(lo_x) * static_cast<double>(kTkCellSize);
+    const double bx_hi = static_cast<double>(hi_x) * static_cast<double>(kTkCellSize);
+    const double by_lo = static_cast<double>(lo_y) * static_cast<double>(kTkCellSize);
+    const double by_hi = static_cast<double>(hi_y) * static_cast<double>(kTkCellSize);
+    const double mx = 1e-4 + 1e-6 * std::fabs(rx);
+    const double my = 1e-4 + 1e-6 * std::fabs(ry);
+    const double dx = std::min(rx - bx_lo, bx_hi - rx) - mx;
+    const double dy = std::min(ry - by_lo, by_hi - ry) - my;
+    const double d = std::min(dx, dy);
+    if (!(d > 0.0)) return 0.0f;
+    return static_cast<float>(d * d * 0.9995);
   }
 
   float ox = 0.0f, oy = 0.0f;
@@ -1607,8 +1704,9 @@ struct VmaxScenarioGrid {
           is_road_edge_type(rtypes[p + 1]) && rids[p] == rids[p + 1]) {
         const double dx = static_cast<double>(rx[p + 1]) - static_cast<double>(rx[p]);
         const double dy = static_cast<double>(ry[p + 1]) - static_cast<double>(ry[p]);
+        const double dz = static_cast<double>(rz[p + 1]) - static_cast<double>(rz[p]);
         const double sl = std::sqrt(dx * dx + dy * dy);
-        if (!std::isfinite(sl)) has_nonfinite_ed_seg = true;
+        if (!std::isfinite(sl) || !std::isfinite(dz)) has_nonfinite_ed_seg = true;
         else if (sl > 4.0) long_ed_segs.push_back(p);
         else if (static_cast<float>(sl) > max_ed_seg_len) max_ed_seg_len = static_cast<float>(sl);
       }
@@ -1931,8 +2029,8 @@ struct VmaxScenarioGrid {
         scan_cell(kCellOverflow, true, true, true);
       }
     } else {
-      const int32_t gcx = clamp_i32(static_cast<int32_t>(std::floor((ex - ox) * kGridInvCellSize)), 0, kGridG - 1);
-      const int32_t gcy = clamp_i32(static_cast<int32_t>(std::floor((ey - oy) * kGridInvCellSize)), 0, kGridG - 1);
+      const int32_t gcx = safe_floor_clamp_rg(ex, ox);
+      const int32_t gcy = safe_floor_clamp_rg(ey, oy);
       const int32_t max_r = std::max(std::max(gcx, kGridG - 1 - gcx), std::max(gcy, kGridG - 1 - gcy));
       float d_lane = bd[0];
       float d_al = std::max(std::max(bd[1], bd[2]), std::max(bd[3], bd[4]));
@@ -1961,7 +2059,7 @@ struct VmaxScenarioGrid {
             const int32_t cell = gy * kGridG + gx;
             if (!need_lane && ((static_cast<uint32_t>(lc_qm[cell]) & req_qm) == 0u)) continue;
             if (std::isfinite(max_need)) {
-              const float clb = box_cell_min_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy, gx, gy) * 0.9995f;
+              const float clb = box_cell_min_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy, gx, gy);
               if (clb > max_need) continue;
             }
             scan_cell(cell, need_lane, need_al, need_mi);
@@ -2048,8 +2146,8 @@ struct VmaxScenarioGrid {
     } else {
       float d_max = std::max(std::max(bd[0], bd[1]), std::max(bd[2], bd[3]));
       bool need = (d_max != -INFINITY);
-      const int32_t gcx = clamp_i32(static_cast<int32_t>(std::floor((ex - ox) * kGridInvCellSize)), 0, kGridG - 1);
-      const int32_t gcy = clamp_i32(static_cast<int32_t>(std::floor((ey - oy) * kGridInvCellSize)), 0, kGridG - 1);
+      const int32_t gcx = safe_floor_clamp_rg(ex, ox);
+      const int32_t gcy = safe_floor_clamp_rg(ey, oy);
       const int32_t max_r = std::max(std::max(gcx, kGridG - 1 - gcx), std::max(gcy, kGridG - 1 - gcy));
       for (int32_t r = 0; r <= max_r && need; ++r) {
         const int32_t y_lo = std::max(0, gcy - r);
@@ -2067,7 +2165,7 @@ struct VmaxScenarioGrid {
             rm &= rm - 1u;
             const int32_t cell = gy * kGridG + gx;
             if (std::isfinite(d_max)) {
-              const float clb = box_cell_min_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy, gx, gy) * 0.9995f;
+              const float clb = box_cell_min_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy, gx, gy);
               if (clb > d_max) continue;
             }
             scan_cell(cell);
@@ -2180,8 +2278,8 @@ struct VmaxScenarioGrid {
     } else {
       double d_max = std::max(std::max(bd[0], bd[1]), std::max(bd[2], bd[3]));
       bool need = (d_max != -INFINITY);
-      const int32_t gcx = clamp_i32(static_cast<int32_t>(std::floor((ex - ox) * kGridInvCellSize)), 0, kGridG - 1);
-      const int32_t gcy = clamp_i32(static_cast<int32_t>(std::floor((ey - oy) * kGridInvCellSize)), 0, kGridG - 1);
+      const int32_t gcx = safe_floor_clamp_rg(ex, ox);
+      const int32_t gcy = safe_floor_clamp_rg(ey, oy);
       const int32_t max_r = std::max(std::max(gcx, kGridG - 1 - gcx), std::max(gcy, kGridG - 1 - gcy));
       for (int32_t r = 0; r <= max_r && need; ++r) {
         const int32_t y_lo = std::max(0, gcy - r);
@@ -2199,7 +2297,7 @@ struct VmaxScenarioGrid {
             rm &= rm - 1u;
             const int32_t cell = gy * kGridG + gx;
             if (std::isfinite(d_max)) {
-              const float clb = box_cell_min_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy, gx, gy) * 0.9995f;
+              const float clb = box_cell_min_sq_2d(qx_min, qx_max, qy_min, qy_max, ox, oy, gx, gy);
               if (static_cast<double>(clb) > d_max) continue;
             }
             scan_cell(cell);
@@ -2252,7 +2350,9 @@ struct VmaxScenarioGrid {
         double vly = qyc - static_cast<double>(ry[P - 1]);
         double vlz = qzd - static_cast<double>(rz[P - 1]) * 2.0;
         double lsq = vlx * vlx + vly * vly + vlz * vlz;
-        if (lsq < cur_sq) { bidx = P - 1; is_seg_win = false; vx = vlx; vy = vly; }
+        double lsq_c = std::isnan(lsq) ? -INFINITY : lsq;
+        double cur_c = std::isnan(cur_sq) ? -INFINITY : cur_sq;
+        if (lsq_c < cur_c) { bidx = P - 1; is_seg_win = false; vx = vlx; vy = vly; }
       }
       double nx_eff = 0.0, ny_eff = 0.0;
       if (is_seg_win) {
@@ -2439,7 +2539,7 @@ struct VmaxScenarioGrid {
             while (rm != 0ULL) {
               const int32_t gx = __builtin_ctzll(rm);
               rm &= rm - 1ULL;
-              const float clb = tk_cell_min_sq_2d(sdc_x, sdc_y, ox, oy, gx, gy) * 0.9995f;
+              const float clb = tk_cell_min_sq_2d(sdc_x, sdc_y, ox, oy, gx, gy);
               if (clb > tau_f) continue;
               const double cx_lo = ox_d + static_cast<double>(gx) * kTkCellSize;
               const double cx_hi = cx_lo + kTkCellSize;
@@ -2540,8 +2640,8 @@ struct VmaxScenarioGrid {
         if (cand.size() >= compact_thresh) compact();
       };
 
-      const int32_t gcx = clamp_i32(static_cast<int32_t>(std::floor((sdc_x - ox) * kTkInvCellSize)), 0, kTkG - 1);
-      const int32_t gcy = clamp_i32(static_cast<int32_t>(std::floor((sdc_y - oy) * kTkInvCellSize)), 0, kTkG - 1);
+      const int32_t gcx = safe_floor_clamp_tk(sdc_x, ox);
+      const int32_t gcy = safe_floor_clamp_tk(sdc_y, oy);
       const int32_t max_r = std::max(std::max(gcx, kTkG - 1 - gcx), std::max(gcy, kTkG - 1 - gcy));
       bool need_more = true;
 
@@ -2560,7 +2660,7 @@ struct VmaxScenarioGrid {
             const int32_t gx = __builtin_ctzll(rm);
             rm &= rm - 1ULL;
             if (std::isfinite(tau_f)) {
-              const float clb = tk_cell_min_sq_2d(sdc_x, sdc_y, ox, oy, gx, gy) * 0.9995f;
+              const float clb = tk_cell_min_sq_2d(sdc_x, sdc_y, ox, oy, gx, gy);
               if (clb > tau_f) continue;
             }
             scan_cell(gy * kTkG + gx);
@@ -2793,7 +2893,9 @@ struct VmaxScenarioStatic {
     if (last_iso) {
       double dlx = qx - static_cast<double>(px[L - 1]), dly = qy - static_cast<double>(py[L - 1]);
       double lsq = dlx * dlx + dly * dly;
-      if (lsq < msq) { msq = lsq; best_k = L - 1; best_t = 0.0; best_seg = false; }
+      double lsq_c = std::isnan(lsq) ? -INFINITY : lsq;
+      double cur_c = std::isnan(msq) ? -INFINITY : msq;
+      if (lsq_c < cur_c) { msq = lsq_c; best_k = L - 1; best_t = 0.0; best_seg = false; }
     }
     if (best_k == INT32_MAX) {
       out_msq = INFINITY; out_idx = 0; out_t = 0.0; out_is_seg = false;
@@ -2913,8 +3015,9 @@ struct VmaxScenarioStatic {
       if (t < 0.0) t = 0.0; else if (t > 1.0) t = 1.0;
       double dx = qx - (p0x + t * vx), dy = qy - (p0y + t * vy);
       double d2 = dx * dx + dy * dy;
-      if (argmin_better_f64(d2, k, best_d2, best_seg)) {
-        best_d2 = d2; best_seg = k; best_t = t;
+      double d2_c = std::isnan(d2) ? -INFINITY : d2;
+      if (argmin_better_f64(d2_c, k, best_d2, best_seg)) {
+        best_d2 = d2_c; best_seg = k; best_t = t;
       }
     };
     const int32_t c_lim = (k_lim + 31) >> 5;
@@ -2968,9 +3071,10 @@ struct VmaxScenarioStatic {
       const float* log_x_sdc, const float* log_y_sdc, const uint8_t* log_v_sdc,
       int32_t T, bool is_math) const {
     if (!qv) return 0.0;
-    const int32_t M_exp = T - 10;
-    const float* ex = log_x_sdc + 10;
-    const float* ey = log_y_sdc + 10;
+    const int32_t t_prog0 = std::min(10, T - 1);
+    const int32_t M_exp = T - t_prog0;
+    const float* ex = log_x_sdc + t_prog0;
+    const float* ey = log_y_sdc + t_prog0;
     if (!is_math) {
       float bd = INFINITY;
       int32_t bi = INT32_MAX;
@@ -2981,7 +3085,7 @@ struct VmaxScenarioStatic {
       }
       return static_cast<double>(exp_cum[static_cast<size_t>((bi == INT32_MAX) ? 0 : bi)]);
     }
-    const uint8_t* ev = log_v_sdc + 10;
+    const uint8_t* ev = log_v_sdc + t_prog0;
     double msq = INFINITY, pt = 0.0;
     int32_t seg_idx = 0;
     bool is_seg = false;
@@ -3013,22 +3117,22 @@ struct VmaxScenarioStatic {
       if (is_sdc[b_obj + j]) {
         if (!hs) { si = j; hs = 1; }
         cnt_sdc++;
-      } else {
-        const uint8_t* jv = lv + (b_obj + j) * T;
-        bool any_v = false;
-        int32_t t = 0;
-#if VM_CPU_HAVE_X86_SIMD
-        if (g_has_avx2) {
-          for (; t + 32 <= T; t += 32) {
-            if (avx2_nonzero_mask32(jv + t) != 0u) { any_v = true; break; }
-          }
-        }
-#endif
-        if (!any_v) {
-          for (; t < T; ++t) { if (jv[t]) { any_v = true; break; } }
-        }
-        if (any_v) active_others.push_back(j);
+        if (j == si) continue;
       }
+      const uint8_t* jv = lv + (b_obj + j) * T;
+      bool any_v = false;
+      int32_t t = 0;
+#if VM_CPU_HAVE_X86_SIMD
+      if (g_has_avx2) {
+        for (; t + 32 <= T; t += 32) {
+          if (avx2_nonzero_mask32(jv + t) != 0u) { any_v = true; break; }
+        }
+      }
+#endif
+      if (!any_v) {
+        for (; t < T; ++t) { if (jv[t]) { any_v = true; break; } }
+      }
+      if (any_v) active_others.push_back(j);
     }
     sdc_idx = si;
     has_sdc = hs;
@@ -3045,30 +3149,32 @@ struct VmaxScenarioStatic {
 
     exp_cum.assign(static_cast<size_t>(T), 0.0f);
     exp_cum_f64.assign(static_cast<size_t>(T), 0.0);
-    const int32_t M_exp = T - 10;
-    const int64_t off10 = off_sdc + 10;
+    const int32_t t_prog0 = std::min(10, T - 1);
+    const int32_t M_exp = T - t_prog0;
+    const int64_t off10 = off_sdc + t_prog0;
     const int32_t n_diff = std::max(0, M_exp - 1);
-    float d32_buf[128];
+    std::vector<float> d32_buf(static_cast<size_t>(n_diff));
     double acc64 = 0.0;
     for (int32_t k = 1; k < M_exp; ++k) {
       const float dx = lx[off10 + k] - lx[off10 + k - 1];
       const float dy = ly[off10 + k] - ly[off10 + k - 1];
-      d32_buf[k - 1] = xla_hypot_f32(dx, dy);
+      d32_buf[static_cast<size_t>(k - 1)] = xla_hypot_f32(dx, dy);
       acc64 += std::hypot(static_cast<double>(lx[off10 + k]) - static_cast<double>(lx[off10 + k - 1]),
                           static_cast<double>(ly[off10 + k]) - static_cast<double>(ly[off10 + k - 1]));
       exp_cum_f64[static_cast<size_t>(k)] = acc64;
     }
     // Match XLA CPU ReduceWindowRewriter (base_length=16 blocked prefix sum) 0-ULP bit-for-bit!
-    float blk_tot[16];
+    const int32_t n_blk_cap = (n_diff + 15) / 16;
+    std::vector<float> blk_tot(static_cast<size_t>(n_blk_cap), 0.0f);
     int32_t n_blk = 0;
     for (int32_t b0 = 0; b0 < n_diff; b0 += 16) {
       const int32_t blen = std::min(16, n_diff - b0);
       float s = 0.0f;
       for (int32_t j = 0; j < blen; ++j) {
-        s += d32_buf[b0 + j];
+        s += d32_buf[static_cast<size_t>(b0 + j)];
         exp_cum[static_cast<size_t>(b0 + j + 1)] = s;
       }
-      blk_tot[n_blk++] = s;
+      blk_tot[static_cast<size_t>(n_blk++)] = s;
     }
     float pref = 0.0f;
     for (int32_t bi = 0; bi < n_blk; ++bi) {
@@ -3079,7 +3185,7 @@ struct VmaxScenarioStatic {
           exp_cum[static_cast<size_t>(b0 + j + 1)] += pref;
         }
       }
-      pref += blk_tot[bi];
+      pref += blk_tot[static_cast<size_t>(bi)];
     }
     const float last32 = (n_diff > 0) ? exp_cum[static_cast<size_t>(n_diff)] : 0.0f;
     for (int32_t k = M_exp; k < T; ++k) {
@@ -3403,7 +3509,9 @@ static inline void eval_vmax_step_metrics(
     const VmaxScenarioGrid& grid, const VmaxScenarioStatic& st,
     bool use_cached_rl_prev, int32_t cached_prev_rl_id,
     bool is_math,
-    VmaxStepMetricsOut& out) {
+    VmaxStepMetricsOut& out,
+    const uint8_t* tl_valid = nullptr,
+    int32_t allow_inj = 1) {
   const int32_t t_prev = clamp_i32(t_cur - 1, 0, T - 1);
   const int32_t t_dim = (t_cur <= t0) ? t_cur : t0;
   const int32_t t_dim_prev = (t_prev <= t0) ? t_prev : t0;
@@ -3549,13 +3657,16 @@ static inline void eval_vmax_step_metrics(
       if (rdx == 0.0 && rdy == 0.0) return 0.0;
       float rdx_f = bx - rear_x, rdy_f = by - rear_y;
       float nrm_f = std::sqrt(rdx_f * rdx_f + rdy_f * rdy_f);
-      return static_cast<double>(acos_exact_f32((rdx_f * ca + rdy_f * sa) / nrm_f));
+      float dot_f = (rdx_f * ca + rdy_f * sa) / nrm_f;
+      if (dot_f < -1.0f) dot_f = -1.0f; else if (dot_f > 1.0f) dot_f = 1.0f;
+      return static_cast<double>(acos_exact_f32(dot_f));
     };
 
     for (int32_t j : st.active_others) {
       if (j == st.sdc_idx) continue;
-      const int64_t joff = (b_obj + j) * T + t_cur;
-      if (!log_v[joff]) continue;
+      const int64_t jbase = (b_obj + j) * T;
+      const int64_t joff = jbase + t_cur;
+      if (!non_sdc_valid_cpu(log_v, jbase, t0, t_cur, allow_inj)) continue;
       const int64_t jdim = (b_obj + j) * T + t_dim;
       const float lb = log_l[jdim], wb = log_w[jdim];
       const float hlb = 0.5f * std::fabs(lb), hwb = 0.5f * std::fabs(wb);
@@ -3586,7 +3697,7 @@ static inline void eval_vmax_step_metrics(
           cb = cos_exact_f32(yawb); sb_ang = sin_exact_f32(yawb); have_cs = true;
           hit_ov = sat_overlap_algo_f32(ex, ey, hla, hwa, ca, sa, xb, yb, hlb, hwb, cb, sb_ang);
         }
-        if (hit_ov) any_ov = true;
+        if (hit_ov && !is_sdc[b_obj + j]) any_ov = true;
       }
 
       if (hit_ov && (is_math || j >= 1)) {
@@ -3727,6 +3838,7 @@ static inline void eval_vmax_step_metrics(
       const int64_t tl_base = static_cast<int64_t>(b) * N_tl;
       for (int32_t k = 0; k < N_tl; ++k) {
         const int64_t toff = (tl_base + k) * T + t_cur;
+        if (is_math && tl_valid != nullptr && !tl_valid[toff]) continue;
         const int32_t tst = tl_state[toff];
         if ((tst == 1 || tst == 4 || tst == 7) && tl_lane_ids[toff] == cur_id) {
           closed_hit = true; break;
@@ -3747,15 +3859,17 @@ static inline void eval_vmax_step_metrics(
     const int32_t* sp_ib = sp_ids + sp_base;
     const bool q_fin = std::isfinite(sx) && std::isfinite(sy);
 
-    auto path_lb_sq = [&](int32_t p, float pad) -> float {
+    auto path_lb_sq = [&](int32_t p, float pad) -> double {
       const PathChunkBBox& bb = st.path_bb[static_cast<size_t>(p)];
       if (bb.min_x == INFINITY) return INFINITY;
       if (!q_fin || !std::isfinite(bb.min_x)) return -INFINITY;
-      const float dx = (sx < bb.min_x - pad) ? ((bb.min_x - pad) - sx)
-                                             : ((sx > bb.max_x + pad) ? (sx - (bb.max_x + pad)) : 0.0f);
-      const float dy = (sy < bb.min_y - pad) ? ((bb.min_y - pad) - sy)
-                                             : ((sy > bb.max_y + pad) ? (sy - (bb.max_y + pad)) : 0.0f);
-      return (dx * dx + dy * dy) * 0.9995f;
+      const double sxd = static_cast<double>(sx), syd = static_cast<double>(sy);
+      const double padd = static_cast<double>(pad);
+      const double mnx = static_cast<double>(bb.min_x) - padd, mxx = static_cast<double>(bb.max_x) + padd;
+      const double mny = static_cast<double>(bb.min_y) - padd, mxy = static_cast<double>(bb.max_y) + padd;
+      const double dx = (sxd < mnx) ? (mnx - sxd) : ((sxd > mxx) ? (sxd - mxx) : 0.0);
+      const double dy = (syd < mny) ? (mny - syd) : ((syd > mxy) ? (syd - mxy) : 0.0);
+      return (dx * dx + dy * dy) * 0.9995;
     };
 
     if (is_math) {
@@ -3844,6 +3958,23 @@ static inline void eval_vmax_step_metrics(
   // Step projection for [13] progress_ratio_nuplan
   out.step_proj = st.eval_progress_proj(
       ex, ey, esv_raw, log_x + off_sdc_log, log_y + off_sdc_log, log_v + off_sdc_log, T, is_math);
+
+  if (is_math && !st.has_sdc) {
+    out.m[0] = 0.0f;
+    out.m[1] = 0.0f;
+    out.m[2] = 0.0f;
+    out.m[3] = 0.0f;
+    out.m[4] = 0.0f;
+    out.m[5] = 0.0f;
+    out.m[6] = 0.0f;
+    out.m[7] = 5.0f;
+    out.m[8] = 0.0f;
+    out.m[9] = 0.0f;
+    out.m[10] = 0.0f;
+    out.m[11] = 0.0f;
+    out.m[12] = 0.0f;
+    out.step_proj = 0.0;
+  }
 }
 
 /* ---------------- Exact VecFeaturesExtractor & StateWindow Extractors ---------------- */
@@ -3881,13 +4012,14 @@ static inline void extract_vec_obs_one(
     const uint8_t* tl_valid,
     const VmaxScenarioGrid& grid, const VmaxScenarioStatic& st,
     const ObsConfig& cfg, bool is_math,
-    float* out_obs_b) {
+    float* out_obs_b,
+    int32_t allow_inj = 1) {
   const int64_t b_obj = static_cast<int64_t>(b) * N;
   const int64_t base_p = static_cast<int64_t>(b) * P;
   const float sdc_x = sdc_buf_b[0 * T + t_cur];
   const float sdc_y = sdc_buf_b[1 * T + t_cur];
   const float sdc_yaw = sdc_buf_b[4 * T + t_cur];
-  const bool pose_valid = (sdc_buf_b[5 * T + t_cur] != 0.0f);
+  const bool pose_valid = (sdc_buf_b[5 * T + t_cur] != 0.0f) && (!is_math || st.has_sdc != 0);
   const float pose_yaw = -sdc_yaw;
   const float pc = cos_exact_f32(pose_yaw);
   const float ps = sin_exact_f32(pose_yaw);
@@ -3938,8 +4070,9 @@ static inline void extract_vec_obs_one(
       }
       for (int32_t j : st.active_others) {
         if (j >= n_lim) continue;
-        const int64_t joff = (b_obj + j) * T + t_last;
-        if (!log_v[joff]) continue;
+        const int64_t jbase = (b_obj + j) * T;
+        const int64_t joff = jbase + t_last;
+        if (!non_sdc_valid_cpu(log_v, jbase, t0, t_last, allow_inj)) continue;
         float lx, ly;
         to_ego_xy(log_x[joff], log_y[joff], lx, ly);
         const float sq = xla_fmaf(lx, lx, ly * ly);
@@ -3954,8 +4087,11 @@ static inline void extract_vec_obs_one(
     } else {
       for (int32_t j = 0; j < n_lim; ++j) {
         const bool is_ctrl = (st.has_sdc != 0) && (j == st.sdc_idx);
-        const int64_t joff = (b_obj + j) * T + t_last;
-        const bool v = (is_ctrl ? (sdc_buf_b[5 * T + t_last] != 0.0f) : (log_v[joff] != 0)) && pose_valid;
+        const int64_t jbase = (b_obj + j) * T;
+        const int64_t joff = jbase + t_last;
+        const bool v = (is_ctrl
+            ? (sdc_buf_b[5 * T + t_last] != 0.0f)
+            : non_sdc_valid_cpu(log_v, jbase, t0, t_last, allow_inj)) && pose_valid;
         uint32_t k = kInfKey;
         if (v) {
           const float gx = is_ctrl ? sdc_buf_b[0 * T + t_last] : log_x[joff];
@@ -3977,14 +4113,17 @@ static inline void extract_vec_obs_one(
       for (int32_t h = 0; h < H; ++h) {
         const int32_t ts = start_t + h;
         const int32_t tdim = (ts <= t0) ? ts : t0;
-        const int64_t joff = (b_obj + j) * T + ts;
-        const int64_t jdim = (b_obj + j) * T + tdim;
+        const int64_t jbase = (b_obj + j) * T;
+        const int64_t joff = jbase + ts;
+        const int64_t jdim = jbase + tdim;
         const float gx = is_ctrl ? sdc_buf_b[0 * T + ts] : log_x[joff];
         const float gy = is_ctrl ? sdc_buf_b[1 * T + ts] : log_y[joff];
         const float gvx = is_ctrl ? sdc_buf_b[2 * T + ts] : log_vx[joff];
         const float gvy = is_ctrl ? sdc_buf_b[3 * T + ts] : log_vy[joff];
         const float gyaw = is_ctrl ? sdc_buf_b[4 * T + ts] : log_yaw[joff];
-        const bool gv = (is_ctrl ? (sdc_buf_b[5 * T + ts] != 0.0f) : (log_v[joff] != 0)) && pose_valid;
+        const bool gv = (is_ctrl
+            ? (sdc_buf_b[5 * T + ts] != 0.0f)
+            : non_sdc_valid_cpu(log_v, jbase, t0, ts, allow_inj)) && pose_valid;
         float lx, ly;
         to_ego_xy(gx, gy, lx, ly);
         const float lvx = xla_fmaf(gvx, pc, gvy * (-ps));
@@ -4000,8 +4139,9 @@ static inline void extract_vec_obs_one(
             dst[c++] = clamp_nan_f32(lx, -cfg.max_meters, cfg.max_meters) * inv_max_m;
             dst[c++] = clamp_nan_f32(ly, -cfg.max_meters, cfg.max_meters) * inv_max_m;
           } else if (fc == 2) {
-            dst[c++] = clamp_nan_f32(lvx, 0.0f, 30.0f) * kInvMaxSpd;
-            dst[c++] = clamp_nan_f32(lvy, 0.0f, 30.0f) * kInvMaxSpd;
+            const float vmin = is_math ? -30.0f : 0.0f;
+            dst[c++] = clamp_nan_f32(lvx, vmin, 30.0f) * kInvMaxSpd;
+            dst[c++] = clamp_nan_f32(lvy, vmin, 30.0f) * kInvMaxSpd;
           } else if (fc == 3) {
             dst[c++] = gyaw + pose_yaw;
           } else if (fc == 4) {
@@ -4074,9 +4214,16 @@ static inline void extract_vec_obs_one(
           dst[c++] = xla_fmaf(rdx, ps, rdy * pc);
         } else if (fc == 3) {
           int32_t rt = pi_ok ? rg_types[base_p + pi] : 0;
-          if (rt < 0) rt += 20;
-          rt = clamp_i32(rt, 0, 19);
-          const int32_t mapped = static_cast<int32_t>(kRgTypeMap[rt]);
+          int32_t mapped;
+          if (is_math) {
+            if (rt < 0) rt += 21;
+            rt = clamp_i32(rt, 0, 20);
+            mapped = static_cast<int32_t>(kRgTypeMapMath[rt]);
+          } else {
+            if (rt < 0) rt += 20;
+            rt = clamp_i32(rt, 0, 19);
+            mapped = static_cast<int32_t>(kRgTypeMap[rt]);
+          }
           for (int col = 1; col <= 8; ++col) dst[c++] = (mapped == col) ? 1.0f : 0.0f;
         } else if (fc == 4) {
           dst[c++] = pi_ok ? static_cast<float>(rg_ids[base_p + pi]) : 0.0f;
@@ -4212,7 +4359,8 @@ static inline void extract_state_window_one(
     const float* sdc_buf_b,
     const float* log_x, const float* log_y, const float* log_vx, const float* log_vy,
     const float* log_yaw, const float* log_l, const float* log_w, const uint8_t* log_v,
-    float* out_vals_b, uint8_t* out_valid_b, int32_t* out_start_b) {
+    float* out_vals_b, uint8_t* out_valid_b, int32_t* out_start_b,
+    int32_t allow_inj = 1) {
   const int32_t start_t = clamp_i32(t_cur - H + 1, 0, T - H);
   *out_start_b = start_t;
   const int64_t b_nt = static_cast<int64_t>(b) * N * T;
@@ -4271,7 +4419,15 @@ static inline void extract_state_window_one(
       }
     }
     const uint8_t* lvb = log_v + b_nt + start_t;
-    if (H == 11) {
+    if (!allow_inj && start_t + H - 1 > t0) {
+      for (int32_t n = 0; n < N; ++n) {
+        const int64_t row = b_nt + static_cast<int64_t>(n) * T;
+        uint8_t* dr = out_valid_b + static_cast<int64_t>(n) * H;
+        for (int32_t h = 0; h < H; ++h) {
+          dr[h] = non_sdc_valid_cpu(log_v, row, t0, start_t + h, allow_inj) ? 1u : 0u;
+        }
+      }
+    } else if (H == 11) {
       for (int32_t n = 0; n < N; ++n) {
         const uint8_t* s = lvb + static_cast<int64_t>(n) * T;
         uint8_t* dr = out_valid_b + static_cast<int64_t>(n) * 11;
@@ -4311,7 +4467,9 @@ static inline void extract_state_window_one(
         out_vals_b[4 * nh + di] = is_ctrl ? sdc_buf_b[3 * T + ts] : log_vy[row + ts];
         out_vals_b[5 * nh + di] = log_l[row + td];
         out_vals_b[6 * nh + di] = log_w[row + td];
-        out_valid_b[di] = is_ctrl ? ((sdc_buf_b[5 * T + ts] != 0.0f) ? 1u : 0u) : (log_v[row + ts] ? 1u : 0u);
+        out_valid_b[di] = is_ctrl
+            ? ((sdc_buf_b[5 * T + ts] != 0.0f) ? 1u : 0u)
+            : (non_sdc_valid_cpu(log_v, row, t0, ts, allow_inj) ? 1u : 0u);
       }
     }
   }
@@ -4620,9 +4778,10 @@ static PyObject* VmaxCpuSession_reset(VmaxCpuSessionObject* self, PyObject* args
           rg_x + bp, rg_y + bp, rg_z + bp, rg_dx + bp, rg_dy + bp,
           rg_types + bp, rg_ids + bp, rg_valid + bp, P, ex0, ey0, need_other, is_math);
 
-      // Initial prog_max at t=10
-      double p0 = st.eval_progress_proj(
-          lx[off_sdc + 10], ly[off_sdc + 10], lv[off_sdc + 10],
+      // Initial prog_max at t_prog0
+      const int32_t t_prog0 = std::min(10, T - 1);
+      double p0 = (is_math && !st.has_sdc) ? 0.0 : st.eval_progress_proj(
+          lx[off_sdc + t_prog0], ly[off_sdc + t_prog0], lv[off_sdc + t_prog0],
           lx + off_sdc, ly + off_sdc, lv + off_sdc, T, is_math);
       d->prog_max[static_cast<size_t>(b)] = fmaxd_nan(0.0, p0);
 
@@ -4850,14 +5009,18 @@ static PyObject* VmaxCpuSession_step(VmaxCpuSessionObject* self, PyObject* args)
             rg_x, rg_y, rg_z, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
             sp_x, sp_y, sp_arc, sp_ids, sp_valid, sp_onr, tl_st, tl_ids,
             d->grids[static_cast<size_t>(b)], st, true, d->prev_rl[static_cast<size_t>(b)],
-            is_math, mo);
+            is_math, mo, tl_v, d->allow_inj);
         const double new_pmax = fmaxd_nan(d->prog_max[static_cast<size_t>(b)], mo.step_proj);
         d->prog_max[static_cast<size_t>(b)] = new_pmax;
-        if (is_math) {
-          const double tot = st.exp_cum_f64[static_cast<size_t>(T - 11)];
+        const int32_t t_prog0 = std::min(10, T - 1);
+        const size_t tot_idx = static_cast<size_t>(std::max(0, T - 1 - t_prog0));
+        if (is_math && !st.has_sdc) {
+          mo.m[13] = 0.0f;
+        } else if (is_math) {
+          const double tot = st.exp_cum_f64[tot_idx];
           mo.m[13] = (tot < 0.5) ? 1.0f : static_cast<float>(new_pmax / tot);
         } else {
-          const float tot = st.exp_cum[static_cast<size_t>(T - 11)];
+          const float tot = st.exp_cum[tot_idx];
           mo.m[13] = (tot < 0.5f) ? 1.0f : (static_cast<float>(new_pmax) / tot);
         }
         d->prev_rl[static_cast<size_t>(b)] = mo.cur_rl_id;
@@ -4885,7 +5048,7 @@ static PyObject* VmaxCpuSession_step(VmaxCpuSessionObject* self, PyObject* args)
                 rg_x, rg_y, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
                 sp_x, sp_y, sp_valid, sp_onr, tl_x, tl_y, tl_st, tl_ids, tl_v,
                 d->grids[static_cast<size_t>(b)], d->statics[static_cast<size_t>(b)],
-                d->obs_cfg, is_math, ob_cache);
+                d->obs_cfg, is_math, ob_cache, d->allow_inj);
           }
           if (c->has_out[0]) {
             std::memcpy(static_cast<float*>(c->out_b[0].buf) + static_cast<int64_t>(b) * d->obs_cfg.obs_dim,
@@ -4903,7 +5066,7 @@ static PyObject* VmaxCpuSession_step(VmaxCpuSessionObject* self, PyObject* args)
                 lx, ly, lvx, lvy, lyaw, ll, lw, lv,
                 static_cast<float*>(c->out_b[1].buf) + static_cast<int64_t>(b) * v_str,
                 static_cast<uint8_t*>(c->out_b[2].buf) + static_cast<int64_t>(b) * m_str,
-                static_cast<int32_t*>(c->out_b[3].buf) + b);
+                static_cast<int32_t*>(c->out_b[3].buf) + b, d->allow_inj);
           }
         }
       }
@@ -5027,7 +5190,7 @@ struct VmaxExpertCoreArgs {
   const int32_t* rg_ids; const int32_t* rg_types; const uint8_t* rg_valid;
   const float* sp_x; const float* sp_y; const float* sp_arc;
   const int32_t* sp_ids; const uint8_t* sp_valid; const uint8_t* sp_on_route;
-  const int32_t* tl_state; const int32_t* tl_lane_ids;
+  const int32_t* tl_state; const int32_t* tl_lane_ids; const uint8_t* tl_valid;
   float* out_ep; int32_t* out_steps;
   int32_t B, N, T, P, M_paths, L_pts, N_tl;
   int32_t action_mode, init_steps, num_steps, norm_act, allow_inj, term_mask, math_exact;
@@ -5148,7 +5311,7 @@ static void run_vmax_expert_episode_core(const VmaxExpertCoreArgs& a) {
   // - Thread-local VmaxScenarioGrid & VmaxScenarioStatic stay L2-resident
   // - Cached prev_rl_id halves run_red_light searches
   // - Early exit on termination skips all post-termination metric evaluations!
-  if (B >= 16 || g_pool.desired_threads <= 1) {
+  if (B >= 16 || g_pool.desired_threads.load(std::memory_order_relaxed) <= 1) {
     struct FusedCtx { const VmaxExpertCoreArgs* a; } fctx{&a};
     g_pool.parallel_for(B, 1, [](void* raw, int b0, int b1) {
       const auto& a = *static_cast<FusedCtx*>(raw)->a;
@@ -5179,8 +5342,10 @@ static void run_vmax_expert_episode_core(const VmaxExpertCoreArgs& a) {
         tl_grid.build(a.rg_x + bp, a.rg_y + bp, a.rg_z + bp, a.rg_dx + bp, a.rg_dy + bp,
                       a.rg_types + bp, a.rg_ids + bp, a.rg_valid + bp, P, ex0, ey0, false, is_math);
 
-        double run_max = fmaxd_nan(0.0, tl_st.eval_progress_proj(
-            a.lx[off_sdc + 10], a.ly[off_sdc + 10], a.lv[off_sdc + 10],
+        const int32_t t_prog0 = std::min(10, T - 1);
+        const size_t tot_idx = static_cast<size_t>(std::max(0, T - 1 - t_prog0));
+        double run_max = (is_math && !tl_st.has_sdc) ? 0.0 : fmaxd_nan(0.0, tl_st.eval_progress_proj(
+            a.lx[off_sdc + t_prog0], a.ly[off_sdc + t_prog0], a.lv[off_sdc + t_prog0],
             a.lx + off_sdc, a.ly + off_sdc, a.lv + off_sdc, T, is_math));
         const float hl0 = 0.5f * a.ll[off_sdc + t0];
         const float fx0 = sb[0 * T + t0] + hl0 * cs32[0 * T + t0];
@@ -5197,14 +5362,17 @@ static void run_vmax_expert_episode_core(const VmaxExpertCoreArgs& a) {
               a.lx, a.ly, a.lz, a.lvx, a.lvy, a.lyaw, a.ll, a.lw, a.lv, a.is_sdc, a.obj_types,
               a.rg_x, a.rg_y, a.rg_z, a.rg_dx, a.rg_dy, a.rg_ids, a.rg_types, a.rg_valid,
               a.sp_x, a.sp_y, a.sp_arc, a.sp_ids, a.sp_valid, a.sp_on_route,
-              a.tl_state, a.tl_lane_ids, tl_grid, tl_st, true, prev_rl, is_math, mo);
+              a.tl_state, a.tl_lane_ids, tl_grid, tl_st, true, prev_rl, is_math, mo,
+              a.tl_valid, a.allow_inj);
           prev_rl = mo.cur_rl_id;
           run_max = fmaxd_nan(run_max, mo.step_proj);
-          if (is_math) {
-            double tot = tl_st.exp_cum_f64[static_cast<size_t>(T - 11)];
+          if (is_math && !tl_st.has_sdc) {
+            mo.m[13] = 0.0f;
+          } else if (is_math) {
+            double tot = tl_st.exp_cum_f64[tot_idx];
             mo.m[13] = (tot < 0.5) ? 1.0f : static_cast<float>(run_max / tot);
           } else {
-            float tot = tl_st.exp_cum[static_cast<size_t>(T - 11)];
+            float tot = tl_st.exp_cum[tot_idx];
             mo.m[13] = (tot < 0.5f) ? 1.0f : (static_cast<float>(run_max) / tot);
           }
           float tsum = 0.0f;
@@ -5266,8 +5434,9 @@ static void run_vmax_expert_episode_core(const VmaxExpertCoreArgs& a) {
       const float ey0 = st.has_sdc ? a.ly[off_sdc + t0] : 0.0f;
       c->grids[b].build(a.rg_x + bp, a.rg_y + bp, a.rg_z + bp, a.rg_dx + bp, a.rg_dy + bp,
                         a.rg_types + bp, a.rg_ids + bp, a.rg_valid + bp, P, ex0, ey0, false, is_math);
-      c->step_proj[static_cast<int64_t>(b) * (S + 1) + S] = st.eval_progress_proj(
-          a.lx[off_sdc + 10], a.ly[off_sdc + 10], a.lv[off_sdc + 10],
+      const int32_t t_prog0 = std::min(10, T - 1);
+      c->step_proj[static_cast<int64_t>(b) * (S + 1) + S] = (is_math && !st.has_sdc) ? 0.0 : st.eval_progress_proj(
+          a.lx[off_sdc + t_prog0], a.ly[off_sdc + t_prog0], a.lv[off_sdc + t_prog0],
           a.lx + off_sdc, a.ly + off_sdc, a.lv + off_sdc, T, is_math);
     }
   }, &p1);
@@ -5282,7 +5451,8 @@ static void run_vmax_expert_episode_core(const VmaxExpertCoreArgs& a) {
        g_vmax_ffi_scratch.sdc_buf.data(), g_vmax_ffi_scratch.step_proj.data()};
 
   const int total_bs = B * S;
-  const int chunk_bs = std::max(1, std::min(16, total_bs / std::max(1, g_pool.desired_threads * 4)));
+  const int chunk_bs = std::max(
+      1, std::min(16, total_bs / std::max(1, g_pool.desired_threads.load(std::memory_order_relaxed) * 4)));
   g_pool.parallel_for(total_bs, chunk_bs, [](void* raw, int k0, int k1) {
     auto* c = static_cast<P2Ctx*>(raw);
     const auto& a = *c->a;
@@ -5299,7 +5469,7 @@ static void run_vmax_expert_episode_core(const VmaxExpertCoreArgs& a) {
           a.rg_x, a.rg_y, a.rg_z, a.rg_dx, a.rg_dy, a.rg_ids, a.rg_types, a.rg_valid,
           a.sp_x, a.sp_y, a.sp_arc, a.sp_ids, a.sp_valid, a.sp_on_route,
           a.tl_state, a.tl_lane_ids,
-          c->grids[b], c->statics[b], false, 0, is_math, mo);
+          c->grids[b], c->statics[b], false, 0, is_math, mo, a.tl_valid, a.allow_inj);
       for (int m = 0; m < 13; ++m) {
         a.out_ep[(static_cast<int64_t>(m) * B + b) * S + s] = mo.m[m];
       }
@@ -5308,6 +5478,8 @@ static void run_vmax_expert_episode_core(const VmaxExpertCoreArgs& a) {
   }, &p2);
 
   const bool is_math = (a.math_exact != 0);
+  const int32_t t_prog0 = std::min(10, T - 1);
+  const size_t tot_idx = static_cast<size_t>(std::max(0, T - 1 - t_prog0));
   for (int32_t b = 0; b < B; ++b) {
     const auto& st = g_vmax_ffi_scratch.statics[static_cast<size_t>(b)];
     double run_max = fmaxd_nan(0.0, g_vmax_ffi_scratch.step_proj[static_cast<size_t>(b) * (S + 1) + S]);
@@ -5315,11 +5487,13 @@ static void run_vmax_expert_episode_core(const VmaxExpertCoreArgs& a) {
     for (int32_t s = 0; s < S; ++s) {
       run_max = fmaxd_nan(run_max, g_vmax_ffi_scratch.step_proj[static_cast<size_t>(b) * (S + 1) + s]);
       float pr;
-      if (is_math) {
-        double tot = st.exp_cum_f64[static_cast<size_t>(T - 11)];
+      if (is_math && !st.has_sdc) {
+        pr = 0.0f;
+      } else if (is_math) {
+        double tot = st.exp_cum_f64[tot_idx];
         pr = (tot < 0.5) ? 1.0f : static_cast<float>(run_max / tot);
       } else {
-        float tot = st.exp_cum[static_cast<size_t>(T - 11)];
+        float tot = st.exp_cum[tot_idx];
         pr = (tot < 0.5f) ? 1.0f : (static_cast<float>(run_max) / tot);
       }
       a.out_ep[(13LL * B + b) * S + s] = pr;
@@ -5350,17 +5524,20 @@ ffi::Error VmaxExpertEpisodeCpuImpl(
     ffi::Buffer<ffi::S32> rg_ids, ffi::Buffer<ffi::S32> rg_types, ffi::Buffer<ffi::PRED> rg_valid,
     ffi::Buffer<ffi::F32> sp_x, ffi::Buffer<ffi::F32> sp_y, ffi::Buffer<ffi::F32> sp_arc,
     ffi::Buffer<ffi::S32> sp_ids, ffi::Buffer<ffi::PRED> sp_valid, ffi::Buffer<ffi::PRED> sp_on_route,
-    ffi::Buffer<ffi::S32> tl_state, ffi::Buffer<ffi::S32> tl_lane_ids,
+    ffi::Buffer<ffi::S32> tl_state, ffi::Buffer<ffi::S32> tl_lane_ids, ffi::Buffer<ffi::PRED> tl_valid,
     ffi::ResultBuffer<ffi::F32> out_ep_metrics,
     ffi::ResultBuffer<ffi::S32> out_steps_done,
     int32_t action_mode, int32_t init_steps, int32_t num_steps,
-    float dt, float max_accel, float max_steering,
+    double dt, double max_accel, double max_steering,
     int32_t normalize_actions, int32_t allow_injection, int32_t term_mask, int32_t math_exact) {
   auto ld = log_x.dimensions();
   auto rgd = rg_x.dimensions();
   auto spd = sp_x.dimensions();
   auto tld = tl_state.dimensions();
-  if (ld.size() != 3 || rgd.size() != 2 || spd.size() != 3 || tld.size() != 3) {
+  auto epd = out_ep_metrics->dimensions();
+  auto std_d = out_steps_done->dimensions();
+  if (ld.size() != 3 || rgd.size() != 2 || spd.size() != 3 || tld.size() != 3 ||
+      epd.size() != 3 || std_d.size() != 1) {
     return ffi::Error::InvalidArgument("vmax_expert_episode_cpu: invalid ranks");
   }
   const int32_t B = static_cast<int32_t>(ld[0]);
@@ -5370,7 +5547,17 @@ ffi::Error VmaxExpertEpisodeCpuImpl(
   const int32_t M_paths = static_cast<int32_t>(spd[1]);
   const int32_t L_pts = static_cast<int32_t>(spd[2]);
   const int32_t N_tl = static_cast<int32_t>(tld[1]);
-  if (B <= 0 || num_steps <= 0) return ffi::Error::Success();
+  if (B < 0 || num_steps < 0 || init_steps < 1 || N < 1 || T < 1 || P < 1 ||
+      M_paths < 1 || L_pts < 1 || N_tl < 1 || init_steps + num_steps > T) {
+    return ffi::Error::InvalidArgument("vmax_expert_episode_cpu: invalid dimensions or step range");
+  }
+  if (static_cast<int32_t>(rgd[0]) != B || static_cast<int32_t>(spd[0]) != B ||
+      static_cast<int32_t>(tld[0]) != B || static_cast<int32_t>(tld[2]) != T ||
+      static_cast<int32_t>(epd[0]) != 14 || static_cast<int32_t>(epd[1]) != B ||
+      static_cast<int32_t>(epd[2]) != num_steps || static_cast<int32_t>(std_d[0]) != B) {
+    return ffi::Error::InvalidArgument("vmax_expert_episode_cpu: mismatched buffer shapes");
+  }
+  if (B == 0 || num_steps == 0) return ffi::Error::Success();
 
   VmaxExpertCoreArgs args{};
   args.lx = log_x.typed_data(); args.ly = log_y.typed_data(); args.lz = log_z.typed_data();
@@ -5388,18 +5575,17 @@ ffi::Error VmaxExpertEpisodeCpuImpl(
   args.sp_valid = reinterpret_cast<const uint8_t*>(sp_valid.typed_data());
   args.sp_on_route = reinterpret_cast<const uint8_t*>(sp_on_route.typed_data());
   args.tl_state = tl_state.typed_data(); args.tl_lane_ids = tl_lane_ids.typed_data();
+  args.tl_valid = reinterpret_cast<const uint8_t*>(tl_valid.typed_data());
   args.out_ep = out_ep_metrics->typed_data(); args.out_steps = out_steps_done->typed_data();
   args.B = B; args.N = N; args.T = T; args.P = P; args.M_paths = M_paths; args.L_pts = L_pts; args.N_tl = N_tl;
   args.action_mode = action_mode; args.init_steps = init_steps; args.num_steps = num_steps;
   args.norm_act = normalize_actions; args.allow_inj = allow_injection;
   args.term_mask = term_mask; args.math_exact = math_exact;
-  args.dt = dt;
-  args.dt_d = static_cast<double>(dt);
-  args.dt2 = static_cast<float>(args.dt_d * args.dt_d);
-  args.max_acc = max_accel; args.max_acc_d = static_cast<double>(max_accel);
-  args.max_steer = max_steering; args.max_steer_d = static_cast<double>(max_steering);
-  // Snap standard 0.1f dt to exact 0.1 in math_exact so FP64 ODE matches Python float 0.1!
-  if (std::fabs(args.dt_d - 0.1) < 1e-7) args.dt_d = 0.1;
+  args.dt_d = dt;
+  args.dt = static_cast<float>(dt);
+  args.dt2 = static_cast<float>(dt * dt);
+  args.max_acc_d = max_accel; args.max_acc = static_cast<float>(max_accel);
+  args.max_steer_d = max_steering; args.max_steer = static_cast<float>(max_steering);
 
   run_vmax_expert_episode_core(args);
   return ffi::Error::Success();
@@ -5417,10 +5603,10 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Arg<ffi::Buffer<ffi::S32>>().Arg<ffi::Buffer<ffi::S32>>().Arg<ffi::Buffer<ffi::PRED>>()
         .Arg<ffi::Buffer<ffi::F32>>().Arg<ffi::Buffer<ffi::F32>>().Arg<ffi::Buffer<ffi::F32>>()
         .Arg<ffi::Buffer<ffi::S32>>().Arg<ffi::Buffer<ffi::PRED>>().Arg<ffi::Buffer<ffi::PRED>>()
-        .Arg<ffi::Buffer<ffi::S32>>().Arg<ffi::Buffer<ffi::S32>>()
+        .Arg<ffi::Buffer<ffi::S32>>().Arg<ffi::Buffer<ffi::S32>>().Arg<ffi::Buffer<ffi::PRED>>()
         .Ret<ffi::Buffer<ffi::F32>>().Ret<ffi::Buffer<ffi::S32>>()
         .Attr<int32_t>("action_mode").Attr<int32_t>("init_steps").Attr<int32_t>("num_steps")
-        .Attr<float>("dt").Attr<float>("max_accel").Attr<float>("max_steering")
+        .Attr<double>("dt").Attr<double>("max_accel").Attr<double>("max_steering")
         .Attr<int32_t>("normalize_actions").Attr<int32_t>("allow_injection")
         .Attr<int32_t>("term_mask").Attr<int32_t>("math_exact"));
 
@@ -5433,12 +5619,12 @@ static PyObject* mod_set_num_threads(PyObject* Py_UNUSED(self), PyObject* args) 
   if (!PyArg_ParseTuple(args, "i", &n)) return nullptr;
   if (n < 1) n = 1;
   if (n > 64) n = 64;
-  g_pool.desired_threads = n;
+  g_pool.desired_threads.store(n, std::memory_order_relaxed);
   Py_RETURN_NONE;
 }
 
 static PyObject* mod_get_num_threads(PyObject* Py_UNUSED(self), PyObject* Py_UNUSED(ignored)) {
-  return PyLong_FromLong(g_pool.desired_threads);
+  return PyLong_FromLong(g_pool.desired_threads.load(std::memory_order_relaxed));
 }
 
 static PyObject* mod_shutdown_pool(PyObject* Py_UNUSED(self), PyObject* Py_UNUSED(ignored)) {
@@ -5485,6 +5671,13 @@ static struct PyModuleDef vmax_cpu_eval_module = {
 }  // namespace
 
 PyMODINIT_FUNC PyInit__cpu_eval_c(void) {
+#if VM_CPU_HAVE_POSIX
+  static bool atfork_registered = false;
+  if (!atfork_registered) {
+    pthread_atfork(vmax_pool_atfork_prepare, vmax_pool_atfork_parent, vmax_pool_atfork_child);
+    atfork_registered = true;
+  }
+#endif
 #if VM_CPU_HAVE_X86_SIMD
   __builtin_cpu_init();
   g_has_avx2 = __builtin_cpu_supports("avx2") ? 1 : 0;

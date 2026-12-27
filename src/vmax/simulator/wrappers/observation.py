@@ -186,6 +186,8 @@ class ObservationWrapper(Wrapper):
         """
         # Calculate the size analytically instead of empirically if possible
         extractor = self.features_extractor
+        if hasattr(extractor, "observation_spec"):
+            return int(extractor.observation_spec())
 
         # Get sizes from the extractor
         object_features_size = extractor.get_features_size(extractor._object_features_key)

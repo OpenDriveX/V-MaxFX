@@ -287,6 +287,18 @@ def _unpack_eval_batch(raw_item, default_batch_size: int):
     return raw_item, cur_bs
 
 
+def _select_keep_positions(
+    ep_metrics: dict,
+    steps_done,
+    keep_positions: list[int] | None,
+    valid_count: int,
+):
+    if keep_positions is None or len(keep_positions) >= valid_count:
+        return ep_metrics, steps_done, valid_count
+    sel = np.asarray(keep_positions, dtype=np.int32)
+    return {k: v[sel] for k, v in ep_metrics.items()}, steps_done[sel], len(keep_positions)
+
+
 def run_evaluation(
     env,
     data_generator,
@@ -353,7 +365,9 @@ def run_evaluation(
     rendering = render or render_pov
     _run_scenario = _build_eval_runner(env, step_fn, rendering, render_pov)
 
-    total_scenarios = 0
+    stream_index = 0
+    evaluated_scenarios = 0
+    scenario_index_set = {int(i) for i in scenario_indexes} if scenario_indexes is not None else None
     pending_batch: tuple[dict, jax.Array, int] | None = None
 
     with _mode.compute_dtype(compute_dtype):
@@ -362,25 +376,35 @@ def run_evaluation(
             if valid_count <= 0:
                 continue
 
-            # Skip scenarios if scenario_indexes is provided.
-            if scenario_indexes is not None and total_scenarios not in scenario_indexes:
-                total_scenarios += valid_count
-                continue
+            # Filter scenarios accurately even when batch_size > 1.
+            keep_positions: list[int] | None = None
+            if scenario_index_set is not None:
+                keep_positions = [i for i in range(valid_count) if (stream_index + i) in scenario_index_set]
+                if not keep_positions:
+                    stream_index += valid_count
+                    continue
 
             rng_key, scenario_key = jax.random.split(rng_key)
 
             if rendering:
                 images, _steps_done = _run_scenario(scenario, scenario_key)
-                utils.write_video(run_path, images, total_scenarios)
+                utils.write_video(run_path, images, stream_index)
                 images.clear()
                 progress_bar.update(valid_count)
-                total_scenarios += valid_count
+                evaluated_scenarios += valid_count
+                stream_index += valid_count
             else:
                 cur_bs = int(scenario.shape[0]) if getattr(scenario, "shape", ()) else batch_size
                 scenario_key = jax.random.split(scenario_key, cur_bs)
                 # Double-buffer: dispatch current batch asynchronously on GPU while
                 # draining D2H transfer + metric reduction of the previous batch.
                 next_ep_metrics, next_steps_done = _run_scenario(scenario, scenario_key)
+                next_ep_metrics, next_steps_done, kept_count = _select_keep_positions(
+                    next_ep_metrics,
+                    next_steps_done,
+                    keep_positions,
+                    valid_count,
+                )
                 if pending_batch is not None:
                     prev_ep_metrics, prev_steps_done, prev_valid = pending_batch
                     eval_metrics = utils.append_episode_metrics(
@@ -391,8 +415,9 @@ def run_evaluation(
                         prev_valid,
                     )
                     progress_bar.update(prev_valid)
-                pending_batch = (next_ep_metrics, next_steps_done, valid_count)
-                total_scenarios += valid_count
+                pending_batch = (next_ep_metrics, next_steps_done, kept_count)
+                evaluated_scenarios += kept_count
+                stream_index += valid_count
 
     if pending_batch is not None:
         prev_ep_metrics, prev_steps_done, prev_valid = pending_batch
@@ -413,8 +438,9 @@ def run_evaluation(
     if not rendering:
         utils.write_generator_result(
             run_path,
-            total_scenarios,
+            evaluated_scenarios,
             eval_metrics,
+            termination_keys=termination_keys,
             trackio=trackio,
             trackio_dir=trackio_dir,
             trackio_project=trackio_project,
@@ -423,8 +449,8 @@ def run_evaluation(
         )
 
     print(
-        f"-> Evaluation completed: {total_scenarios} episodes in {total_time:.2f}s "
-        f"(avg {total_time / max(total_scenarios, 1):.2f}s per episode)",
+        f"-> Evaluation completed: {evaluated_scenarios} episodes in {total_time:.2f}s "
+        f"(avg {total_time / max(evaluated_scenarios, 1):.2f}s per episode)",
     )
 
     return None if rendering else eval_metrics

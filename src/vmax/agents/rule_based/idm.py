@@ -218,7 +218,7 @@ def identify_leading_agent(
     is_colliding = leading_vehicle_indices[leading_vehicle_idx] != jnp.inf
 
     arc_lengths = jnp.linalg.vector_norm(target[1:] - target[:-1], axis=-1)
-    cumulative_arc_lenghts = jnp.concatenate([jnp.zeros(2), jnp.cumsum(arc_lengths)])
+    cumulative_arc_lenghts = jnp.concatenate([jnp.zeros(1), jnp.cumsum(arc_lengths)])
 
     lead_distance = cumulative_arc_lenghts[first_collision_points[leading_vehicle_idx]]
 
@@ -255,18 +255,24 @@ def generate_smooth_trajectory(
     # Depends on the speed, velocity, and also curvature of the target
 
     target_directions = target[1:] - target[0]
-    target_directions = jnp.where(
-        target_directions == jnp.zeros_like(target_directions),
-        jnp.inf * jnp.ones_like(target_directions),
-        target_directions,
+    td_norms = jnp.linalg.vector_norm(target_directions, axis=1)
+    masked_td_norms = jnp.where(td_norms > 1e-6, td_norms, jnp.inf)
+    target_direction_idx = jnp.argmin(masked_td_norms)
+    raw_td = target_directions[target_direction_idx]
+    raw_td_norm = td_norms[target_direction_idx]
+    target_direction = jnp.where(
+        raw_td_norm > 1e-6,
+        raw_td / jnp.where(raw_td_norm > 1e-6, raw_td_norm, 1.0),
+        jnp.array([1.0, 0.0], dtype=target.dtype),
     )
 
-    target_direction_idx = jnp.argmin(jnp.linalg.vector_norm(target_directions, axis=1))
-    target_direction = target_directions[target_direction_idx]
-
-    target_direction /= jnp.linalg.vector_norm(target_direction)
-    vel_direction = jnp.hstack([vel_x, vel_y])
-    vel_direction /= jnp.linalg.vector_norm(vel_direction)
+    vel_vec = jnp.hstack([vel_x, vel_y])
+    vel_norm = jnp.linalg.vector_norm(vel_vec)
+    vel_direction = jnp.where(
+        vel_norm > 1e-6,
+        vel_vec / jnp.where(vel_norm > 1e-6, vel_norm, 1.0),
+        target_direction,
+    )
 
     alignment = jnp.dot(target_direction, vel_direction)
     alignment_scaling = 1 - alignment_factor * alignment
@@ -274,7 +280,7 @@ def generate_smooth_trajectory(
     # Max curvature of target_path
     delta_pos = target[1:] - target[:-1]
 
-    delta_yaw = jnp.arctan2(delta_pos[:, 0], delta_pos[:, 1])
+    delta_yaw = jnp.arctan2(delta_pos[:, 1], delta_pos[:, 0])
 
     delta_theta = delta_yaw[1:] - delta_yaw[:-1]
     delta_theta = jnp.where(delta_theta > jnp.pi, delta_theta - 2 * jnp.pi, delta_theta)
@@ -292,7 +298,8 @@ def generate_smooth_trajectory(
     max_curvature = jnp.max(curvature)
 
     d_merge = (d_merge_base + k_v * new_speed - curvature_factor * max_curvature) * alignment_scaling
-    h_merge = d_merge / new_speed
+    safe_new_speed = jnp.where(new_speed > 1e-6, new_speed, 1.0)
+    h_merge = jnp.where(new_speed > 1e-6, d_merge / safe_new_speed, time_horizon)
 
     h_merge = jnp.clip(h_merge, h_min, time_horizon)
     d_merge = h_merge * new_speed
@@ -302,7 +309,7 @@ def generate_smooth_trajectory(
     path_distances = path_distances.at[1:].set(
         jnp.cumsum(jnp.linalg.vector_norm(target[1:] - target[:-1], axis=1)),
     )
-    blending_index = jnp.searchsorted(path_distances, d_merge)
+    blending_index = jnp.minimum(jnp.searchsorted(path_distances, d_merge), target.shape[0] - 1)
     blending_point = target[blending_index]
 
     # Step 2: Define control points for cubic Bezier curve
@@ -327,7 +334,7 @@ def generate_smooth_trajectory(
 
     remaining_path = jnp.where(
         (indices + blending_index < target.shape[0])[:, None],
-        target[indices + blending_index],
+        target[jnp.minimum(indices + blending_index, target.shape[0] - 1)],
         target[None, -1],
     )
 

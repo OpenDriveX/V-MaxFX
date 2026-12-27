@@ -66,6 +66,23 @@ __all__ = [
 ]
 
 
+def _resolve_eval_buf_len(owner: Any, total_t: int) -> int:
+    """Compute episode metric buffer length consistently across single & batched runners."""
+    cur = getattr(getattr(owner, "func", owner), "__self__", owner)
+    has_noisy_init = False
+    visited: set[int] = set()
+    while cur is not None and id(cur) not in visited:
+        visited.add(id(cur))
+        if isinstance(cur, wrappers.NoisyInitWrapper):
+            has_noisy_init = True
+        cfg = getattr(cur, "config", None)
+        if cfg is not None and hasattr(cfg, "init_steps"):
+            eff_init = int(cfg.init_steps) + (10 if has_noisy_init else 0)
+            return max(80, total_t - eff_init)
+        cur = getattr(cur, "env", None)
+    return max(80, total_t - 11) if total_t > 11 else max(80, total_t)
+
+
 def run_scenario_jit(scenario, rng_key: jax.Array, step_fn, reset_fn):
     # Reset environment for the new scenario.
     rng_key, reset_keys = jax.random.split(rng_key)
@@ -74,10 +91,12 @@ def run_scenario_jit(scenario, rng_key: jax.Array, step_fn, reset_fn):
     env_transition = reset_fn(scenario, reset_keys)
 
     episode_metrics = {}
+    total_t = int(scenario.sim_trajectory.x.shape[-1])
+    buf_len = _resolve_eval_buf_len(reset_fn, total_t)
 
     for key, value in env_transition.metrics.items():
         # Initialize episode metrics.
-        episode_metrics[key] = jnp.full((80,), -2.0, dtype=jnp.float32)
+        episode_metrics[key] = jnp.full((buf_len,), -2.0, dtype=jnp.float32)
         # episode_metrics[key] = episode_metrics[key].at[env_transition.info["steps"][0]].set(value[0])
 
     def cond_fn(carry):
@@ -91,8 +110,9 @@ def run_scenario_jit(scenario, rng_key: jax.Array, step_fn, reset_fn):
         env_transition, _ = step_fn(env_transition, key=step_key)
 
         # Collect episode metrics.
+        write_idx = jnp.clip(env_transition.info["steps"][0] - 1, 0, buf_len - 1)
         for key, value in env_transition.metrics.items():
-            episode_metrics[key] = episode_metrics[key].at[env_transition.info["steps"][0] - 1].set(value[0])
+            episode_metrics[key] = episode_metrics[key].at[write_idx].set(value[0])
 
         return env_transition, rng_key, episode_metrics
 
@@ -248,6 +268,19 @@ def _resolve_rg_ball_config(env: Any, need_obs: bool, num_rg_points: int) -> tup
     return True, 26.0
 
 
+def _resolve_meters_box_rad(env: Any, need_obs: bool) -> float:
+    if not need_obs or not (isinstance(env, wrappers.VmapWrapper) and isinstance(env.env, wrappers.BraxWrapper)):
+        return 0.0
+    obs_wrapper = _find_obs_wrapper_for_rg_ball(env.env.env)
+    fe = obs_wrapper.features_extractor if obs_wrapper is not None else None
+    if type(fe) is VecFeaturesExtractor and fe._meters_box is not None:
+        return math.hypot(
+            max(float(fe._meters_box["front"]), float(fe._meters_box["back"])),
+            max(float(fe._meters_box["left"]), float(fe._meters_box["right"])),
+        )
+    return 0.0
+
+
 def _can_use_rg_ball_cuda(full_rg: wm_datatypes.RoadgraphPoints, cx: jax.Array, cy: jax.Array, k_ep: int) -> bool:
     p_len = full_rg.x.shape[-1]
     if p_len <= k_ep or k_ep <= 0:
@@ -269,8 +302,25 @@ def _build_rg_ball_batched(
     cx: jax.Array,
     cy: jax.Array,
     k_ep: int = _RG_BALL_K,
-) -> tuple[wm_datatypes.RoadgraphPoints, tuple[jax.Array, jax.Array, jax.Array], jax.Array, jax.Array, jax.Array]:
-    """Build sorted ``k_ep``-point roadgraph ball with exact predecessor info and certificate radius."""
+):
+    """Build sorted ``k_ep``-point roadgraph ball with exact predecessor info and sound radius certificate."""
+
+    def _check_2d_meta(rg, x, y):
+        dx = rg.x - x
+        dy = rg.y - y
+        sq_raw = dx * dx + dy * dy
+        # Any valid non-finite XY or FP32 distance-square overflow invalidates the 2D ball certificate
+        # (valid NaN z is still pulled into sub_rg explicitly by pull_z_nan).
+        bad_2d = (
+            jnp.any(rg.valid & (~jnp.isfinite(rg.x) | ~jnp.isfinite(rg.y) | ~jnp.isfinite(sq_raw)))
+            | (~jnp.isfinite(x))
+            | (~jnp.isfinite(y))
+        )
+        all_fit = (jnp.sum(rg.valid.astype(jnp.int32)) <= k_ep) & (~bad_2d)
+        return bad_2d, all_fit
+
+    bad_2d_b, all_fit_b = jax.vmap(_check_2d_meta)(full_rg, cx, cy)
+
     if _can_use_rg_ball_cuda(full_rg, cx, cy, k_ep):
         sub_idx_b, kth_sq_b = _ck.rg_topk_sorted_cuda(
             full_rg.x,
@@ -284,9 +334,17 @@ def _build_rg_ball_batched(
             return_kplus1=True,
         )
         r_cert_b = jnp.where(
-            kth_sq_b == jnp.inf,
-            jnp.float32(jnp.inf),
-            jnp.where(kth_sq_b < 0.0, jnp.float32(0.0), jnp.sqrt(jnp.maximum(0.0, kth_sq_b))),
+            bad_2d_b,
+            jnp.float32(-1.0),
+            jnp.where(
+                all_fit_b,
+                jnp.float32(jnp.inf),
+                jnp.where(
+                    jnp.isfinite(kth_sq_b) & (kth_sq_b >= 0.0),
+                    jnp.sqrt(jnp.maximum(0.0, kth_sq_b)),
+                    jnp.float32(-1.0),
+                ),
+            ),
         )
 
         def _gather_one(rg, sub_idx):
@@ -302,7 +360,7 @@ def _build_rg_ball_batched(
         sub_rg_b, rg_prior_b = jax.vmap(_gather_one)(full_rg, sub_idx_b)
         return sub_rg_b, rg_prior_b, cx, cy, r_cert_b
 
-    def _build_one(rg, x, y):
+    def _build_one(rg, x, y, bad_2d, all_fit):
         dx = rg.x - x
         dy = rg.y - y
         sq_raw = jnp.where(rg.valid, dx * dx + dy * dy, jnp.inf)
@@ -311,9 +369,17 @@ def _build_rg_ball_batched(
         vals, idx = jax.lax.top_k(-sq, k_ep + 1)
         kth_sq = -vals[k_ep]
         r_cert = jnp.where(
-            kth_sq == jnp.inf,
-            jnp.float32(jnp.inf),
-            jnp.where(kth_sq < 0.0, jnp.float32(0.0), jnp.sqrt(jnp.maximum(0.0, kth_sq))),
+            bad_2d,
+            jnp.float32(-1.0),
+            jnp.where(
+                all_fit,
+                jnp.float32(jnp.inf),
+                jnp.where(
+                    jnp.isfinite(kth_sq) & (kth_sq >= 0.0),
+                    jnp.sqrt(jnp.maximum(0.0, kth_sq)),
+                    jnp.float32(-1.0),
+                ),
+            ),
         )
         sub_idx = jnp.sort(idx[:k_ep])
         sub_rg = jax.tree.map(lambda a: a[sub_idx], rg)
@@ -325,7 +391,7 @@ def _build_rg_ball_batched(
         )
         return sub_rg, rg_prior, x, y, r_cert
 
-    return jax.vmap(_build_one)(full_rg, cx, cy)
+    return jax.vmap(_build_one)(full_rg, cx, cy, bad_2d_b, all_fit_b)
 
 
 def _lean_batched_reset(env: Any, sc: wm_datatypes.SimulatorState, reset_keys: jax.Array, need_obs: bool):
@@ -421,7 +487,7 @@ def _run_batched_full_loop(
         n_rew = jnp.where(active, tr_next.info["rewards"], c_rew)
         n_obs = tr_next.observation if need_obs else c_obs
 
-        step_idx = jnp.minimum(c_steps, 79)
+        step_idx = jnp.minimum(c_steps, c_ep[next(iter(c_ep))].shape[1] - 1) if c_ep else c_steps
         n_ep = {}
         for key, value in tr_next.metrics.items():
             old_val = c_ep[key][b_idx, step_idx]
@@ -460,11 +526,13 @@ def _run_batched_rg_ball_loop(
     need_rng: bool,
     b_idx: jax.Array,
     rg_ball_margin: float,
+    meters_box_rad: float = 0.0,
 ):
     """Zero-``lax.cond`` nested-loop certified roadgraph ball with single post-episode fallback."""
     static_rg, static_log_traj, static_log_tl, static_obj_meta, static_sdc_paths = static_buffers
     sdc_idx = jnp.argmax(static_obj_meta.is_sdc, axis=-1)
     vmap_step_ball = jax.vmap(partial(env.env._step_impl, return_max_rg_sq=True, need_obs=need_obs))
+    buf_len = episode_metrics[next(iter(episode_metrics))].shape[1] if episode_metrics else 80
 
     def outer_cond(carry):
         return jnp.any(jnp.logical_not(carry[5]))
@@ -474,6 +542,14 @@ def _run_batched_rg_ball_loop(
         cur_x = c_sim_traj.x[b_idx, sdc_idx, c_ts]
         cur_y = c_sim_traj.y[b_idx, sdc_idx, c_ts]
         sub_rg, rg_prior, cx, cy, r_cert = _build_rg_ball_batched(static_rg, cur_x, cur_y, _RG_BALL_K)
+        if meters_box_rad > 0.0:
+            def _min_inv_dist(rg, x, y):
+                inv_d = jnp.hypot(rg.x - x, rg.y - y)
+                inv_d = jnp.where(jnp.isfinite(inv_d), inv_d, jnp.float32(0.0))
+                return jnp.min(jnp.where(~rg.valid, inv_d, jnp.float32(jnp.inf)))
+            r_inv_min = jax.vmap(_min_inv_dist)(static_rg, cx, cy)
+        else:
+            r_inv_min = jnp.full_like(cx, jnp.float32(jnp.inf))
         can_refresh = jnp.isfinite(r_cert) & (r_cert > rg_ball_margin)
 
         def inner_cond(ic):
@@ -521,15 +597,36 @@ def _run_batched_rg_ball_loop(
             nt = tr_next_ball.state.timestep
             next_x = tr_next_ball.state.sim_trajectory.x[b_idx, sdc_idx, nt]
             next_y = tr_next_ball.state.sim_trajectory.y[b_idx, sdc_idx, nt]
+            next_z = tr_next_ball.state.sim_trajectory.z[b_idx, sdc_idx, nt]
             next_l = tr_next_ball.state.sim_trajectory.length[b_idx, sdc_idx, nt]
             next_w = tr_next_ball.state.sim_trajectory.width[b_idx, sdc_idx, nt]
+            ego_fin = (
+                jnp.isfinite(next_x)
+                & jnp.isfinite(next_y)
+                & jnp.isfinite(next_z)
+                & jnp.isfinite(next_l)
+                & jnp.isfinite(next_w)
+            )
             ego_half_diag = 0.5 * jnp.hypot(jnp.abs(next_l), jnp.abs(next_w))
             d_move_next = jnp.hypot(next_x - cx, next_y - cy)
             safe_r = r_cert - d_move_next - ego_half_diag - jnp.float32(1e-3)
+            inv_safe = (
+                jnp.ones_like(ego_fin)
+                if meters_box_rad <= 0.0
+                else ((d_move_next + jnp.float32(meters_box_rad) + jnp.float32(1e-3)) < r_inv_min)
+            )
             cert_ok = (
-                jnp.isposinf(r_cert)
-                | ((r_cert > 0.0) & (max_rg_sq < 0.0))
-                | ((safe_r > 0.0) & (max_rg_sq < safe_r * safe_r))
+                ego_fin
+                & inv_safe
+                & (
+                    jnp.isposinf(r_cert)
+                    | (
+                        (safe_r > 0.0)
+                        & jnp.isfinite(max_rg_sq)
+                        & (max_rg_sq >= 0.0)
+                        & (max_rg_sq < safe_r * safe_r)
+                    )
+                )
             )
             n_uncert = i_uncert | jnp.any(active & (~cert_ok))
 
@@ -539,7 +636,7 @@ def _run_batched_rg_ball_loop(
             n_rew = jnp.where(active, tr_next_ball.info["rewards"], i_rew)
             n_obs = tr_next_ball.observation if need_obs else i_obs
 
-            step_idx = jnp.minimum(i_steps, 79)
+            step_idx = jnp.minimum(i_steps, buf_len - 1)
             n_ep = {}
             for key, value in tr_next_ball.metrics.items():
                 old_val = i_ep[key][b_idx, step_idx]
@@ -650,9 +747,13 @@ def run_scenarios_batched(scenarios, rng_keys: jax.Array, env, step_fn: partial)
     max_t = tr0.state.sim_trajectory.x.shape[-1] - 1
     init_obs = tr0.observation if need_obs else jnp.zeros((), dtype=jnp.float32)
 
-    episode_metrics = {key: jnp.full((batch_size, 80), -2.0, dtype=jnp.float32) for key in tr0.metrics}
+    buf_len = _resolve_eval_buf_len(env, int(tr0.state.sim_trajectory.x.shape[-1]))
+    episode_metrics = {key: jnp.full((batch_size, buf_len), -2.0, dtype=jnp.float32) for key in tr0.metrics}
     b_idx = jnp.arange(batch_size, dtype=jnp.int32)
-    use_rg_ball, rg_ball_margin = _resolve_rg_ball_config(env, need_obs, tr0.state.roadgraph_points.num_points)
+    use_rg_ball, rg_ball_margin = _resolve_rg_ball_config(
+        env, need_obs, tr0.state.roadgraph_points.num_points,
+    )
+    meters_box_rad = _resolve_meters_box_rad(env, need_obs) if use_rg_ball else 0.0
 
     if use_rg_ball:
         final_ep, final_steps = _run_batched_rg_ball_loop(
@@ -669,6 +770,7 @@ def run_scenarios_batched(scenarios, rng_keys: jax.Array, env, step_fn: partial)
             need_rng,
             b_idx,
             rg_ball_margin,
+            meters_box_rad=meters_box_rad,
         )
         return final_ep, final_steps[:, jnp.newaxis]
 

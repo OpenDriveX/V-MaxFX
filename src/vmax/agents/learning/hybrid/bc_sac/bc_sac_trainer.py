@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 import typing
 from collections.abc import Callable
 from functools import partial
@@ -98,7 +99,10 @@ def train(
     rng = jax.random.PRNGKey(seed)
     num_devices = jax.local_device_count()
 
-    do_save = save_freq > 1 and checkpoint_logdir is not None
+    if batch_size % num_devices != 0:
+        raise ValueError(f"batch_size ({batch_size}) must be divisible by num_devices ({num_devices})")
+
+    do_save = save_freq >= 1 and bool(checkpoint_logdir)
     do_evaluation = eval_freq >= 1
 
     num_steps = num_episode_per_epoch * scenario_length
@@ -233,14 +237,15 @@ def train(
     rl_buffer_state = prefill_replay_buffer(next(data_generator), rl_buffer_state, prefill_keys)
     jax.block_until_ready(rl_buffer_state)
 
-    # Prefill replay buffer Imitation
-    prefill_replay_buffer = pmap.compile_data_parallel(
+    # Prefill replay buffer Imitation using expert demonstrations (not random noise)
+    prefill_imitation_replay_buffer = pmap.compile_data_parallel(
         partial(
             pipeline.prefill_replay_buffer,
             env=env,
             replay_buffer=imitation_replay_buffer,
             action_shape=(num_envs, action_size),
             learning_start=learning_start,
+            step_fn=imitation_step_fn,
         ),
         axis_name="batch",
         num_devices=num_devices,
@@ -249,7 +254,7 @@ def train(
     imitation_buffer_state = jax.pmap(imitation_replay_buffer.init)(jax.random.split(rb_key, num_devices))
 
     prefill_keys = jax.random.split(prefill_key, num_devices)
-    imitation_buffer_state = prefill_replay_buffer(next(data_generator), imitation_buffer_state, prefill_keys)
+    imitation_buffer_state = prefill_imitation_replay_buffer(next(data_generator), imitation_buffer_state, prefill_keys)
 
     jax.block_until_ready(imitation_buffer_state)
     print("-> Prefilling replay buffer... Done.")
@@ -311,7 +316,7 @@ def train(
         }
 
         if do_save and not iter % save_freq:
-            path = f"{checkpoint_logdir}/model_{current_step}.safetensors"
+            path = os.path.join(checkpoint_logdir, f"model_{current_step}.safetensors")
             train_utils.save_params(path, pmap.unpmap(training_state.params))
 
         epoch_log_time = perf_counter() - t
@@ -348,7 +353,7 @@ def train(
     assert current_step >= total_timesteps
 
     if checkpoint_logdir:
-        path = f"{checkpoint_logdir}/model_final.safetensors"
+        path = os.path.join(checkpoint_logdir, "model_final.safetensors")
         train_utils.save_params(path, pmap.unpmap(training_state.params))
 
     pmap.assert_is_replicated(training_state)

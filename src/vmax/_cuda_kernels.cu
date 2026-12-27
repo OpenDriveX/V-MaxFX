@@ -120,6 +120,32 @@ __device__ __noinline__ bool upstream_corner_overlap_1v1(
   return check_axes(ca, sa) && check_axes(cb, sb);
 }
 
+__device__ __forceinline__ bool rel_center_overlap_1v1(
+    float xa, float ya, float hla, float hwa, float ca, float sa,
+    float xb, float yb, float hlb, float hwb, float cb, float sb) {
+  if (!(hla > 0.0f && hwa > 0.0f && hlb > 0.0f && hwb > 0.0f)) return false;
+  const float dx = xb - xa;
+  const float dy = yb - ya;
+  const float r_cc = fabsf(ca * cb + sa * sb);
+  const float r_cs = fabsf(ca * sb - sa * cb);
+  const float r1 = hla + hlb * r_cc + hwb * r_cs;
+  const float r2 = hwa + hlb * r_cs + hwb * r_cc;
+  const float r3 = hlb + hla * r_cc + hwa * r_cs;
+  const float r4 = hwb + hla * r_cs + hwa * r_cc;
+  const float p1 = fabsf(dx * ca + dy * sa);
+  const float p2 = fabsf(-dx * sa + dy * ca);
+  const float p3 = fabsf(dx * cb + dy * sb);
+  const float p4 = fabsf(-dx * sb + dy * cb);
+  return (p1 < r1) && (p2 < r2) && (p3 < r3) && (p4 < r4);
+}
+
+__device__ __forceinline__ float rel_angle_f32(float rdx, float rdy, float ca, float sa) {
+  if (rdx == 0.0f && rdy == 0.0f) return 0.0f;
+  const float n = hypotf(rdx, rdy);
+  const float dot = fminf(fmaxf((rdx * ca + rdy * sa) / n, -1.0f), 1.0f);
+  return acosf(dot);
+}
+
 // ============================================================================
 // 1. Standalone fused 1D roadgraph scan (lane center + DDC + algo_exact offroad)
 // ============================================================================
@@ -728,11 +754,11 @@ __global__ void vmax_all14_metrics_algo_kernel(
       const float cb = cosf(yawb), sb = sinf(yawb);
 
       bool hit_ov = false;
-      if (has_sdc && !is_sdc_j && ego_nonzero && hlb > 0.0f && hwb > 0.0f) {
+      if (has_sdc && !is_self && ego_nonzero && hlb > 0.0f && hwb > 0.0f) {
         const float r_sum = ra_bound + hlb + hwb + 1e-3f;
         if (fabsf(xb - xa) <= r_sum && fabsf(yb - ya) <= r_sum) {
-          hit_ov = upstream_corner_overlap_1v1(xa, ya, el, ew, eyaw, xb, yb, lb, wb, yawb);
-          if (hit_ov) ov_hit = 1u;
+          hit_ov = rel_center_overlap_1v1(xa, ya, hla, hwa, ca, sa, xb, yb, hlb, hwb, cb, sb);
+          if (hit_ov && !is_sdc_j) ov_hit = 1u;
         }
       }
 
@@ -744,8 +770,7 @@ __global__ void vmax_all14_metrics_algo_kernel(
           af_cert += 1;
         } else if (!ego_stopped) {
           const float rdx = xb - rear_x, rdy = yb - rear_y;
-          const float inv_rn = rsqrtf(rdx * rdx + rdy * rdy);
-          const float rel_ang = acosf((rdx * ca + rdy * sa) * inv_rn);
+          const float rel_ang = rel_angle_f32(rdx, rdy, ca, sa);
           const bool is_rear = (rel_ang > kDeg150Rad);
           const bool is_front = upstream_corner_overlap_1v1(bump_x, bump_y, 0.0f, ew, eyaw, xb, yb, lb, wb, yawb);
           if (is_front) {
@@ -758,8 +783,7 @@ __global__ void vmax_all14_metrics_algo_kernel(
 
       if (!is_self && ego_nonzero && hlb > 0.0f && hwb > 0.0f) {
         const float rdx = xb - rear_x, rdy = yb - rear_y;
-        const float inv_rn = rsqrtf(rdx * rdx + rdy * rdy);
-        const float rel_ang = acosf((rdx * ca + rdy * sa) * inv_rn);
+        const float rel_ang = rel_angle_f32(rdx, rdy, ca, sa);
         if (rel_ang < kDeg30Rad) {
           const float r_cc = fabsf(ca * cb + sa * sb);
           const float r_cs = fabsf(ca * sb - sa * cb);
@@ -780,17 +804,9 @@ __global__ void vmax_all14_metrics_algo_kernel(
             const float p2 = fabsf(a2 + b2 * tk);
             const float p3 = fabsf(a3 + b3 * tk);
             const float p4 = fabsf(a4 + b4 * tk);
-            if (p1 < r1 + 1e-2f && p2 < r2 + 1e-2f && p3 < r3 + 1e-2f && p4 < r4 + 1e-2f) {
-              bool hit_k = (p1 < r1 - 1e-2f && p2 < r2 - 1e-2f && p3 < r3 - 1e-2f && p4 < r4 - 1e-2f);
-              if (!hit_k) {
-                hit_k = upstream_corner_overlap_1v1(
-                    xa + vxa * tk, ya + vya * tk, el, ew, eyaw,
-                    xb + vxb * tk, yb + vyb * tk, lb, wb, yawb);
-              }
-              if (hit_k) {
-                min_ttc = tk;
-                break;
-              }
+            if (p1 < r1 && p2 < r2 && p3 < r3 && p4 < r4) {
+              min_ttc = tk;
+              break;
             }
           }
         }
@@ -1163,8 +1179,7 @@ __global__ void vmax_all14_metrics_algo_kernel(
       const int64_t toff = (tl_base + k) * T + t_cur;
       const int32_t st = tl_state[toff];
       const bool is_red = (st == 1) || (st == 4) || (st == 7);
-      const int32_t lid = is_red ? tl_lane_ids[toff] : -2;
-      if (lid == cur_id) closed_hit = true;
+      if (is_red && tl_lane_ids[toff] == cur_id) closed_hit = true;
     }
     const uint32_t any_closed = __ballot_sync(0xFFFFFFFFu, closed_hit);
     if (lane == 0) {

@@ -8,6 +8,7 @@ from waymax import datatypes
 from waymax.metrics import abstract_metric
 from waymax.utils import geometry
 
+from vmax import mode as _mode
 from vmax.simulator import constants, operations
 from vmax.simulator.metrics import utils
 
@@ -23,7 +24,14 @@ class OnMultipleLanesMetric(abstract_metric.AbstractMetric):
         vx = simulator_state.sim_trajectory.vel_x[sdc_index, t]
         vy = simulator_state.sim_trajectory.vel_y[sdc_index, t]
         ego_speed = jnp.hypot(vx, vy)
-        return self._from_ego_flag(ego_speed, on_multiple_lanes)
+        res = self._from_ego_flag(ego_speed, on_multiple_lanes)
+        if _mode.is_math_exact():
+            has_sdc = jnp.any(simulator_state.object_metadata.is_sdc)
+            return abstract_metric.MetricResult.create_and_validate(
+                jnp.where(has_sdc, res.value, jnp.float32(0.0)),
+                res.valid,
+            )
+        return res
 
     def _from_ego_flag(self, ego_speed, on_multiple_lanes) -> abstract_metric.MetricResult:
         value = ego_speed * on_multiple_lanes * constants.TIME_DELTA

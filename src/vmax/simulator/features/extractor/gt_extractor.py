@@ -94,9 +94,9 @@ class GTFeaturesExtractor(extractor.VecFeaturesExtractor):
         fill_value = sdc_log_xy[-1]
 
         indices = jnp.arange(self._num_target_path_points) + simulator_state.timestep
-
-        target = jnp.take_along_axis(sdc_log_xy, indices[:, None], axis=0, mode="fill", fill_value=-1)
-        target = jnp.where(target == -1, fill_value, target)
+        in_bounds = (indices >= 0) & (indices < sdc_log_xy.shape[0])
+        safe_idx = jnp.clip(indices, 0, sdc_log_xy.shape[0] - 1)
+        target = jnp.where(in_bounds[:, None], sdc_log_xy[safe_idx], fill_value)
         target = extractor.normalize_path(target, self._max_meters)
 
         return features.PathTargetFeatures(xy=target)

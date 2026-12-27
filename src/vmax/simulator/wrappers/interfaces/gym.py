@@ -8,6 +8,7 @@ from typing import Any
 import gymnasium as gym
 import jax
 import jax.numpy as jnp
+import numpy as np
 from waymax import datatypes
 from waymax.env import abstract_environment
 
@@ -149,11 +150,17 @@ class GymWrapper(Wrapper, gym.Env):
                     dtype=jnp.float32,
                 )
 
-        # Create proper action space
+        # Create proper action space using underlying action_spec bounds
         action_spec = self.stateless_env.action_spec().data
+        low = np.asarray(getattr(action_spec, "minimum", -1.0), dtype=action_spec.dtype)
+        high = np.asarray(getattr(action_spec, "maximum", 1.0), dtype=action_spec.dtype)
+        if low.ndim == 0:
+            low = np.full(action_spec.shape, low.item(), dtype=action_spec.dtype)
+        if high.ndim == 0:
+            high = np.full(action_spec.shape, high.item(), dtype=action_spec.dtype)
         self._action_space = gym.spaces.Box(
-            low=-1,
-            high=1,
+            low=low,
+            high=high,
             shape=action_spec.shape,
             dtype=action_spec.dtype,
         )

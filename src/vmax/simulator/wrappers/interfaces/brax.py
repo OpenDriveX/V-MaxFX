@@ -396,7 +396,15 @@ class BraxWrapper(Wrapper):
         )
         if return_max_rg_sq:
             met_max_rg_sq = metric_extras.get("max_rg_sq", jnp.float32(jnp.inf))
-            return next_tr, jnp.maximum(met_max_rg_sq, obs_max_rg_sq)
+            combined_max_rg_sq = jnp.where(
+                (met_max_rg_sq < 0.0)
+                | (obs_max_rg_sq < 0.0)
+                | (~jnp.isfinite(met_max_rg_sq))
+                | (~jnp.isfinite(obs_max_rg_sq)),
+                jnp.float32(jnp.inf),
+                jnp.maximum(met_max_rg_sq, obs_max_rg_sq),
+            )
+            return next_tr, combined_max_rg_sq
         return next_tr
 
     def step(self, env_transition: EnvTransition, action: datatypes.Action) -> EnvTransition:
@@ -471,14 +479,16 @@ class AutoResetWrapper(Wrapper):
             The next environment transition.
 
         """
-        env_transition.info["rewards"] = env_transition.info["rewards"] * (1 - env_transition.done)
-        env_transition.info["steps"] = env_transition.info["steps"] * (1 - env_transition.done)
+        step_info = dict(env_transition.info)
+        step_info["rewards"] = step_info["rewards"] * (1 - env_transition.done)
+        step_info["steps"] = step_info["steps"] * (1 - env_transition.done)
 
-        next_env_transition = self.env.step(env_transition, action)
+        next_env_transition = self.env.step(env_transition.replace(info=step_info), action)
 
         done = next_env_transition.done
         scenario_id = self._increment_scenario_id(next_env_transition, self._total_scenarios)
-        next_env_transition.info["scenario_id"] = scenario_id
+        next_info = dict(next_env_transition.info)
+        next_info["scenario_id"] = scenario_id
 
         obs_is_state = (
             next_env_transition.observation is next_env_transition.state
@@ -524,9 +534,14 @@ class AutoResetWrapper(Wrapper):
                 None,
             )
 
+        # Because AutoResetWrapper replaces observation with the NEXT scenario's initial
+        # observation on any done (termination or truncation), clear bootstrap flag on done
+        # so off-policy Bellman targets never bootstrap across unrelated scenarios.
         return next_env_transition.replace(
             state=updated_state,
             observation=updated_obs,
+            flag=jnp.logical_and(next_env_transition.flag, jnp.logical_not(done)),
+            info=next_info,
         )
 
     def init_and_reset(self, scenario_buffer, rng: jax.Array | None = None):

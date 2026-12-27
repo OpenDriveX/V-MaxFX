@@ -186,9 +186,16 @@ def _eval_shared_kinematic_metrics(
             cur_fields=(x, y, vx, vy, length, width, yaw, valid),
         )
     if need_ttc:
-        out["ttc"] = shared_objs["ttc"]._compute_from_arrays(
+        ttc_res = shared_objs["ttc"]._compute_from_arrays(
             x, y, vx, vy, yaw, length, hl, hw, cb, sb, valid, sdc_index,
         )
+        if _mode.is_math_exact():
+            has_sdc = jnp.any(state.object_metadata.is_sdc)
+            ttc_res = abstract_metric.MetricResult.create_and_validate(
+                jnp.where(has_sdc, ttc_res.value, jnp.float32(5.0)),
+                ttc_res.valid,
+            )
+        out["ttc"] = ttc_res
     return out
 
 
@@ -239,6 +246,10 @@ def _run_shared_rg_metrics(
     return nearest_lane_idx, ego_wrongway, None, max_rg_sq
 
 
+def _mask_no_sdc(val: jax.Array, has_sdc: jax.Array | None) -> jax.Array:
+    return jnp.where(has_sdc, val, jnp.float32(0.0)) if has_sdc is not None else val
+
+
 def _eval_shared_lane_and_comfort_metrics(
     state: datatypes.SimulatorState,
     shared_objs: dict[str, abstract_metric.AbstractMetric],
@@ -285,9 +296,12 @@ def _eval_shared_lane_and_comfort_metrics(
         rg_prior=rg_prior,
         return_max_rg_sq=return_max_rg_sq,
     )
+    has_sdc = jnp.any(state.object_metadata.is_sdc) if _mode.is_math_exact() else None
+
     if max_rg_sq is not None:
         extras["max_rg_sq"] = max_rg_sq
     if offroad_val is not None:
+        offroad_val = _mask_no_sdc(offroad_val, has_sdc)
         metric_dict["offroad"] = abstract_metric.MetricResult.create_and_validate(
             offroad_val,
             jnp.ones_like(offroad_val, dtype=jnp.bool_),
@@ -308,11 +322,19 @@ def _eval_shared_lane_and_comfort_metrics(
             nearest_lane_idx,
         )
     if "on_multiple_lanes" in shared_objs:
-        metric_dict["on_multiple_lanes"] = shared_objs["on_multiple_lanes"]._from_ego_flag(ego_speed, ego_on_ml)
+        oml_res = shared_objs["on_multiple_lanes"]._from_ego_flag(ego_speed, ego_on_ml)
+        metric_dict["on_multiple_lanes"] = abstract_metric.MetricResult.create_and_validate(
+            _mask_no_sdc(oml_res.value, has_sdc),
+            oml_res.valid,
+        )
     if need_ddc:
-        metric_dict["driving_direction_compliance"] = shared_objs["driving_direction_compliance"]._from_ego_wrongway(
+        ddc_res = shared_objs["driving_direction_compliance"]._from_ego_wrongway(
             ego_speed,
             ego_wrongway,
+        )
+        metric_dict["driving_direction_compliance"] = abstract_metric.MetricResult(
+            value=_mask_no_sdc(ddc_res.value, has_sdc),
+            valid=ddc_res.valid,
         )
 
     metric_dict.update(
@@ -330,9 +352,15 @@ def _eval_shared_lane_and_comfort_metrics(
         kin = _comfort_mod._compute_comfort_kinematics(sdc_past, constants.TIME_DELTA)
         comfort_valid = jnp.all(sdc_past.valid)
         comfort_obj = shared_objs["comfort"]
-        metric_dict["comfort"] = comfort_obj._metric_from_kinematics(kin, comfort_valid)
+        cmf_res = comfort_obj._metric_from_kinematics(kin, comfort_valid)
+        cmf_valid = cmf_res.valid & has_sdc if has_sdc is not None else cmf_res.valid
+        metric_dict["comfort"] = abstract_metric.MetricResult.create_and_validate(
+            _mask_no_sdc(cmf_res.value, has_sdc),
+            cmf_valid,
+        )
         if need_comfort_reward:
-            extras["comfort_reward"] = comfort_obj._reward_from_kinematics(kin, comfort_valid).value
+            cmf_rew = comfort_obj._reward_from_kinematics(kin, comfort_valid).value
+            extras["comfort_reward"] = _mask_no_sdc(cmf_rew, has_sdc)
 
     return metric_dict, extras
 

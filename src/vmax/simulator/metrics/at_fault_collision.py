@@ -115,7 +115,12 @@ class AtFaultCollisionMetric(abstract_metric.AbstractMetric):
         at_fault = is_vru + stopped + (~ego_stopped) * (front_collisions + lateral_collisions * ego_on_multiple_lanes)
 
         if _mode.is_math_exact():
-            value = jnp.sum(jnp.where(not_self, at_fault, 0).astype(jnp.float32))
+            has_sdc = jnp.any(simulator_state.object_metadata.is_sdc)
+            value = jnp.where(
+                has_sdc,
+                jnp.sum(jnp.where(not_self, at_fault, 0).astype(jnp.float32)),
+                jnp.float32(0.0),
+            )
         else:
             # Preserve exact upstream slice [1:] in algo_exact.
             value = jnp.sum((at_fault[1:]).astype(jnp.float32))

@@ -102,7 +102,7 @@ def policy_step(
     # Apply the actions to the environment and get the resulting slice of the episode
     next_env_transition = env.step(env_transition, actions)
 
-    state_extras = {field: env_transition.info[field] for field in extra_fields}
+    state_extras = {field: next_env_transition.info[field] for field in extra_fields}
 
     if use_partial_transition:
         rl_transition = datatypes.RLPartialTransition(
@@ -246,9 +246,12 @@ def idm_step(
     Returns:
         Tuple containing the next environment transition and the generated RL transition.
     """
-    observation = jax.tree.map(lambda x: x[0], env_transition.observation)
-    action_sdc = idm.select_action(observation)
-    action_sdc = jnp.expand_dims(action_sdc, axis=0)
+    first_leaf = jax.tree.leaves(env_transition.observation)[0]
+    if first_leaf.ndim >= 1 and first_leaf.shape[0] > 1:
+        action_sdc = jax.vmap(idm.select_action)(env_transition.observation)
+    else:
+        observation = jax.tree.map(lambda x: x[0], env_transition.observation)
+        action_sdc = jnp.expand_dims(idm.select_action(observation), axis=0)
 
     action_sdc = _create_valid_action(action_sdc)
     next_env_transition = env.step(env_transition, action_sdc)
@@ -282,10 +285,12 @@ def pdm_step(
     Returns:
         Tuple containing the next environment transition and the generated RL transition.
     """
-    observation = jax.tree.map(lambda x: x[0], env_transition.observation)
-
-    action_sdc = pdm.select_action(observation)
-    action_sdc = jnp.expand_dims(action_sdc, axis=0)
+    first_leaf = jax.tree.leaves(env_transition.observation)[0]
+    if first_leaf.ndim >= 1 and first_leaf.shape[0] > 1:
+        action_sdc = jax.vmap(pdm.select_action)(env_transition.observation)
+    else:
+        observation = jax.tree.map(lambda x: x[0], env_transition.observation)
+        action_sdc = jnp.expand_dims(pdm.select_action(observation), axis=0)
     action_sdc = _create_valid_action(action_sdc)
 
     next_env_transition = env.step(env_transition, action_sdc)
@@ -319,9 +324,10 @@ def constant_step(
     Returns:
         Tuple containing the next environment transition and the generated RL transition.
     """
-    # Generating actions within the specified bounds
-    actions = jnp.array((0.0, 0.0))
-    actions = jnp.expand_dims(actions, axis=0)
+    # Generating actions within the specified bounds for the full batch
+    batch_shape = env_transition.state.shape
+    act_dim = env.action_spec().data.shape[-1] if hasattr(env, "action_spec") else 2
+    actions = jnp.zeros((*batch_shape, act_dim), dtype=jnp.float32)
     actions = _create_valid_action(actions)
 
     next_env_transition = env.step(env_transition, actions)

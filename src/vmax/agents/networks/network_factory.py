@@ -20,6 +20,7 @@ class Network:
 
     init: Callable[..., Any]
     apply: Callable[..., Any]
+    encoder_deterministic: bool = True
 
 
 class PolicyNetwork(nn.Module):
@@ -107,34 +108,33 @@ class ValueNetwork(nn.Module):
 
         """
         enc_deterministic = _is_deterministic_submodule(self.encoder_layer)
-        fc_deterministic = _is_deterministic_submodule(self.fully_connected_layer)
-        reuse_encoder = self.encoder_layer is not None and (self.shared_encoder or enc_deterministic)
+        can_use_precomputed = precomputed_encodings is not None and enc_deterministic
+        reuse_encoder = self.encoder_layer is not None and (self.shared_encoder or self.num_networks == 1)
         encodings: list[jax.Array] = []
 
         if reuse_encoder:
-            obs_enc = precomputed_encodings[0] if precomputed_encodings is not None else self.encoder_layer(obs)
+            obs_enc = precomputed_encodings[0] if can_use_precomputed else self.encoder_layer(obs)
             encodings.append(obs_enc)
         else:
             obs_enc = obs
 
-        # When encoder and FC are shared/deterministic, run FC once across all heads.
-        shared_fc_out = None
-        if (reuse_encoder or self.encoder_layer is None) and fc_deterministic and self.num_networks > 1:
-            fc_in = jnp.concatenate([obs_enc, actions], axis=-1) if actions is not None else obs_enc
-            shared_fc_out = self.fully_connected_layer(fc_in)
-
         out = []
         for idx in range(self.num_networks):
-            if shared_fc_out is not None:
-                x = shared_fc_out
-            else:
-                if not reuse_encoder and self.encoder_layer is not None:
-                    x = precomputed_encodings[idx] if precomputed_encodings is not None else self.encoder_layer(obs_enc)
-                    encodings.append(x)
+            if not reuse_encoder and self.encoder_layer is not None:
+                if can_use_precomputed:
+                    x = precomputed_encodings[idx]
                 else:
-                    x = obs_enc
+                    enc_i = self.encoder_layer.clone(name=f"encoder_{idx}", parent=self)
+                    x = enc_i(obs_enc)
+                encodings.append(x)
+            else:
+                x = obs_enc
 
-                x = jnp.concatenate([x, actions], axis=-1) if actions is not None else x
+            x = jnp.concatenate([x, actions], axis=-1) if actions is not None else x
+            if self.num_networks > 1:
+                fc_i = self.fully_connected_layer.clone(name=f"fc_{idx}", parent=self)
+                x = fc_i(x)
+            else:
                 x = self.fully_connected_layer(x)
 
             x = nn.Dense(self.output_size)(x)
@@ -267,7 +267,11 @@ def _assemble_value_network(
     dummy_obs = jnp.zeros((1, obs_size))
     dummy_action = jnp.zeros((1, output_size)) if concat_obs_action else None
 
-    return Network(init=lambda key: value_net.init(key, dummy_obs, dummy_action), apply=apply)
+    return Network(
+        init=lambda key: value_net.init(key, dummy_obs, dummy_action),
+        apply=apply,
+        encoder_deterministic=_is_deterministic_submodule(encoder_layer),
+    )
 
 
 def make_policy_network(config: dict, obs_size: int, output_size: int, unflatten_fn) -> tuple[Network, Network | None]:

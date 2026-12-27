@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 import typing
 from collections.abc import Callable
 from functools import partial
@@ -92,7 +93,12 @@ def train(
     rng = jax.random.PRNGKey(seed)
     num_devices = jax.local_device_count()
 
-    do_save = save_freq > 1 and checkpoint_logdir is not None
+    if (batch_size * num_minibatches) % num_envs != 0:
+        raise ValueError(
+            f"batch_size * num_minibatches ({batch_size * num_minibatches}) must be divisible by num_envs ({num_envs})",
+        )
+
+    do_save = save_freq >= 1 and bool(checkpoint_logdir)
     do_evaluation = eval_freq >= 1
 
     env_step_per_training_step = batch_size * unroll_length * num_minibatches
@@ -193,7 +199,7 @@ def train(
         }
 
         if do_save and not iter % save_freq:
-            path = f"{checkpoint_logdir}/model_{current_step}.safetensors"
+            path = os.path.join(checkpoint_logdir, f"model_{current_step}.safetensors")
             train_utils.save_params(path, pmap.unpmap(training_state.params))
 
         epoch_log_time = perf_counter() - t
@@ -229,7 +235,7 @@ def train(
     assert current_step >= total_timesteps
 
     if checkpoint_logdir:
-        path = f"{checkpoint_logdir}/model_final.safetensors"
+        path = os.path.join(checkpoint_logdir, "model_final.safetensors")
         train_utils.save_params(path, pmap.unpmap(training_state.params))
 
     pmap.assert_is_replicated(training_state)

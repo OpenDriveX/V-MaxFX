@@ -524,11 +524,16 @@ def _make_rl_losses(bc_sac_network: BCSACNetworks, alpha: float, discount: float
         log_prob = parametric_action_distribution.log_prob(dist_params, action)
         action = parametric_action_distribution.postprocess(action)
 
+        reuse_enc = (
+            critic_obs_encodings
+            if (critic_obs_encodings and getattr(value_network, "encoder_deterministic", True))
+            else None
+        )
         value_action = value_network.apply(
             value_params,
             transitions.observation,
             action,
-            precomputed_encodings=critic_obs_encodings if critic_obs_encodings else None,
+            precomputed_encodings=reuse_enc,
         )
         min_value = jnp.min(value_action, axis=-1)
         policy_loss = alpha * log_prob - min_value

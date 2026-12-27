@@ -42,6 +42,27 @@ class SegmentFeaturesExtractor(extractor.VecFeaturesExtractor):
         self._max_num_lanes = roadgraphs_config["max_num_lanes"]
         self._max_num_points_per_lane = roadgraphs_config["max_num_points_per_lane"]
 
+    def observation_spec(self) -> int:
+        """Return the flattened observation dimension matching ``unflatten_features``."""
+        object_features_size = self.get_features_size(self._object_features_key)
+        traffic_lights_features_size = self.get_features_size(self._traffic_lights_features_key)
+        path_target_feature_size = self.get_features_size(self._path_target_features_key)
+
+        sdc_size = 1 * self._obs_past_num_steps * object_features_size
+        other_objects_size = self._num_closest_objects * self._obs_past_num_steps * object_features_size
+        num_points = self._max_num_lanes * self._max_num_points_per_lane
+        roadgraph_size = (
+            self._max_num_lanes * extractor.get_feature_size("types", self._dict_mapping)
+            if "types" in self._roadgraph_features_key
+            else 0
+        )
+        roadgraph_size += num_points * 2 if "xy" in self._roadgraph_features_key else 0
+        roadgraph_size += num_points * 2 if "dir_xy" in self._roadgraph_features_key else 0
+        roadgraph_size += self._max_num_lanes if "valid" in self._roadgraph_features_key else 0
+        traffic_lights_size = traffic_lights_features_size
+        path_target_size = self._num_target_path_points * path_target_feature_size
+        return sdc_size + other_objects_size + roadgraph_size + traffic_lights_size + path_target_size
+
     def unflatten_features(self, vectorized_obs: jax.Array) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
         """Unflatten a vectorized observation into features and masks.
 
@@ -214,19 +235,22 @@ class SegmentFeaturesExtractor(extractor.VecFeaturesExtractor):
 
         """
         if len(self._traffic_lights_features_key) == 0:
-            return jnp.array(())
+            return features.TrafficLightFeatures(field_names=())
 
         red_light_id = metrics.get_id_red_for_sdc(sdc_obs)
+        has_red = red_light_id >= 0
+        safe_id = jnp.maximum(red_light_id, 0)
 
         traffic_light_features = features.TrafficLightFeatures(field_names=self._traffic_lights_features_key)
         for key in self._traffic_lights_features_key:
-            feature = getattr(sdc_obs.traffic_lights, key)[red_light_id]
+            feature = getattr(sdc_obs.traffic_lights, key)[safe_id]
             feature = jnp.expand_dims(feature, axis=0)
             feature = extractor.normalize_by_feature(feature, key, self._max_meters, self._dict_mapping)
 
             if feature.ndim == 2:
                 feature = jnp.expand_dims(feature, axis=-1)
 
+            feature = jnp.where(has_red, feature, jnp.zeros_like(feature))
             setattr(traffic_light_features, key, feature[:, -1:, :])
 
         return traffic_light_features

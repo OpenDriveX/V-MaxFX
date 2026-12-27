@@ -44,6 +44,9 @@ class TimeToCollisionMetric(abstract_metric.AbstractMetric):
         ttc = jnp.where(is_ahead, ttc, _TIME_HORIZON)
 
         value = jnp.min(ttc)
+        if _mode.is_math_exact():
+            has_sdc = jnp.any(simulator_state.object_metadata.is_sdc)
+            value = jnp.where(has_sdc, value, jnp.float32(_TIME_HORIZON))
         valid = jnp.ones_like(value, dtype=bool)
 
         return abstract_metric.MetricResult.create_and_validate(value, valid)
@@ -184,7 +187,8 @@ class TimeToCollisionMetric(abstract_metric.AbstractMetric):
                 jnp.float32(time_horizon),
                 jnp.minimum(jnp.minimum(hi1, hi2), jnp.minimum(hi3, hi4)),
             )
-            collides = (t_enter <= t_exit) & not_self & valid_1d
+            nonzero_dims = (hl > 0) & (hw > 0) & (hla > 0) & (hwa > 0)
+            collides = (t_enter <= t_exit) & not_self & valid_1d & nonzero_dims
             return jnp.where(collides, t_enter, jnp.float32(time_horizon))
 
         # algo_exact: exact discrete time-grid SAT evaluation on (N, T)

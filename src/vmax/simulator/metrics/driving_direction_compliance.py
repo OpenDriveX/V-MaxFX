@@ -10,6 +10,7 @@ from waymax.metrics import abstract_metric
 from waymax.utils import geometry
 
 from vmax import _cuda_kernels as _ck
+from vmax import mode as _mode
 from vmax.simulator import constants, operations
 from vmax.simulator.metrics import utils
 
@@ -25,7 +26,14 @@ class DrivingDirectionComplianceMetric(abstract_metric.AbstractMetric):
         vy = sim_traj.vel_y[sdc_index, t]
         ego_speed = jnp.hypot(vx, vy)
         ego_wrongway = is_ego_driving_into_oncoming_traffic(simulator_state)
-        return self._from_ego_wrongway(ego_speed, ego_wrongway)
+        res = self._from_ego_wrongway(ego_speed, ego_wrongway)
+        if _mode.is_math_exact():
+            has_sdc = jnp.any(simulator_state.object_metadata.is_sdc)
+            return abstract_metric.MetricResult(
+                value=jnp.where(has_sdc, res.value, jnp.float32(0.0)),
+                valid=res.valid,
+            )
+        return res
 
     def _from_ego_wrongway(self, ego_speed: jax.Array, ego_wrongway: jax.Array) -> abstract_metric.MetricResult:
         value = constants.TIME_DELTA * ego_speed * ego_wrongway

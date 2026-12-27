@@ -240,6 +240,8 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
         sdc_xy = jnp.stack([sdc_x, sdc_y], axis=-1)
         sdc_yaw = state.sim_trajectory.yaw[sdc_i, t]
         sdc_valid = state.sim_trajectory.valid[sdc_i, t]
+        if _mode.is_math_exact():
+            sdc_valid = sdc_valid & jnp.any(state.object_metadata.is_sdc)
         pose2d = _wm_obs.ObjectPose2D.from_center_and_yaw(xy=sdc_xy, yaw=sdc_yaw, valid=sdc_valid)
 
         objects_features = self._build_objects_features_direct(state, pose2d)
@@ -561,18 +563,40 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
 
         assert flatten_size == unflatten_size, f"Unflatten size {unflatten_size} does not match {flatten_size}"
 
+        def _split_valid(arr: jax.Array, feat_keys: list[str]) -> tuple[jax.Array, jax.Array]:
+            if not feat_keys:
+                return arr, jnp.ones(arr.shape[:-1], dtype=bool)
+            if feat_keys[-1] == "valid":
+                return arr[..., :-1], arr[..., -1].astype(bool)
+            if "valid" not in feat_keys:
+                return arr, jnp.ones(arr.shape[:-1], dtype=bool)
+            offset = 0
+            for k in feat_keys:
+                sz = extractor.get_feature_size(k, self._dict_mapping)
+                if k == "valid":
+                    mask = arr[..., offset].astype(bool)
+                    rest = jnp.concatenate([arr[..., :offset], arr[..., offset + sz :]], axis=-1)
+                    return rest, mask
+                offset += sz
+            return arr, jnp.ones(arr.shape[:-1], dtype=bool)
+
+        sdc_feat, sdc_mask = _split_valid(sdc_object_features, self._object_features_key)
+        other_feat, other_mask = _split_valid(other_objects_features, self._object_features_key)
+        rg_feat, rg_mask = _split_valid(roadgraphs_features, self._roadgraph_features_key)
+        tl_feat, tl_mask = _split_valid(traffic_lights_features, self._traffic_lights_features_key)
+
         features = (
-            sdc_object_features[..., :-1],
-            other_objects_features[..., :-1],
-            roadgraphs_features[..., :-1],
-            traffic_lights_features[..., :-1],
+            sdc_feat,
+            other_feat,
+            rg_feat,
+            tl_feat,
             path_target_features,
         )
         masks = (
-            sdc_object_features[..., -1].astype(bool),
-            other_objects_features[..., -1].astype(bool),
-            roadgraphs_features[..., -1].astype(bool),
-            traffic_lights_features[..., -1].astype(bool),
+            sdc_mask,
+            other_mask,
+            rg_mask,
+            tl_mask,
         )
 
         return features, masks
@@ -778,6 +802,8 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
 
         paths_valid = jnp.asarray(sdc_paths.valid, dtype=jnp.bool_)
         paths_on_route = jnp.asarray(sdc_paths.on_route, dtype=jnp.bool_)
+        if paths_on_route.ndim == 1:
+            paths_on_route = paths_on_route[:, jnp.newaxis]
         pose_valid = jnp.asarray(pose2d.valid, dtype=jnp.bool_)
 
         if num_points_filter < num_points_per_path:
@@ -802,9 +828,9 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
         longest_path_idx = jnp.argmax(jnp.sum(mask_all, axis=-1))
 
         # Gather ONLY the target points (e.g. 10 points) from the single winning path.
-        sample_offsets = jnp.arange(self._points_gap, num_points_filter, self._points_gap)[
-            : self._num_target_path_points
-        ]
+        sample_offsets = (
+            jnp.arange(1, self._num_target_path_points + 1, dtype=jnp.int32) * int(self._points_gap)
+        )
         best_x = sdc_paths.x[longest_path_idx]
         best_y = sdc_paths.y[longest_path_idx]
         best_valid = paths_valid[longest_path_idx]
@@ -822,9 +848,11 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
                 else jnp.where(pts_in_bounds, best_valid[pts_safe], True)
             )
         else:
-            gx = best_x[sample_offsets]
-            gy = best_y[sample_offsets]
-            gv = best_valid[sample_offsets]
+            pts_in_bounds = sample_offsets < num_points_per_path
+            pts_safe = jnp.minimum(sample_offsets, num_points_per_path - 1)
+            gx = jnp.where(pts_in_bounds, best_x[pts_safe], jnp.float32(0.0))
+            gy = jnp.where(pts_in_bounds, best_y[pts_safe], jnp.float32(0.0))
+            gv = pts_in_bounds & best_valid[pts_safe]
 
         pts_xy = jnp.stack([gx, gy], axis=-1)
         local_xy = _wm_geometry.transform_points(pose_matrix=pose2d.matrix, pts=pts_xy)

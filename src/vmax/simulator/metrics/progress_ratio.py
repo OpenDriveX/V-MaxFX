@@ -23,6 +23,9 @@ class ProgressRatioMetric(abstract_metric.AbstractMetric):
         expert_traj = jax.tree.map(lambda x: x[sdc_index], simulator_state.log_trajectory)
 
         value = progress_ratio(sdc_traj, expert_traj)
+        if _mode.is_math_exact():
+            has_sdc = jnp.any(simulator_state.object_metadata.is_sdc)
+            value = jnp.where(has_sdc, value, jnp.float32(0.0))
         valid = jnp.ones_like(value, dtype=jnp.bool_)
 
         return abstract_metric.MetricResult.create_and_validate(value, valid)

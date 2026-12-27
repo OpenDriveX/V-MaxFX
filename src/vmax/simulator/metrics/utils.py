@@ -145,19 +145,22 @@ def savgol_filter_jax(x, window_length, polyorder, deriv=0, delta=1.0, mode="int
 
 def get_agent_relative_angle(ego_xy, ego_yaw, agent_xy):
     """Compute the relative angle between an agent and the ego vehicle's heading."""
-    ego_direction = jnp.array([jnp.cos(ego_yaw), jnp.sin(ego_yaw)])
+    ego_direction = jnp.stack([jnp.cos(ego_yaw), jnp.sin(ego_yaw)], axis=-1)
 
     agent_to_ego = agent_xy - ego_xy
     norms = jnp.linalg.vector_norm(agent_to_ego, axis=-1)
+    dot_raw = jnp.sum(agent_to_ego * ego_direction, axis=-1)
     if _mode.is_math_exact():
         zero_mask = norms <= 1e-12
         safe_norms = jnp.where(zero_mask, 1.0, norms)
-        dot_product = jnp.clip(jnp.dot(agent_to_ego, ego_direction) / safe_norms, -1.0, 1.0)
+        dot_product = jnp.clip(dot_raw / safe_norms, -1.0, 1.0)
         return jnp.where(zero_mask, jnp.float32(0.0), jnp.arccos(dot_product))
 
-    dot_product = jnp.dot(agent_to_ego, ego_direction) / norms
+    coincident = jnp.all(agent_to_ego == 0, axis=-1)
+    safe_norms = jnp.where(coincident, 1.0, norms)
+    dot_product = jnp.clip(dot_raw / safe_norms, -1.0, 1.0)
     agent_relative_angle = jnp.arccos(dot_product)
-    agent_relative_angle = jnp.where(jnp.all(agent_to_ego == 0), 0, agent_relative_angle)
+    agent_relative_angle = jnp.where(coincident, jnp.float32(0.0), agent_relative_angle)
     return agent_relative_angle
 
 

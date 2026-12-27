@@ -77,13 +77,15 @@ def plot_numpy_bounding_boxes(
                 alpha=alpha,
             )
         else:
-            # Rectangles
-            car_patch = Polygon(
-                np.concatenate((tl.T, bl.T, br.T, tr.T)),
-                alpha=alpha,
-                facecolor=color,
-                edgecolor=color,
-                lw=2,
-                zorder=4,
-            )
-            ax.add_patch(car_patch)
+            # Draw one independent rectangle polygon per bounding box.
+            for i in range(bboxes.shape[0]):
+                verts = np.stack((tl[:, i], bl[:, i], br[:, i], tr[:, i]), axis=0)
+                car_patch = Polygon(
+                    verts,
+                    alpha=alpha,
+                    facecolor=color,
+                    edgecolor=color,
+                    lw=2,
+                    zorder=4,
+                )
+                ax.add_patch(car_patch)

@@ -279,8 +279,9 @@ def prefill_replay_buffer(
     replay_buffer: replay_buffer.ReplayBuffer,
     action_shape: tuple[int],
     learning_start: int,
+    step_fn: typing.Callable | None = None,
 ):
-    """Prefill the replay buffer with random transitions.
+    """Prefill the replay buffer with random or custom (e.g., expert) transitions.
 
     Args:
         batch_scenarios: The batch of scenarios.
@@ -290,17 +291,21 @@ def prefill_replay_buffer(
         replay_buffer: The replay buffer instance.
         action_shape: The shape of an action.
         learning_start: Number of steps to prefill before learning starts.
+        step_fn: Optional step function (defaults to ``pipeline.random_step``).
 
     Returns:
         The updated replay buffer state.
 
     """
 
-    def run_random_step(carry, _x):
+    def run_prefill_step(carry, _x):
         state, buffer_state, key = carry
         key, step_key = jax.random.split(key)
 
-        state, transition = pipeline.random_step(state, env, None, step_key, action_shape)
+        if step_fn is not None:
+            state, transition = step_fn(state, env, None, step_key)
+        else:
+            state, transition = pipeline.random_step(state, env, None, step_key, action_shape)
 
         buffer_state = replay_buffer.insert(buffer_state, transition)
 
@@ -312,7 +317,7 @@ def prefill_replay_buffer(
     env_state = env.init_and_reset(batch_scenarios, reset_keys)
 
     _, buffer_state, _ = jax.lax.scan(
-        run_random_step,
+        run_prefill_step,
         (env_state, buffer_state, key),
         (),
         length=learning_start,

@@ -198,7 +198,7 @@ def try_run_expert_or_constant_cpu(
         sc.object_metadata.is_sdc, sc.object_metadata.object_types,
         rg.x, rg.y, rg.z, rg.dir_x, rg.dir_y, rg.ids, rg.types, rg.valid,
         sp.x, sp.y, sp.arc_length, sp.ids, sp.valid, sp_onr,
-        tl.state, tl.lane_ids,
+        tl.state, tl.lane_ids, tl.valid,
         action_mode=action_mode,
         init_steps=spec.init_steps,
         num_steps=spec.num_steps,

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import queue
 import threading
 from collections.abc import Callable, Iterator
@@ -53,6 +54,8 @@ def make_sharded_step(
     2. Switching ``precision_mode`` or ``compute_dtype`` automatically compiles an
        isolated XLA executable.
     """
+    if axis_name not in mesh.axis_names:
+        raise ValueError(f"axis_name {axis_name!r} not in mesh.axis_names {mesh.axis_names}")
     sharded_fn = jax.shard_map(
         fn,
         mesh=mesh,
@@ -84,6 +87,15 @@ class AsyncPrefetchIterator(Iterator[Any]):
         self._thread = threading.Thread(target=self._worker, daemon=True)
         self._thread.start()
 
+    def _put_unless_closed(self, obj: Any) -> bool:
+        while not self._closed.is_set():
+            try:
+                self._queue.put(obj, timeout=0.05)
+                return True
+            except queue.Full:
+                continue
+        return False
+
     def _worker(self) -> None:
         try:
             for item in self._source:
@@ -91,11 +103,16 @@ class AsyncPrefetchIterator(Iterator[Any]):
                     break
                 if self._mesh is not None:
                     item = shard_batch(item, self._mesh, self._axis_name)
-                self._queue.put(item)
+                if not self._put_unless_closed(item):
+                    break
         except BaseException as exc:  # pragma: no cover - propagated to consumer
-            self._queue.put(exc)
+            self._put_unless_closed(exc)
         finally:
-            self._queue.put(self._sentinel)
+            if not self._closed.is_set():
+                self._put_unless_closed(self._sentinel)
+            else:
+                with contextlib.suppress(queue.Full):
+                    self._queue.put_nowait(self._sentinel)
 
     def __iter__(self) -> AsyncPrefetchIterator:
         return self
@@ -109,9 +126,16 @@ class AsyncPrefetchIterator(Iterator[Any]):
         return item
 
     def close(self) -> None:
-        """Stop prefetching and release queued items."""
+        """Stop prefetching, unblock the worker cleanly, and release queued items."""
         self._closed.set()
-        while not self._queue.empty():
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        if self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+        while True:
             try:
                 self._queue.get_nowait()
             except queue.Empty:

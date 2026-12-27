@@ -83,16 +83,24 @@ def apply_xla_flags(config: dict) -> None:
         config: Training configuration.
 
     """
-    xla_flags = ""
+    extra_flags: list[str] = []
 
     if config["debug_flag"]:
-        xla_flags += "--xla_gpu_autotune_level=0 "  # SEEDING
+        extra_flags.append("--xla_gpu_autotune_level=0")  # SEEDING
     if config["perf_flag"]:
-        xla_flags += "--xla_gpu_enable_pipelined_reduce_scatter=true "
-        xla_flags += "--xla_gpu_enable_triton_softmax_fusion=true "
-        xla_flags += "--xla_gpu_triton_gemm_any=true "
+        extra_flags.extend(
+            [
+                "--xla_gpu_enable_pipelined_reduce_scatter=true",
+                "--xla_gpu_enable_triton_softmax_fusion=true",
+                "--xla_gpu_triton_gemm_any=true",
+            ],
+        )
 
-    os.environ["XLA_FLAGS"] = xla_flags
+    existing = os.environ.get("XLA_FLAGS", "").strip()
+    existing_tokens = existing.split() if existing else []
+    merged = existing_tokens + [f for f in extra_flags if f not in existing_tokens]
+    if merged:
+        os.environ["XLA_FLAGS"] = " ".join(merged)
 
     if config["cache_flag"]:
         cache_dir = os.environ.get("JAX_COMPILATION_CACHE_DIR", "/tmp/jax_cache")

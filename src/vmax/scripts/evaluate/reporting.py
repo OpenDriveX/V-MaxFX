@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 from PIL import Image
 
+from vmax import mode as _mode
 from vmax.simulator import constants, overrides, visualization
 from vmax.simulator.metrics.aggregators import nuplan_aggregate_score, vmax_aggregate_score
 from vmax.simulator.metrics.collector import _metrics_operands
@@ -57,11 +58,41 @@ def write_video(run_path: str, episode_images: list, idx: int, is_noisy: bool = 
         print(f"Error writing video: {e}")
 
 
+def _extract_metric_array(values: list) -> np.ndarray:
+    return np.asarray([val.item() if isinstance(val, np.ndarray) else val for val in values], dtype=np.float64)
+
+
+def _compute_accuracy_only_at_fault(
+    metrics: dict,
+    termination_keys: tuple[str, ...] | list[str] | None,
+) -> float:
+    acc_arr = _extract_metric_array(metrics["accuracy"])
+    ov_arr = _extract_metric_array(metrics["overlap"])
+    afc_arr = _extract_metric_array(metrics["at_fault_collision"])
+    acc_ok = np.isfinite(acc_arr) & (acc_arr > 0.0)
+    if termination_keys is not None:
+        other_term_keys = [tk for tk in termination_keys if tk != "overlap" and metrics.get(tk)]
+    else:
+        other_term_keys = [
+            cand
+            for cand in ("offroad", "run_red_light")
+            if metrics.get(cand) and not np.any(acc_ok & ~(_extract_metric_array(metrics[cand]) <= 0.0))
+        ]
+    other_fail = np.zeros_like(acc_arr, dtype=bool)
+    for tk in other_term_keys:
+        other_fail |= ~(_extract_metric_array(metrics[tk]) <= 0.0)
+    afc_fail = ~(afc_arr <= 0.0)
+    ov_hit = ~(ov_arr <= 0.0)
+    ep_acc_only_af = np.where((acc_ok & ~afc_fail) | (ov_hit & ~afc_fail & ~other_fail), 1.0, 0.0)
+    return float(np.mean(ep_acc_only_af))
+
+
 def write_generator_result(
     save_path: str,
     num_scenarios: int,
     metrics: dict,
     *,
+    termination_keys: tuple[str, ...] | list[str] | None = None,
     trackio: bool = False,
     trackio_dir: str | None = None,
     trackio_project: str | None = None,
@@ -83,11 +114,10 @@ def write_generator_result(
             # Handle both numpy arrays and regular values.
             metrics_mean[key] = np.mean([val.item() if isinstance(val, np.ndarray) else val for val in values])
 
-    # Add derived metrics.
+    # Add derived metrics (computed per episode so multi-vehicle collisions cannot go negative
+    # and offroad/other termination failures cannot be masked by non-at-fault overlaps).
     if "accuracy" in metrics_mean and "overlap" in metrics_mean and "at_fault_collision" in metrics_mean:
-        metrics_mean["accuracy_only_at_fault"] = metrics_mean["accuracy"] + (
-            metrics_mean["overlap"] - metrics_mean["at_fault_collision"]
-        )
+        metrics_mean["accuracy_only_at_fault"] = _compute_accuracy_only_at_fault(metrics, termination_keys)
 
     # Format and write results.
     key_width = max((len(key) for key in metrics_mean), default=len("Metric"))
@@ -156,13 +186,12 @@ def _process_metric(key, value, operand, batch_index, steps, eval_metrics, batch
 
 def _check_episode_success(batch_metrics, term_keys):
     """Determine if an episode was successful based on termination criteria."""
-    is_episode_not_finished = 0
     for key in term_keys:
         if key in batch_metrics:
-            is_episode_not_finished += np.sum(batch_metrics[key])
-
-    # Return accuracy (1 if successful, 0 otherwise)
-    return 1 - (is_episode_not_finished > 0)
+            val = float(np.sum(batch_metrics[key]))
+            if not np.isfinite(val) or val > 0.0:
+                return 0
+    return 1
 
 
 _STANDARD_VECTORIZED_KEYS = frozenset(
@@ -235,7 +264,8 @@ def _reduce_vectorized_metric(key, arr, mask, b_idx, last_idx, steps_int, batch_
         batch_cols["distance_on_multiple_lanes"] = np.where(mask, arr, 0.0).sum(axis=1, dtype=np.float64)
         t_spent = dt * np.sum(mask & (arr > 0), axis=1)
         batch_cols["time_on_multiple_lanes"] = t_spent
-        batch_cols["multiple_lanes_score"] = 1.0 * (t_spent <= 3.4) + 0.5 * (t_spent > 3.0) * (t_spent <= 5.7)
+        ml_lo = 3.4 if _mode.is_math_exact() else 3.0
+        batch_cols["multiple_lanes_score"] = 1.0 * (t_spent <= 3.4) + 0.5 * (t_spent > ml_lo) * (t_spent <= 5.7)
         return
     if key == "driving_direction_compliance":
         d_on = np.where(mask, arr, 0.0).sum(axis=1, dtype=np.float64)
@@ -251,17 +281,17 @@ def _append_episode_metrics_vectorized(steps_1d, eval_metrics, episode_metrics_n
     t_idx = np.arange(max_t, dtype=np.int64)[None, :]
     mask = t_idx < steps_int[:, None]
     b_idx = np.arange(batch_size, dtype=np.int64)
-    last_idx = steps_int - 1
+    last_idx = np.clip(steps_int - 1, 0, max_t - 1)
 
     batch_cols = {"episode_length": steps_1d}
     for key, arr in episode_metrics_np.items():
         _reduce_vectorized_metric(key, arr[:batch_size], mask, b_idx, last_idx, steps_int, batch_cols)
 
-    term_sum = np.zeros(batch_size, dtype=np.float64)
+    term_fail = np.zeros(batch_size, dtype=bool)
     for tk in term_keys or ():
         if tk in batch_cols:
-            term_sum += batch_cols[tk]
-    batch_cols["accuracy"] = (1 - (term_sum > 0)).astype(np.int64)
+            term_fail |= ~(batch_cols[tk] <= 0.0)
+    batch_cols["accuracy"] = (~term_fail).astype(np.int64)
     batch_cols["nuplan_aggregate_score"] = nuplan_aggregate_score(batch_cols)
     batch_cols["vmax_aggregate_score"] = vmax_aggregate_score(batch_cols)
 
@@ -415,7 +445,8 @@ def _consume_gpu_reduced_key(
         t_spent = dt * cnt_ml
         batch_cols["distance_on_multiple_lanes"] = dist_ml
         batch_cols["time_on_multiple_lanes"] = t_spent
-        batch_cols["multiple_lanes_score"] = 1.0 * (t_spent <= 3.4) + 0.5 * (t_spent > 3.0) * (t_spent <= 5.7)
+        ml_lo = 3.4 if _mode.is_math_exact() else 3.0
+        batch_cols["multiple_lanes_score"] = 1.0 * (t_spent <= 3.4) + 0.5 * (t_spent > ml_lo) * (t_spent <= 5.7)
         return pos + 2
     if key == "driving_direction_compliance":
         d_on = reduced_host[pos, :batch_size]
@@ -444,11 +475,11 @@ def _finalize_gpu_reduced_metrics(
     for key in orig_keys:
         pos = _consume_gpu_reduced_key(key, reduced_arr, pos, steps_int, batch_size, batch_cols)
 
-    term_sum = np.zeros(batch_size, dtype=np.float64)
+    term_fail = np.zeros(batch_size, dtype=bool)
     for tk in term_keys or ():
         if tk in batch_cols:
-            term_sum += batch_cols[tk]
-    batch_cols["accuracy"] = (1 - (term_sum > 0)).astype(np.int64)
+            term_fail |= ~(batch_cols[tk] <= 0.0)
+    batch_cols["accuracy"] = (~term_fail).astype(np.int64)
     batch_cols["nuplan_aggregate_score"] = nuplan_aggregate_score(batch_cols)
     batch_cols["vmax_aggregate_score"] = vmax_aggregate_score(batch_cols)
 

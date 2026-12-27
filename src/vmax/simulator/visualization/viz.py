@@ -132,12 +132,12 @@ def plot_metrics(
     fig.set_facecolor("white")
     fig.subplots_adjust(bottom=0.2)  # Extra space at bottom
 
-    # Plot SimulatorState
+    # Plot SimulatorState (state is already unbatched above; do not slice batch_idx twice)
     overrides.plot_simulator_state(
         state=state,
         use_log_traj=False,
         viz_config=dict_viz_config,
-        batch_idx=batch_idx,
+        batch_idx=-1,
         highlight_obj=highlight_obj,
         plot_sdc_paths=plot_sdc_paths,
         ax=ax_state,
@@ -464,7 +464,8 @@ def plot_pdm_debug(  # noqa: C901
         if viz_config.center_agent_idx == -1
         else current_xy[viz_config.center_agent_idx]
     )
-    origin_x, origin_y = xy[0, :2]
+    xy_2d = np.reshape(np.asarray(xy), (-1, 2))
+    origin_x, origin_y = (float(xy_2d[0, 0]), float(xy_2d[0, 1])) if xy_2d.shape[0] > 0 else (0.0, 0.0)
     ax.axis(
         (
             origin_x - viz_config.back_x,

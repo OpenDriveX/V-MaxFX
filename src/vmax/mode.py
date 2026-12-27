@@ -113,6 +113,30 @@ def _cache_key() -> tuple[PrecisionMode, jnp.dtype]:
     return (get_precision_mode(), get_compute_dtype())
 
 
+def _shift_bound_compiler_kwargs(compiler_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Adjust compiler kwargs when binding an unbound method (dropping leading ``self``)."""
+    kwargs = dict(compiler_kwargs)
+    if "static_argnames" in kwargs:
+        sa = kwargs["static_argnames"]
+        if isinstance(sa, str):
+            sa = (sa,)
+        filtered = tuple(name for name in sa if name != "self")
+        if filtered:
+            kwargs["static_argnames"] = filtered
+        else:
+            kwargs.pop("static_argnames", None)
+    for key in ("static_argnums", "donate_argnums"):
+        if key in kwargs and kwargs[key] is not None:
+            raw = kwargs[key]
+            nums = (raw,) if isinstance(raw, int) else tuple(raw)
+            shifted = tuple(n - 1 for n in nums if n > 0)
+            if shifted:
+                kwargs[key] = shifted[0] if isinstance(raw, int) else shifted
+            else:
+                kwargs.pop(key, None)
+    return kwargs
+
+
 class _ModeDtypeIsolatedCompiled:
     """Dispatcher isolating compiled JAX executables by ``(precision_mode, compute_dtype)``."""
 
@@ -130,7 +154,7 @@ class _ModeDtypeIsolatedCompiled:
         functools.update_wrapper(self, fun)
 
     def __get__(self, instance: Any, owner: Any = None) -> Any:
-        """Descriptor protocol so ``@vmax.jit`` works on class methods."""
+        """Descriptor protocol so ``@vmax.jit`` works on class methods without leaking ``self``."""
         if instance is None:
             return self
         try:
@@ -138,20 +162,22 @@ class _ModeDtypeIsolatedCompiled:
         except TypeError:
             bound = None
         if bound is None:
-            bound_fn = self._fun.__get__(instance, owner)
-            kwargs = dict(self._compiler_kwargs)
-            if "static_argnames" in kwargs:
-                sa = kwargs["static_argnames"]
-                if isinstance(sa, str):
-                    sa = (sa,)
-                filtered = tuple(name for name in sa if name != "self")
-                if filtered:
-                    kwargs["static_argnames"] = filtered
-                else:
-                    kwargs.pop("static_argnames", None)
-            bound = _ModeDtypeIsolatedCompiled(bound_fn, self._compiler, kwargs)
-            with contextlib.suppress(TypeError):
+            kwargs = _shift_bound_compiler_kwargs(self._compiler_kwargs)
+            try:
+                inst_ref = weakref.ref(instance)
+                orig_fun = self._fun
+
+                def _weak_bound_fn(*args: Any, **kw: Any) -> Any:
+                    inst = inst_ref()
+                    if inst is None:
+                        raise ReferenceError("Bound instance was garbage collected.")
+                    return orig_fun(inst, *args, **kw)
+
+                functools.update_wrapper(_weak_bound_fn, orig_fun)
+                bound = _ModeDtypeIsolatedCompiled(_weak_bound_fn, self._compiler, kwargs)
                 self._bound_cache[instance] = bound
+            except TypeError:
+                bound = _ModeDtypeIsolatedCompiled(self._fun.__get__(instance, owner), self._compiler, kwargs)
         return bound
 
     def _get_compiled(self) -> Any:
