@@ -2121,6 +2121,9 @@ __device__ __noinline__ void block128_extract_vec_obs(
       const uint32_t cnt = min(s_buf_cnt, 768u);
       if (cnt == 0u) {
         max_possible_buf = 0u;
+        // Must synchronize before returning so no warp can atomicAdd(&s_buf_cnt)
+        // in subsequent scans/fallbacks while another warp is still reading s_buf_cnt == 0.
+        sync_group<BAR_ID>();
         return;
       }
       for (int32_t i = tid + K; i < 256; i += 128) {
@@ -2165,10 +2168,11 @@ __device__ __noinline__ void block128_extract_vec_obs(
           const uint32_t chunk_n = static_cast<uint32_t>(min(128, s1 - base_i));
           if (max_possible_buf + chunk_n > 768u) {
             sync_group<BAR_ID>();
-            if (s_buf_cnt + chunk_n > 768u || s_buf_cnt >= 640u) {
+            const uint32_t cur_cnt = s_buf_cnt;
+            if (cur_cnt + chunk_n > 768u || cur_cnt >= 640u) {
               flush_staging();
             } else {
-              max_possible_buf = s_buf_cnt;
+              max_possible_buf = cur_cnt;
               sync_group<BAR_ID>();
             }
           }
@@ -2243,10 +2247,11 @@ __device__ __noinline__ void block128_extract_vec_obs(
         // Only sync/sort at end of ring when we could have >= K candidates (or on the final ring)!
         if (max_possible_buf > 0u && (r == max_r || (s_seen_cnt + max_possible_buf) >= static_cast<uint32_t>(K))) {
           sync_group<BAR_ID>();
-          if (s_buf_cnt > 0u && (r == max_r || (s_seen_cnt + s_buf_cnt) >= static_cast<uint32_t>(K))) {
+          const uint32_t cur_cnt = s_buf_cnt;
+          if (cur_cnt > 0u && (r == max_r || (s_seen_cnt + cur_cnt) >= static_cast<uint32_t>(K))) {
             flush_staging();
           } else {
-            max_possible_buf = s_buf_cnt;
+            max_possible_buf = cur_cnt;
             sync_group<BAR_ID>();
           }
         }
@@ -2296,7 +2301,9 @@ __device__ __noinline__ void block128_extract_vec_obs(
         sync_group<BAR_ID>();
         if (cur_inf_cnt >= 640u) flush_staging();
       }
-      if (s_buf_cnt > 0u) flush_staging();
+      const uint32_t rem_inf_cnt = s_buf_cnt;
+      sync_group<BAR_ID>();
+      if (rem_inf_cnt > 0u) flush_staging();
       // If still slots unfilled (INT_MAX), fill with valid NaN points in ascending orig_idx
       if (s_idx[K - 1] == INT_MAX) {
         for (int32_t base_p0 = 0; base_p0 < P && s_idx[K - 1] == INT_MAX; base_p0 += 128) {
@@ -2317,7 +2324,9 @@ __device__ __noinline__ void block128_extract_vec_obs(
           sync_group<BAR_ID>();
           if (cur_nan_cnt >= 640u) flush_staging();
         }
-        if (s_buf_cnt > 0u) flush_staging();
+        const uint32_t rem_nan_cnt = s_buf_cnt;
+        sync_group<BAR_ID>();
+        if (rem_nan_cnt > 0u) flush_staging();
       }
     }
 

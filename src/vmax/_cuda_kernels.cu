@@ -142,7 +142,9 @@ __device__ __forceinline__ bool rel_center_overlap_1v1(
 __device__ __forceinline__ float rel_angle_f32(float rdx, float rdy, float ca, float sa) {
   if (rdx == 0.0f && rdy == 0.0f) return 0.0f;
   const float n = hypotf(rdx, rdy);
-  const float dot = fminf(fmaxf((rdx * ca + rdy * sa) / n, -1.0f), 1.0f);
+  const float raw = (rdx * ca + rdy * sa) / n;
+  if (isnan(raw)) return raw;
+  const float dot = fminf(fmaxf(raw, -1.0f), 1.0f);
   return acosf(dot);
 }
 

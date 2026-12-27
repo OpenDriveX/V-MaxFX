@@ -347,7 +347,8 @@ def test_inv19_inv20_inv21_new13_new14_new16(tmp_path):
     with vmax.precision_mode("math_exact"):
         assert float(aggregators.multiple_lanes_aggregator(ml_32)) == pytest.approx(1.0)
 
-    # INV-20: multi-vehicle at_fault_collision=2.0 clipped; offroad+overlap+!afc does not report 1.0; NaN fails.
+    # INV-20: multi-vehicle at_fault_collision=2.0 clipped in math_exact (0.0),
+    # while algo_exact preserves unmodified upstream behavior (-1.0).
     agg_in = {
         "ttc_within_bound": 1.0,
         "progress_ratio": 1.0,
@@ -360,8 +361,12 @@ def test_inv19_inv20_inv21_new13_new14_new16(tmp_path):
         "making_progress": 1.0,
         "nuplan_driving_direction_compliance": 1.0,
     }
-    assert aggregators.nuplan_aggregate_score(agg_in) == 0.0
-    assert aggregators.vmax_aggregate_score(agg_in) == 0.0
+    with vmax.precision_mode("math_exact"):
+        assert aggregators.nuplan_aggregate_score(agg_in) == 0.0
+        assert aggregators.vmax_aggregate_score(agg_in) == 0.0
+    with vmax.precision_mode("algo_exact"):
+        assert aggregators.nuplan_aggregate_score(agg_in) == pytest.approx(-1.0)
+        assert aggregators.vmax_aggregate_score(agg_in) == pytest.approx(-1.0)
     assert reporting._check_episode_success({"offroad": np.float32(np.nan)}, ("offroad",)) == 0
 
     metrics_dict = {
@@ -401,17 +406,40 @@ def test_inv19_inv20_inv21_new13_new14_new16(tmp_path):
     img = ov_viz.plot_simulator_state(_make_state(num_objects=2), viz_config={"center_agent_idx": 1})
     assert img.ndim == 3 and img.shape[2] == 3
 
-    # NEW-16: mode_aware_jit shifts static_argnums on bound methods & does not leak instances.
+    # NEW-16: mode_aware_jit shifts positive & negative static_argnums and static_argnames on bound methods,
+    # supports temporary/detached bound methods without ReferenceError, and does not leak instances.
     class _Runner:
-        @_mode.mode_aware_jit(static_argnums=(1,))
-        def scale(self, k: int, x: jax.Array) -> jax.Array:
-            return x * k
+        def __init__(self, bias: float = 0.0) -> None:
+            self.bias = bias
+
+        @_mode.mode_aware_jit(static_argnums=(1, -1))
+        def scale(self, k: int, x: jax.Array, add_bias: bool) -> jax.Array:
+            return x * k + (self.bias if add_bias else 0.0)
+
+        @_mode.mode_aware_jit(static_argnames=("add_bias",))
+        def scale_kw(self, x: jax.Array, add_bias: bool = False) -> jax.Array:
+            return x + (self.bias if add_bias else 0.0)
+
+    # Temporary chained instance must not raise ReferenceError.
+    assert float(_Runner(1.5).scale(3, jnp.float32(2.0), True)) == pytest.approx(7.5)
+    assert float(_Runner(1.5).scale_kw(jnp.float32(2.0), True)) == pytest.approx(3.5)
+
+    # Detached bound method must keep instance alive until dropped, then free it.
+    tmp = _Runner(2.5)
+    tmp_ref = weakref.ref(tmp)
+    fn = tmp.scale
+    del tmp
+    gc.collect()
+    assert float(fn(2, jnp.float32(3.0), True)) == pytest.approx(8.5)
+    del fn
+    gc.collect()
+    assert tmp_ref() is None
 
     refs = []
     for _ in range(3):
         r = _Runner()
         refs.append(weakref.ref(r))
-        assert float(r.scale(3, jnp.float32(2.0))) == pytest.approx(6.0)
+        assert float(r.scale(3, jnp.float32(2.0), False)) == pytest.approx(6.0)
         del r
     gc.collect()
     assert all(ref() is None for ref in refs)
@@ -574,19 +602,66 @@ def test_inv29_new20_pmap_sharding_xla_flags_and_fork():
         else:
             os.environ["XLA_FLAGS"] = old
 
-    # NEW-08: V-MaxFX CpuThreadPool fork safety.
+    # NEW-08: V-MaxFX CpuThreadPool + slab pool fork safety under active parallel_for
+    # (pure NumPy / C++ without JAX runtime threads so os.fork() tests _cpu_eval_c directly).
     code = (
-        "import os\n"
+        "import os, numpy as np\n"
         "from vmax import _cpu_eval_c\n"
         "_cpu_eval_c.set_num_threads(2)\n"
+        "B, N, T, P, M, L, TL = 4, 2, 15, 16, 2, 16, 1\n"
+        "zf = np.zeros((B, N, T), dtype=np.float32)\n"
+        "of = np.ones((B, N, T), dtype=np.float32)\n"
+        "lf = np.full((B, N, T), 4.0, dtype=np.float32)\n"
+        "wf = np.full((B, N, T), 2.0, dtype=np.float32)\n"
+        "vb = np.ones((B, N, T), dtype=np.bool_)\n"
+        "log_seq = (zf, zf, zf, of, zf, zf, lf, wf, vb)\n"
+        "is_sdc = np.zeros((B, N), dtype=np.bool_); is_sdc[:, 0] = True\n"
+        "obj_types = np.ones((B, N), dtype=np.int32)\n"
+        "rg_x = np.broadcast_to(np.linspace(0.0, 20.0, P, dtype=np.float32), (B, P)).copy()\n"
+        "rg_z = np.zeros((B, P), dtype=np.float32)\n"
+        "rg_o = np.ones((B, P), dtype=np.float32)\n"
+        "rg_i = np.ones((B, P), dtype=np.int32)\n"
+        "rg_t = np.full((B, P), 15, dtype=np.int32)\n"
+        "rg_v = np.ones((B, P), dtype=np.bool_)\n"
+        "rg_seq = (rg_x, rg_z, rg_z, rg_o, rg_z, rg_i, rg_t, rg_v)\n"
+        "sp_x = np.broadcast_to(np.linspace(0.0, 20.0, L, dtype=np.float32), (B, M, L)).copy()\n"
+        "sp_z = np.zeros((B, M, L), dtype=np.float32)\n"
+        "sp_i = np.ones((B, M, L), dtype=np.int32)\n"
+        "sp_v = np.ones((B, M, L), dtype=np.bool_)\n"
+        "sp_on = np.ones((B, M), dtype=np.bool_)\n"
+        "sp_seq = (sp_x, sp_z, sp_x, sp_i, sp_v, sp_on)\n"
+        "tl_f = np.zeros((B, TL, T), dtype=np.float32)\n"
+        "tl_i = np.zeros((B, TL, T), dtype=np.int32)\n"
+        "tl_v = np.zeros((B, TL, T), dtype=np.bool_)\n"
+        "tl_seq = (tl_f, tl_f, tl_i, tl_i, tl_v)\n"
+        "def _run_sess():\n"
+        "  slab = _cpu_eval_c.alloc_aligned_slab(4096)\n"
+        "  del slab\n"
+        "  sess = _cpu_eval_c.VmaxCpuSession()\n"
+        "  views = (\n"
+        "      np.zeros((B, 0), dtype=np.float32),\n"
+        "      np.zeros((B, N, 1, 7), dtype=np.float32),\n"
+        "      np.zeros((B, N, 1), dtype=np.bool_),\n"
+        "      np.zeros((B,), dtype=np.int32),\n"
+        "      np.zeros((B,), dtype=np.bool_),\n"
+        "      np.zeros((B,), dtype=np.int32),\n"
+        "      np.zeros((B, 14, 4), dtype=np.float32),\n"
+        "  )\n"
+        "  ok = sess.reset(\n"
+        "      log_seq, is_sdc, obj_types, rg_seq, sp_seq, tl_seq,\n"
+        "      B, N, T, P, M, L, TL, 11, 4, 0, 0, 1, 0, 1, 1, 0,\n"
+        "      0.1, 6.0, 0.3, (), views,\n"
+        "  )\n"
+        "  assert ok\n"
+        "_run_sess()\n"
         "pid = os.fork()\n"
         "if pid == 0:\n"
-        "  _cpu_eval_c.set_num_threads(2)\n"
+        "  _run_sess()\n"
         "  os._exit(0)\n"
         "_, status = os.waitpid(pid, 0)\n"
         "assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0\n"
     )
-    res = subprocess.run([sys.executable, "-c", code], timeout=5.0, capture_output=True, text=True, check=False)
+    res = subprocess.run([sys.executable, "-c", code], timeout=10.0, capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
 
 
@@ -628,6 +703,64 @@ def test_inv03_new02_new04_inv23_inv27_rg_ball_wrappers_and_trainers():
     tr_n = noisy_env.reset(st_n, jax.random.PRNGKey(0))
     assert int(tr_n.info["steps"]) == 0
     assert float(tr_n.info["rewards"]) == pytest.approx(0.0)
+
+    # NoisyInitWrapper must also work on 5D StateDynamics (action_spec().data.shape[-1] == 5).
+    state_dyn_env = make_env_for_evaluation(
+        max_num_objects=3,
+        dynamics_model=wm_dyn.StateDynamics(),
+        sdc_paths_from_data=True,
+        observation_type="vec",
+        observation_config={
+            "obs_past_num_steps": 1,
+            "objects": {"features": ["waypoints", "valid"], "num_closest_objects": 2},
+            "roadgraphs": {"features": ["waypoints", "valid"], "roadgraph_top_k": 4},
+            "traffic_lights": {"features": ["waypoints", "valid"], "num_closest_traffic_lights": 1},
+            "path_target": {"features": ["waypoints"], "num_points": 2, "points_gap": 1},
+        },
+        reward_type="linear",
+        reward_config={"offroad": -1.0},
+        termination_keys=("offroad",),
+    )
+    noisy_sd = wrappers.NoisyInitWrapper(state_dyn_env.env)
+    tr_sd = noisy_sd.reset(st_n, jax.random.PRNGKey(1))
+    assert int(tr_sd.info["steps"]) == 0
+
+    # CPU math_exact offroad pruning must not overflow float32 at 2e19 coordinates.
+    st_2e19 = _make_state(num_objects=3, num_timesteps=18, num_rg=32, num_path_pts=16, timestep=10)
+    rg_2e19 = st_2e19.roadgraph_points.replace(
+        x=jnp.full((32,), jnp.float32(2e19), dtype=jnp.float32)
+        .at[0]
+        .set(jnp.float32(0.0))
+        .at[1]
+        .set(jnp.float32(10.0)),
+        y=jnp.full((32,), jnp.float32(0.0), dtype=jnp.float32)
+        .at[0]
+        .set(jnp.float32(-1.0))
+        .at[1]
+        .set(jnp.float32(-1.0)),
+        dir_x=jnp.ones((32,), dtype=jnp.float32),
+        dir_y=jnp.zeros((32,), dtype=jnp.float32),
+        ids=jnp.ones((32,), dtype=jnp.int32),
+        types=jnp.full((32,), 15, dtype=jnp.int32),
+        valid=jnp.ones((32,), dtype=jnp.bool_),
+    )
+    tr_2e19 = st_2e19.log_trajectory.replace(
+        x=jnp.full((3, 18), jnp.float32(2e19), dtype=jnp.float32),
+        y=jnp.full((3, 18), jnp.float32(5.0), dtype=jnp.float32),
+        vel_x=jnp.zeros((3, 18), dtype=jnp.float32),
+        vel_y=jnp.zeros((3, 18), dtype=jnp.float32),
+    )
+    st_a = st_2e19.replace(log_trajectory=tr_2e19, sim_trajectory=tr_2e19, roadgraph_points=rg_2e19)
+    rg_2e19_b = rg_2e19.replace(x=rg_2e19.x.at[2].set(jnp.float32(500.0)))
+    st_b = st_a.replace(roadgraph_points=rg_2e19_b)
+    ba = jax.tree.map(lambda a: a[None, None, ...], st_a)
+    bb = jax.tree.map(lambda a: a[None, None, ...], st_b)
+    rng1 = jax.random.split(jax.random.PRNGKey(0), 1)
+    with vmax.precision_mode("math_exact"):
+        sd_step = eval_utils.make_step_fn(state_dyn_env, "expert", None)
+        ma, _ = eval_utils.run_scenarios_batched(ba, rng1, state_dyn_env, sd_step)
+        mb, _ = eval_utils.run_scenarios_batched(bb, rng1, state_dyn_env, sd_step)
+    np.testing.assert_array_equal(np.asarray(ma["offroad"]), np.asarray(mb["offroad"]))
 
     # INV-23: AutoResetWrapper clears bootstrap flag on done (truncation or termination).
     auto_env = wrappers.AutoResetWrapper(base_env.env)

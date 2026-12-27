@@ -68,9 +68,16 @@ def nuplan_aggregate_score(metrics_dict: dict):
 
     avg_score /= 16
 
+    if _mode.is_math_exact():
+        afc = np.clip(metrics_dict["at_fault_collision"], 0, 1)
+        offr = np.clip(metrics_dict["offroad"], 0, 1)
+    else:
+        afc = metrics_dict["at_fault_collision"]
+        offr = metrics_dict["offroad"]
+
     mul_score = (
-        (1 - np.clip(metrics_dict["at_fault_collision"], 0, 1))
-        * (1 - np.clip(metrics_dict["offroad"], 0, 1))
+        (1 - afc)
+        * (1 - offr)
         * metrics_dict["making_progress"]
         * metrics_dict["nuplan_driving_direction_compliance"]
     )
@@ -89,10 +96,19 @@ def vmax_aggregate_score(metrics_dict: dict):
 
     avg_score /= 19
 
+    if _mode.is_math_exact():
+        afc = np.clip(metrics_dict["at_fault_collision"], 0, 1)
+        offr = np.clip(metrics_dict["offroad"], 0, 1)
+        rl = np.clip(metrics_dict["run_red_light"], 0, 1)
+    else:
+        afc = metrics_dict["at_fault_collision"]
+        offr = metrics_dict["offroad"]
+        rl = metrics_dict["run_red_light"]
+
     mul_score = (
-        (1 - np.clip(metrics_dict["at_fault_collision"], 0, 1))
-        * (1 - np.clip(metrics_dict["offroad"], 0, 1))
-        * (1 - np.clip(metrics_dict["run_red_light"], 0, 1))
+        (1 - afc)
+        * (1 - offr)
+        * (1 - rl)
         * metrics_dict["making_progress"]
         * metrics_dict["nuplan_driving_direction_compliance"]
     )

@@ -52,7 +52,15 @@ class NoisyInitWrapper(wrappers.Wrapper):
 
         # Fall back cleanly to unperturbed reset if all noisy attempts terminated.
         failed = noisy_state.done
-        noisy_state = jax.tree.map(lambda a, b: jnp.where(failed, a, b), state, noisy_state)
+
+        def _select_fallback(a, b):
+            if hasattr(a, "ndim") and hasattr(failed, "ndim") and a.ndim > failed.ndim:
+                cond = jnp.reshape(failed, failed.shape + (1,) * (a.ndim - failed.ndim))
+            else:
+                cond = failed
+            return jnp.where(cond, a, b)
+
+        noisy_state = jax.tree.map(_select_fallback, state, noisy_state)
 
         # Reset episode step/reward counters so downstream evaluation buffers start at 0.
         if isinstance(noisy_state.info, dict):
@@ -116,7 +124,9 @@ class NoisyInitWrapper(wrappers.Wrapper):
 
         actions = jnp.concat([action_accel, action_steer])
         act_spec = self.action_spec()
-        act_dim = int(act_spec.shape[-1]) if getattr(act_spec, "shape", ()) else 2
+        act_data_spec = getattr(act_spec, "data", act_spec)
+        act_shape = getattr(act_data_spec, "shape", ())
+        act_dim = int(act_shape[-1]) if act_shape else 2
         if act_dim > 2:
             actions = jnp.concat([actions, jnp.zeros((act_dim - 2,), dtype=actions.dtype)])
         elif act_dim < 2:

@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import functools
+import inspect
 import os
 import weakref
 from collections.abc import Callable, Iterator
@@ -113,6 +114,16 @@ def _cache_key() -> tuple[PrecisionMode, jnp.dtype]:
     return (get_precision_mode(), get_compute_dtype())
 
 
+def _bound_signature(fun: Callable[..., Any]) -> inspect.Signature | None:
+    """Return ``fun``'s signature with the leading bound ``self`` parameter removed."""
+    try:
+        sig = inspect.signature(fun)
+    except (TypeError, ValueError):
+        return None
+    params = list(sig.parameters.values())
+    return sig.replace(parameters=params[1:]) if params else sig
+
+
 def _shift_bound_compiler_kwargs(compiler_kwargs: dict[str, Any]) -> dict[str, Any]:
     """Adjust compiler kwargs when binding an unbound method (dropping leading ``self``)."""
     kwargs = dict(compiler_kwargs)
@@ -129,12 +140,43 @@ def _shift_bound_compiler_kwargs(compiler_kwargs: dict[str, Any]) -> dict[str, A
         if key in kwargs and kwargs[key] is not None:
             raw = kwargs[key]
             nums = (raw,) if isinstance(raw, int) else tuple(raw)
-            shifted = tuple(n - 1 for n in nums if n > 0)
+            shifted = tuple(n - 1 if n > 0 else n for n in nums if n != 0)
             if shifted:
                 kwargs[key] = shifted[0] if isinstance(raw, int) else shifted
             else:
                 kwargs.pop(key, None)
     return kwargs
+
+
+class _BoundModeDtypeDispatch:
+    """Bound method proxy keeping ``instance`` alive without leaking it in cache."""
+
+    __slots__ = ("_compiled", "_instance")
+
+    def __init__(self, instance: Any, compiled: _ModeDtypeIsolatedCompiled) -> None:
+        self._instance = instance
+        self._compiled = compiled
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._compiled(*args, **kwargs)
+
+    def lower(self, *args: Any, **kwargs: Any) -> Any:
+        return self._compiled.lower(*args, **kwargs)
+
+    def clear_cache(self) -> None:
+        self._compiled.clear_cache()
+
+    @property
+    def cached_keys(self) -> tuple[tuple[PrecisionMode, jnp.dtype], ...]:
+        return self._compiled.cached_keys
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _BoundModeDtypeDispatch):
+            return self._instance is other._instance and self._compiled is other._compiled
+        return NotImplemented
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._compiled, name)
 
 
 class _ModeDtypeIsolatedCompiled:
@@ -160,7 +202,8 @@ class _ModeDtypeIsolatedCompiled:
         try:
             bound = self._bound_cache.get(instance)
         except TypeError:
-            bound = None
+            kwargs = _shift_bound_compiler_kwargs(self._compiler_kwargs)
+            return _ModeDtypeIsolatedCompiled(self._fun.__get__(instance, owner), self._compiler, kwargs)
         if bound is None:
             kwargs = _shift_bound_compiler_kwargs(self._compiler_kwargs)
             try:
@@ -174,11 +217,14 @@ class _ModeDtypeIsolatedCompiled:
                     return orig_fun(inst, *args, **kw)
 
                 functools.update_wrapper(_weak_bound_fn, orig_fun)
+                bound_sig = _bound_signature(orig_fun)
+                if bound_sig is not None:
+                    _weak_bound_fn.__signature__ = bound_sig  # type: ignore[attr-defined]
                 bound = _ModeDtypeIsolatedCompiled(_weak_bound_fn, self._compiler, kwargs)
                 self._bound_cache[instance] = bound
             except TypeError:
-                bound = _ModeDtypeIsolatedCompiled(self._fun.__get__(instance, owner), self._compiler, kwargs)
-        return bound
+                return _ModeDtypeIsolatedCompiled(self._fun.__get__(instance, owner), self._compiler, kwargs)
+        return _BoundModeDtypeDispatch(instance, bound)
 
     def _get_compiled(self) -> Any:
         key = _cache_key()

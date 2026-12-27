@@ -69,16 +69,14 @@ __all__ = [
 def _resolve_eval_buf_len(owner: Any, total_t: int) -> int:
     """Compute episode metric buffer length consistently across single & batched runners."""
     cur = getattr(getattr(owner, "func", owner), "__self__", owner)
-    has_noisy_init = False
     visited: set[int] = set()
     while cur is not None and id(cur) not in visited:
         visited.add(id(cur))
-        if isinstance(cur, wrappers.NoisyInitWrapper):
-            has_noisy_init = True
         cfg = getattr(cur, "config", None)
         if cfg is not None and hasattr(cfg, "init_steps"):
-            eff_init = int(cfg.init_steps) + (10 if has_noisy_init else 0)
-            return max(80, total_t - eff_init)
+            # Do not subtract NoisyInitWrapper's 10 steps: when all noisy attempts
+            # fail, reset falls back to the unperturbed init_steps horizon.
+            return max(80, total_t - int(cfg.init_steps))
         cur = getattr(cur, "env", None)
     return max(80, total_t - 11) if total_t > 11 else max(80, total_t)
 
@@ -269,7 +267,12 @@ def _resolve_rg_ball_config(env: Any, need_obs: bool, num_rg_points: int) -> tup
 
 
 def _resolve_meters_box_rad(env: Any, need_obs: bool) -> float:
-    if not need_obs or not (isinstance(env, wrappers.VmapWrapper) and isinstance(env.env, wrappers.BraxWrapper)):
+    if (
+        not need_obs
+        or _mode.is_math_exact()
+        or _mode.is_math_exact(_mode.resolve_env_precision_mode(env))
+        or not (isinstance(env, wrappers.VmapWrapper) and isinstance(env.env, wrappers.BraxWrapper))
+    ):
         return 0.0
     obs_wrapper = _find_obs_wrapper_for_rg_ball(env.env.env)
     fe = obs_wrapper.features_extractor if obs_wrapper is not None else None
@@ -542,7 +545,7 @@ def _run_batched_rg_ball_loop(
         cur_x = c_sim_traj.x[b_idx, sdc_idx, c_ts]
         cur_y = c_sim_traj.y[b_idx, sdc_idx, c_ts]
         sub_rg, rg_prior, cx, cy, r_cert = _build_rg_ball_batched(static_rg, cur_x, cur_y, _RG_BALL_K)
-        if meters_box_rad > 0.0:
+        if meters_box_rad > 0.0 and static_rg.x.shape[-1] > 0:
             def _min_inv_dist(rg, x, y):
                 inv_d = jnp.hypot(rg.x - x, rg.y - y)
                 inv_d = jnp.where(jnp.isfinite(inv_d), inv_d, jnp.float32(0.0))
