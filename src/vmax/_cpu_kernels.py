@@ -267,36 +267,18 @@ def _as_dtype(arr: jax.Array, dtype: Any) -> jax.Array:
     return arr if arr.dtype == dtype else arr.astype(dtype)
 
 
+_EXPERT_CPU_DTYPES = (
+    (jnp.float32,) * 8
+    + (jnp.bool_, jnp.bool_, jnp.int32)
+    + (jnp.float32,) * 5
+    + (jnp.int32, jnp.int32, jnp.bool_)
+    + (jnp.float32,) * 3
+    + (jnp.int32, jnp.bool_, jnp.bool_, jnp.int32, jnp.int32, jnp.bool_)
+)
+
+
 def expert_episode_cpu(
-    log_x: jax.Array,
-    log_y: jax.Array,
-    log_z: jax.Array,
-    log_vx: jax.Array,
-    log_vy: jax.Array,
-    log_yaw: jax.Array,
-    log_l: jax.Array,
-    log_w: jax.Array,
-    log_v: jax.Array,
-    is_sdc: jax.Array,
-    obj_types: jax.Array,
-    rg_x: jax.Array,
-    rg_y: jax.Array,
-    rg_z: jax.Array,
-    rg_dx: jax.Array,
-    rg_dy: jax.Array,
-    rg_ids: jax.Array,
-    rg_types: jax.Array,
-    rg_valid: jax.Array,
-    sp_x: jax.Array,
-    sp_y: jax.Array,
-    sp_arc: jax.Array,
-    sp_ids: jax.Array,
-    sp_valid: jax.Array,
-    sp_on_route: jax.Array,
-    tl_state: jax.Array,
-    tl_lane_ids: jax.Array,
-    tl_valid: jax.Array | None = None,
-    *,
+    *args: jax.Array | None,
     action_mode: int,
     init_steps: int,
     num_steps: int,
@@ -310,48 +292,18 @@ def expert_episode_cpu(
 ) -> tuple[jax.Array, jax.Array]:
     """Single-call fused CPU XLA FFI expert/constant rollout + all 14 metrics."""
     is_available()
+    log_x = args[0]
+    tl_state = args[25]
+    tl_valid = args[27] if len(args) > 27 and args[27] is not None else jnp.ones_like(tl_state, dtype=jnp.bool_)
+    full_args = (*args[:27], tl_valid)
     b_dim = int(log_x.shape[0])
     out_specs = (
         jax.ShapeDtypeStruct((14, b_dim, int(num_steps)), jnp.float32),
         jax.ShapeDtypeStruct((b_dim,), jnp.int32),
     )
-    call = ffi.ffi_call(
-        "vmax_expert_episode_cpu",
-        out_specs,
-        has_side_effect=False,
-        vmap_method="sequential",
-    )
-    if tl_valid is None:
-        tl_valid = jnp.ones_like(tl_state, dtype=jnp.bool_)
+    call = ffi.ffi_call("vmax_expert_episode_cpu", out_specs, has_side_effect=False, vmap_method="sequential")
     return call(
-        _as_dtype(log_x, jnp.float32),
-        _as_dtype(log_y, jnp.float32),
-        _as_dtype(log_z, jnp.float32),
-        _as_dtype(log_vx, jnp.float32),
-        _as_dtype(log_vy, jnp.float32),
-        _as_dtype(log_yaw, jnp.float32),
-        _as_dtype(log_l, jnp.float32),
-        _as_dtype(log_w, jnp.float32),
-        _as_dtype(log_v, jnp.bool_),
-        _as_dtype(is_sdc, jnp.bool_),
-        _as_dtype(obj_types, jnp.int32),
-        _as_dtype(rg_x, jnp.float32),
-        _as_dtype(rg_y, jnp.float32),
-        _as_dtype(rg_z, jnp.float32),
-        _as_dtype(rg_dx, jnp.float32),
-        _as_dtype(rg_dy, jnp.float32),
-        _as_dtype(rg_ids, jnp.int32),
-        _as_dtype(rg_types, jnp.int32),
-        _as_dtype(rg_valid, jnp.bool_),
-        _as_dtype(sp_x, jnp.float32),
-        _as_dtype(sp_y, jnp.float32),
-        _as_dtype(sp_arc, jnp.float32),
-        _as_dtype(sp_ids, jnp.int32),
-        _as_dtype(sp_valid, jnp.bool_),
-        _as_dtype(sp_on_route, jnp.bool_),
-        _as_dtype(tl_state, jnp.int32),
-        _as_dtype(tl_lane_ids, jnp.int32),
-        _as_dtype(tl_valid, jnp.bool_),
+        *(_as_dtype(a, dt_i) for a, dt_i in zip(full_args, _EXPERT_CPU_DTYPES, strict=True)),
         action_mode=np.int32(action_mode),
         init_steps=np.int32(init_steps),
         num_steps=np.int32(num_steps),

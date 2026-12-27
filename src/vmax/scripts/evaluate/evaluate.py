@@ -299,6 +299,17 @@ def _select_keep_positions(
     return {k: v[sel] for k, v in ep_metrics.items()}, steps_done[sel], len(keep_positions)
 
 
+def _load_failed_scenarios(run_path: str) -> list:
+    csv_path = os.path.join(os.path.dirname(run_path), "evaluation_episodes.csv")
+    if not os.path.exists(csv_path):
+        raise ValueError(f"No evaluation CSV file found at {csv_path}")
+
+    import pandas as pd
+
+    df = pd.read_csv(csv_path)
+    return df[df["accuracy"] == 0]["scenario_index"].tolist()
+
+
 def run_evaluation(
     env,
     data_generator,
@@ -338,20 +349,10 @@ def run_evaluation(
         dict: Dictionary containing aggregated evaluation metrics.
     """
     if plot_failures and run_path:
-        # Read CSV file to get failed scenarios
-        csv_path = os.path.join(os.path.dirname(run_path), "evaluation_episodes.csv")
-        if not os.path.exists(csv_path):
-            raise ValueError(f"No evaluation CSV file found at {csv_path}")
-
-        import pandas as pd
-
-        df = pd.read_csv(csv_path)
-        failed_scenarios = df[df["accuracy"] == 0]["scenario_index"].tolist()
-
+        failed_scenarios = _load_failed_scenarios(run_path)
         if not failed_scenarios:
             print("No failed scenarios found in previous evaluation")
             return {}
-
         print(f"Found {len(failed_scenarios)} failed scenarios, rendering...")
         scenario_indexes = failed_scenarios
 
@@ -369,6 +370,18 @@ def run_evaluation(
     evaluated_scenarios = 0
     scenario_index_set = {int(i) for i in scenario_indexes} if scenario_indexes is not None else None
     pending_batch: tuple[dict, jax.Array, int] | None = None
+
+    def _flush_pending(pending_item):
+        prev_ep_metrics, prev_steps_done, prev_valid = pending_item
+        updated = utils.append_episode_metrics(
+            prev_steps_done,
+            eval_metrics,
+            prev_ep_metrics,
+            termination_keys,
+            prev_valid,
+        )
+        progress_bar.update(prev_valid)
+        return updated
 
     with _mode.compute_dtype(compute_dtype):
         for raw_item in data_generator:
@@ -406,29 +419,13 @@ def run_evaluation(
                     valid_count,
                 )
                 if pending_batch is not None:
-                    prev_ep_metrics, prev_steps_done, prev_valid = pending_batch
-                    eval_metrics = utils.append_episode_metrics(
-                        prev_steps_done,
-                        eval_metrics,
-                        prev_ep_metrics,
-                        termination_keys,
-                        prev_valid,
-                    )
-                    progress_bar.update(prev_valid)
+                    eval_metrics = _flush_pending(pending_batch)
                 pending_batch = (next_ep_metrics, next_steps_done, kept_count)
                 evaluated_scenarios += kept_count
                 stream_index += valid_count
 
     if pending_batch is not None:
-        prev_ep_metrics, prev_steps_done, prev_valid = pending_batch
-        eval_metrics = utils.append_episode_metrics(
-            prev_steps_done,
-            eval_metrics,
-            prev_ep_metrics,
-            termination_keys,
-            prev_valid,
-        )
-        progress_bar.update(prev_valid)
+        eval_metrics = _flush_pending(pending_batch)
 
     progress_bar.close()
 

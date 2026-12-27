@@ -111,15 +111,6 @@ __device__ __forceinline__ int32_t safe_floor_clamp_grid(float q, float o) {
   return static_cast<int32_t>(f);
 }
 
-__device__ __forceinline__ bool non_sdc_valid_at(
-    const uint8_t* __restrict__ log_v, int64_t obj_base, int32_t t0, int32_t t, int32_t allow_injection) {
-  if (allow_injection || t <= t0) return log_v[obj_base + t] != 0;
-  for (int32_t tau = t0; tau <= t; ++tau) {
-    if (!log_v[obj_base + tau]) return false;
-  }
-  return true;
-}
-
 __device__ __forceinline__ float box_cell_min_sq_2d(
     float qx_min, float qx_max, float qy_min, float qy_max,
     float ox, float oy, int32_t gx, int32_t gy) {
@@ -1058,13 +1049,9 @@ __device__ __forceinline__ void block128_eval_step_metrics(
     s_ego[6] = el; s_ego[7] = ew; s_ego[8] = ca; s_ego[9] = sa;
     s_ego[10] = espd; s_ego[11] = esv;
 
-    const float hl = el * 0.5f, hw = ew * 0.5f;
-    const float lc = hl * ca, ls = hl * sa, wc = hw * ca, ws = hw * sa;
-    s_cx[0] = (lc + ws) + ex; s_cy[0] = (ls - wc) + ey;
-    s_cx[1] = (lc - ws) + ex; s_cy[1] = (ls + wc) + ey;
-    s_cx[2] = (-lc - ws) + ex; s_cy[2] = (-ls + wc) + ey;
-    s_cx[3] = (-lc + ws) + ex; s_cy[3] = (-ls - wc) + ey;
+    eval_ego_corners_4(ex, ey, el, ew, ca, sa, s_cx, s_cy);
 
+    const float hl = 0.5f * el;
     s_fcur[0] = ex + hl * ca;
     s_fcur[1] = ey + hl * sa;
     if (!use_cached_rl_prev) {
@@ -1096,25 +1083,8 @@ __device__ __forceinline__ void block128_eval_step_metrics(
         lane, s_ego[2], s_cx, s_cy, ox, oy, g_xyzi_b,
         cell_offs_b + 0 * kCellOffStride, occ_bits_b + 0 * 32, s_ed_idx);
     if (lane == 0) {
-      const int64_t base_p = static_cast<int64_t>(b) * P;
-      bool any_off = false;
-      #pragma unroll
-      for (int c = 0; c < 4; ++c) {
-        const int32_t ie = s_ed_idx[c];
-        const int32_t ip = (ie > 0) ? (ie - 1) : 0;
-        const float nx = rg_x[base_p + ie], ny = rg_y[base_p + ie];
-        const float nvx = rg_dx[base_p + ie], nvy = rg_dy[base_p + ie];
-        const float pvx = rg_dx[base_p + ip], pvy = rg_dy[base_p + ip];
-        const bool psame = (rg_ids[base_p + ie] == rg_ids[base_p + ip]);
-        const float tex = s_cx[c] - nx, tey = s_cy[c] - ny;
-        const float cp = tex * nvy - tey * nvx;
-        const float cp_prior = tex * pvy - tey * pvx;
-        const float chosen = (psame && (cp_prior < cp)) ? cp_prior : cp;
-        const float sgn = sign_f32(chosen);
-        const float dx = nx - s_cx[c], dy = ny - s_cy[c];
-        if (sqrtf(dx * dx + dy * dy) * sgn > 0.0f) any_off = true;
-      }
-      s_out->m[2] = any_off ? 1.0f : 0.0f;  // offroad
+      s_out->m[2] = eval_ed_offroad_4<false>(
+          s_cx, s_cy, s_ed_idx, static_cast<int64_t>(b) * P, rg_x, rg_y, rg_dx, rg_dy, rg_ids);
     }
     // run_red_light on sp_long_p (chunk-bbox pruned!)
     const int64_t prow = (static_cast<int64_t>(b) * M_paths + sp_long_p) * L_pts;
@@ -1142,177 +1112,33 @@ __device__ __forceinline__ void block128_eval_step_metrics(
     }
     cur_id = __shfl_sync(0xFFFFFFFFu, cur_id, 0);
     last_id = __shfl_sync(0xFFFFFFFFu, last_id, 0);
-    bool closed_hit = false;
-    const int64_t tl_base = static_cast<int64_t>(b) * N_tl;
-    for (int32_t k = lane; k < N_tl; k += 32) {
-      const int64_t toff = (tl_base + k) * T + t_cur;
-      const int32_t st = tl_state[toff];
-      const bool is_red = (st == 1) || (st == 4) || (st == 7);
-      if (is_red && tl_lane_ids[toff] == cur_id) closed_hit = true;
-    }
-    const uint32_t any_closed = __ballot_sync(0xFFFFFFFFu, closed_hit);
-    if (lane == 0) {
-      s_out->m[6] = ((last_id != cur_id) && (any_closed != 0u)) ? 1.0f : 0.0f;  // run_red_light
-    }
+    const float rl_val = warp_eval_redlight_tl(lane, b, t_cur, T, N_tl, cur_id, last_id, tl_state, tl_lane_ids);
+    if (lane == 0) s_out->m[6] = rl_val;
   } else if (wid == 2) {
-    // Warp 2: Exact upstream 4-corner overlap + at_fault_collision + grazing-exact TTC + comfort + prog_ratio_step
-    const float xa = s_ego[0], ya = s_ego[1];
-    const float vxa = s_ego[3], vya = s_ego[4];
-    const float eyaw = s_ego[5], el = s_ego[6], ew = s_ego[7];
-    const float ca = s_ego[8], sa = s_ego[9];
-    const float hla = 0.5f * fabsf(el), hwa = 0.5f * fabsf(ew);
-    const float ra_bound = hla + hwa;
-    const float rear_x = xa - (el * 0.4f) * ca;
-    const float rear_y = ya - (el * 0.4f) * sa;
-    const float bump_x = xa + (el * 0.5f) * ca;
-    const float bump_y = ya + (el * 0.5f) * sa;
-    const bool ego_stopped = (vxa * vxa + vya * vya) < 2.5e-3f;
-    const bool ego_nonzero = (hla > 0.0f) && (hwa > 0.0f);
-
-    uint32_t ov_hit = 0u;
+    uint32_t any_ov = 0u;
     int32_t af_cert = 0, af_lat = 0;
     float min_ttc = 5.0f;
-
-    for (int32_t j = lane; j < N; j += 32) {
-      const bool is_self = (j == sdc_idx);
-      const bool is_sdc_j = (is_sdc[b_obj + j] != 0);
-      if (is_self && is_sdc_j) continue;
-
-      const int64_t jbase = (b_obj + j) * T;
-      const int64_t joff = jbase + t_cur;
-      const uint8_t jv = (is_self && has_sdc)
-          ? (sdc_buf[sb + 5 * T + t_cur] != 0.0f ? 1u : 0u)
-          : (non_sdc_valid_at(log_v, jbase, t0, t_cur, allow_injection) ? 1u : 0u);
-      if (!jv) continue;
-
-      const float xb = (is_self && has_sdc) ? xa : log_x[joff];
-      const float yb = (is_self && has_sdc) ? ya : log_y[joff];
-      const float vxb = (is_self && has_sdc) ? vxa : log_vx[joff];
-      const float vyb = (is_self && has_sdc) ? vya : log_vy[joff];
-      const float yawb = (is_self && has_sdc) ? eyaw : log_yaw[joff];
-      const int64_t jdim = (b_obj + j) * T + t_dim;
-      const float lb = log_l[jdim], wb = log_w[jdim];
-      const float hlb = 0.5f * fabsf(lb), hwb = 0.5f * fabsf(wb);
-      const float cb = cosf(yawb), sb_ang = sinf(yawb);
-
-      bool hit_ov = false;
-      if (has_sdc && !is_self && ego_nonzero && hlb > 0.0f && hwb > 0.0f) {
-        const float r_sum = ra_bound + hlb + hwb + 1e-3f;
-        if (fabsf(xb - xa) <= r_sum && fabsf(yb - ya) <= r_sum) {
-          hit_ov = rel_center_overlap_1v1(xa, ya, hla, hwa, ca, sa, xb, yb, hlb, hwb, cb, sb_ang);
-          if (hit_ov && !is_sdc_j) ov_hit = 1u;
-        }
-      }
-
-      if (hit_ov && !is_self && j >= 1) {
-        const int32_t ot = obj_types[b_obj + j];
-        const bool is_vru = (ot == 2) || (ot == 3);
-        const bool j_stopped = (vxb * vxb + vyb * vyb) < 2.5e-3f;
-        if (is_vru || j_stopped) {
-          af_cert += 1;
-        } else if (!ego_stopped) {
-          const float rdx = xb - rear_x, rdy = yb - rear_y;
-          const float rel_ang = rel_angle_f32(rdx, rdy, ca, sa);
-          const bool is_rear = (rel_ang > kDeg150Rad);
-          const bool is_front = upstream_corner_overlap_1v1(bump_x, bump_y, 0.0f, ew, eyaw, xb, yb, lb, wb, yawb);
-          if (is_front) af_cert += 1;
-          else if (!is_rear) af_lat += 1;
-        }
-      }
-
-      if (!is_self && ego_nonzero && hlb > 0.0f && hwb > 0.0f) {
-        const float rdx = xb - rear_x, rdy = yb - rear_y;
-        const float rel_ang = rel_angle_f32(rdx, rdy, ca, sa);
-        if (rel_ang < kDeg30Rad) {
-          const float r_cc = fabsf(ca * cb + sa * sb_ang);
-          const float r_cs = fabsf(ca * sb_ang - sa * cb);
-          const float r1 = hla + hlb * r_cc + hwb * r_cs;
-          const float r2 = hwa + hlb * r_cs + hwb * r_cc;
-          const float r3 = hlb + hla * r_cc + hwa * r_cs;
-          const float r4 = hwb + hla * r_cs + hwa * r_cc;
-          const float dx0 = xb - xa, dy0 = yb - ya;
-          const float dvx = vxb - vxa, dvy = vyb - vya;
-          const float a1 = dx0 * ca + dy0 * sa, b1 = dvx * ca + dvy * sa;
-          const float a2 = -dx0 * sa + dy0 * ca, b2 = -dvx * sa + dvy * ca;
-          const float a3 = dx0 * cb + dy0 * sb_ang, b3 = dvx * cb + dvy * sb_ang;
-          const float a4 = -dx0 * sb_ang + dy0 * cb, b4 = -dvx * sb_ang + dvy * cb;
-          for (int k = 0; k < 50; ++k) {
-            const float tk = static_cast<float>(k) * kTimeDelta;
-            if (tk >= min_ttc) break;
-            const float p1 = fabsf(a1 + b1 * tk);
-            const float p2 = fabsf(a2 + b2 * tk);
-            const float p3 = fabsf(a3 + b3 * tk);
-            const float p4 = fabsf(a4 + b4 * tk);
-            if (p1 < r1 && p2 < r2 && p3 < r3 && p4 < r4) {
-              min_ttc = tk;
-              break;
-            }
-          }
-        }
-      }
-    }
-    const uint32_t any_ov = __ballot_sync(0xFFFFFFFFu, ov_hit != 0u);
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-      af_cert += __shfl_down_sync(0xFFFFFFFFu, af_cert, off);
-      af_lat += __shfl_down_sync(0xFFFFFFFFu, af_lat, off);
-      min_ttc = fminf(min_ttc, __shfl_down_sync(0xFFFFFFFFu, min_ttc, off));
-    }
+    warp_eval_kinematics<false>(
+        lane, b, N, T, sdc_idx, has_sdc, t_cur, t_dim, t0, allow_injection,
+        s_ego[0], s_ego[1], s_ego[3], s_ego[4], s_ego[5], s_ego[6], s_ego[7], s_ego[8], s_ego[9],
+        sdc_buf, sb, log_x, log_y, log_vx, log_vy, log_yaw, log_l, log_w, log_v,
+        is_sdc, obj_types, any_ov, af_cert, af_lat, min_ttc);
     if (lane == 0) {
-      s_out->m[1] = (any_ov != 0u) ? 1.0f : 0.0f;  // overlap
-      s_out->m[7] = min_ttc;                       // ttc
+      s_out->m[1] = (any_ov != 0u) ? 1.0f : 0.0f;
+      s_out->m[7] = min_ttc;
       s_af_cert = af_cert;
       s_af_lat = af_lat;
     }
 
-    // Comfort (10-step window from tiny sdc_buf!)
     const int32_t c_start = clamp_i32(t_cur - 9, 0, T - 10);
-    if (lane < 10) {
-      const int32_t kt = c_start + lane;
-      const float yk = sdc_buf[sb + 4 * T + kt];
-      const float vxk = sdc_buf[sb + 2 * T + kt];
-      const float vyk = sdc_buf[sb + 3 * T + kt];
-      const float ck = cosf(yk), sk = sinf(yk);
-      s_cmf_uy[lane] = yk;
-      s_cmf_tv[lane] = -sk * vxk + ck * vyk;
-      s_cmf_lv[lane] = ck * vxk + sk * vyk;
-    }
-    __syncwarp();
-    if (lane == 0) {
-      float adj = 0.0f, prev_y = s_cmf_uy[0];
-      for (int k = 1; k < 10; ++k) {
-        const float cur_y = s_cmf_uy[k];
-        adj += nearbyintf((cur_y - prev_y) / kTwoPi);
-        prev_y = cur_y;
-        s_cmf_uy[k] = cur_y - kTwoPi * adj;
-      }
-      const float d1_c2 = __uint_as_float(0x27278ddeu);
-      const float d2_p = __uint_as_float(0x41e49249u);
-      const float d2_m = __uint_as_float(0xc1649249u);
-      const float d2_c = __uint_as_float(0xc1e49249u);
-      float max_abs_lat_a = 0.0f, min_lon_a = INFINITY, max_lon_a = -INFINITY;
-      float max_abs_jerk = 0.0f, max_abs_yr = 0.0f, max_abs_ya = 0.0f;
-      for (int k = 0; k < 6; ++k) {
-        float la = -2.0f * s_cmf_tv[k] - s_cmf_tv[k + 1] + d1_c2 * s_cmf_tv[k + 2] + s_cmf_tv[k + 3] + 2.0f * s_cmf_tv[k + 4];
-        float lo = -2.0f * s_cmf_lv[k] - s_cmf_lv[k + 1] + d1_c2 * s_cmf_lv[k + 2] + s_cmf_lv[k + 3] + 2.0f * s_cmf_lv[k + 4];
-        float jk = d2_p * s_cmf_lv[k] + d2_m * s_cmf_lv[k + 1] + d2_c * s_cmf_lv[k + 2] + d2_m * s_cmf_lv[k + 3] + d2_p * s_cmf_lv[k + 4];
-        float yr = -2.0f * s_cmf_uy[k] - s_cmf_uy[k + 1] + d1_c2 * s_cmf_uy[k + 2] + s_cmf_uy[k + 3] + 2.0f * s_cmf_uy[k + 4];
-        float ya = d2_p * s_cmf_uy[k] + d2_m * s_cmf_uy[k + 1] + d2_c * s_cmf_uy[k + 2] + d2_m * s_cmf_uy[k + 3] + d2_p * s_cmf_uy[k + 4];
-        max_abs_lat_a = fmaxf_nan(max_abs_lat_a, fabsf(la));
-        min_lon_a = fminf_nan(min_lon_a, lo);
-        max_lon_a = fmaxf_nan(max_lon_a, lo);
-        max_abs_jerk = fmaxf_nan(max_abs_jerk, fabsf(jk));
-        max_abs_yr = fmaxf_nan(max_abs_yr, fabsf(yr));
-        max_abs_ya = fmaxf_nan(max_abs_ya, fabsf(ya));
-      }
-      const bool comf_ok = (max_abs_lat_a <= 2.0f) && (min_lon_a >= -4.05f) && (max_lon_a <= 2.40f) &&
-                           (max_abs_jerk <= 8.3f) && (max_abs_ya <= 2.2f) && (max_abs_yr <= 0.95f);
-      s_out->m[9] = comf_ok ? 1.0f : 0.0f;  // comfort
-    }
+    warp_eval_comfort_window<true>(
+        lane, c_start, T, sb, sdc_buf, sdc_buf, sdc_buf, nullptr,
+        s_cmf_uy, s_cmf_tv, s_cmf_lv, 0, s_out->m + 9, nullptr, nullptr);
 
     // Single-step O(M) projection for progress_ratio_nuplan!
     const bool sv_cur = (sdc_buf[sb + 5 * T + t_cur] != 0.0f);
     if (sv_cur) {
+      const float xa = s_ego[0], ya = s_ego[1];
       const int32_t M_exp = T - 10;
       const int64_t off10 = off_sdc_log + 10;
       float bd = INFINITY;
@@ -1391,56 +1217,11 @@ __device__ __forceinline__ void block128_eval_step_metrics(
   sync_group<BAR_ID>();
 
   if (tid == 0) {
-    const int64_t base_p = static_cast<int64_t>(b) * P;
-    const float espd = s_ego[10];
-    const int32_t lane_idx = s_lc_idx[0];
-
-    // speed_limit (exact XLA constant-reciprocal FP32 thresholds)
-    const int32_t ltype = rg_types[base_p + lane_idx];
-    const float sl_rg = (ltype == 1) ? static_cast<float>(70.0 / 2.237) : static_cast<float>(45.0 / 2.237);
-    const float lims[4] = {
-        static_cast<float>(25.0 / 2.237), static_cast<float>(35.0 / 2.237),
-        static_cast<float>(45.0 / 2.237), static_cast<float>(70.0 / 2.237),
-    };
-    int32_t sl_i = 0;
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-      if (!(lims[k] >= max_exp_spd)) sl_i += 1;
-    }
-    if (sl_i > 3) sl_i = 3;
-    const float sl_eff = (ltype == 1) ? fmaxf(sl_rg, lims[sl_i]) : fminf(sl_rg, lims[sl_i]);
-    const float over = espd - sl_eff;
-    s_out->m[10] = (over > 0.0f) ? over : 0.0f;  // speed_limit
-
-    // on_multiple_lanes + at_fault_collision
-    const float lcx = rg_x[base_p + lane_idx], lcy = rg_y[base_p + lane_idx];
-    const float ltx = rg_dx[base_p + lane_idx], lty = rg_dy[base_p + lane_idx];
-    float max_lat_ml = 0.0f;
-    #pragma unroll
-    for (int c = 0; c < 4; ++c) {
-      max_lat_ml = fmaxf_nan(max_lat_ml, fabsf((s_cx[c] - lcx) * (-lty) + (s_cy[c] - lcy) * ltx));
-    }
-    const bool ego_on_ml = (max_lat_ml > kLaneThresh);
-    s_out->m[11] = ego_on_ml ? __fmul_rn(espd, kTimeDelta) : 0.0f;  // on_multiple_lanes
-    s_out->m[8] = static_cast<float>(s_af_cert + (ego_on_ml ? s_af_lat : 0));  // at_fault_collision
-
-    // driving_direction_compliance
-    float max_lat_al = 0.0f, max_lat_mi = 0.0f;
-    #pragma unroll
-    for (int c = 0; c < 4; ++c) {
-      const int32_t ia = s_lc_idx[1 + c];
-      const int32_t im = s_lc_idx[5 + c];
-      max_lat_al = fmaxf_nan(
-          max_lat_al,
-          fabsf((s_cx[c] - rg_x[base_p + ia]) * (-rg_dy[base_p + ia]) +
-                (s_cy[c] - rg_y[base_p + ia]) * rg_dx[base_p + ia]));
-      max_lat_mi = fmaxf_nan(
-          max_lat_mi,
-          fabsf((s_cx[c] - rg_x[base_p + im]) * (-rg_dy[base_p + im]) +
-                (s_cy[c] - rg_y[base_p + im]) * rg_dx[base_p + im]));
-    }
-    const bool ego_ww = (max_lat_al > kLaneThresh) && (max_lat_mi <= kLaneThresh);
-    s_out->m[12] = ego_ww ? __fmul_rn(kTimeDelta, espd) : 0.0f;  // driving_direction_compliance
+    eval_lane_metrics_scalar(
+        static_cast<int64_t>(b) * P, s_lc_idx[0], s_lc_idx + 1, s_lc_idx + 5,
+        s_ego[10], max_exp_spd, s_af_cert, s_af_lat, s_cx, s_cy,
+        rg_x, rg_y, rg_dx, rg_dy, rg_types,
+        s_out->m[10], s_out->m[11], s_out->m[8], s_out->m[12]);
   }
 }
 
@@ -2576,7 +2357,23 @@ __device__ __noinline__ void block128_extract_vec_obs(
 // 7. AI Episode Init Kernel: initializes tiny sdc_buf + init_obs + prog_max + rl_id
 // ============================================================================
 
-__global__ __launch_bounds__(128, 4) void vmax_ai_init_kernel(
+__device__ __forceinline__ void block128_extract_state_window(
+    int32_t tid,
+    int32_t b, int32_t t_cur, int32_t t0,
+    int32_t N, int32_t T, int32_t H_win,
+    int32_t sdc_idx, int32_t has_sdc,
+    const float* __restrict__ sdc_buf,
+    const float* __restrict__ log_x, const float* __restrict__ log_y,
+    const float* __restrict__ log_vx, const float* __restrict__ log_vy,
+    const float* __restrict__ log_yaw, const float* __restrict__ log_l,
+    const float* __restrict__ log_w, const uint8_t* __restrict__ log_v,
+    float* __restrict__ out_win_vals_b,
+    uint8_t* __restrict__ out_win_valid_b,
+    int32_t* __restrict__ out_win_start_b,
+    int32_t allow_injection = 1);
+
+template <bool IS_EXT>
+__global__ __launch_bounds__(128, 2) void vmax_session_init_kernel(
     const float* __restrict__ log_x, const float* __restrict__ log_y,
     const float* __restrict__ log_vx, const float* __restrict__ log_vy, const float* __restrict__ log_yaw,
     const float* __restrict__ log_l, const float* __restrict__ log_w, const uint8_t* __restrict__ log_v,
@@ -2598,10 +2395,13 @@ __global__ __launch_bounds__(128, 4) void vmax_ai_init_kernel(
     const float* __restrict__ sp_chunk_bbox,
     float* __restrict__ out_sdc_buf,     // [B, 6, T]
     float* __restrict__ out_obs,         // [B, obs_dim]
+    float* __restrict__ out_win_vals,
+    uint8_t* __restrict__ out_win_valid,
+    int32_t* __restrict__ out_win_start,
     float* __restrict__ out_prog_max,    // [B]
     int32_t* __restrict__ out_prev_rl,   // [B]
     int32_t B, int32_t N, int32_t T, int32_t P, int32_t M_paths, int32_t L_pts, int32_t C_ch, int32_t N_tl,
-    int32_t init_steps, ObsConfig cfg) {
+    int32_t init_steps, int32_t obs_mode, int32_t win_steps, ObsConfig cfg) {
   const int32_t b = blockIdx.x;
   if (b >= B) return;
   const int32_t tid = threadIdx.x;
@@ -2676,37 +2476,70 @@ __global__ __launch_bounds__(128, 4) void vmax_ai_init_kernel(
   }
   __syncthreads();
 
-  block128_extract_vec_obs<0>(
-      tid, b, t0, t0, N, T, P, M_paths, L_pts, C_ch, N_tl,
-      out_sdc_buf, log_x, log_y, log_vx, log_vy, log_yaw, log_l, log_w, log_v, obj_types,
-      rg_x, rg_y, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
-      sp_x, sp_y, sp_valid, sp_on_route,
-      tl_x, tl_y, tl_state, tl_ids, tl_valid,
-      reinterpret_cast<const float4*>(g_xyzi) + static_cast<int64_t>(b) * P,
-      cell_offs + static_cast<int64_t>(b) * 3 * kCellOffStride,
-      occ_bits + (static_cast<int64_t>(b) * 3 + 2) * 32,
-      reinterpret_cast<const float4*>(sp_chunk_bbox) + (static_cast<int64_t>(b) * 2 + 1) * M_paths * C_ch,
-      grid_origin[b * 2 + 0], grid_origin[b * 2 + 1],
-      sdc_idx, has_sdc, cfg, out_obs + static_cast<int64_t>(b) * cfg.obs_dim);
+  if (!IS_EXT || obs_mode == 1) {
+    if constexpr (IS_EXT) {
+      if (tid == 0) {
+        out_win_vals[b] = 0.0f;
+        out_win_valid[b] = 0u;
+        out_win_start[b] = 0;
+      }
+    }
+    block128_extract_vec_obs<0>(
+        tid, b, t0, t0, N, T, P, M_paths, L_pts, C_ch, N_tl,
+        out_sdc_buf, log_x, log_y, log_vx, log_vy, log_yaw, log_l, log_w, log_v, obj_types,
+        rg_x, rg_y, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
+        sp_x, sp_y, sp_valid, sp_on_route,
+        tl_x, tl_y, tl_state, tl_ids, tl_valid,
+        reinterpret_cast<const float4*>(g_xyzi) + static_cast<int64_t>(b) * P,
+        cell_offs + static_cast<int64_t>(b) * 3 * kCellOffStride,
+        occ_bits + (static_cast<int64_t>(b) * 3 + 2) * 32,
+        reinterpret_cast<const float4*>(sp_chunk_bbox) + (static_cast<int64_t>(b) * 2 + 1) * M_paths * C_ch,
+        grid_origin[b * 2 + 0], grid_origin[b * 2 + 1],
+        sdc_idx, has_sdc, cfg, out_obs + static_cast<int64_t>(b) * cfg.obs_dim);
+  } else if constexpr (IS_EXT) {
+    if (obs_mode == 2) {
+      if (tid == 0) out_obs[b] = 0.0f;
+      block128_extract_state_window(
+          tid, b, t0, t0, N, T, win_steps, sdc_idx, has_sdc,
+          out_sdc_buf, log_x, log_y, log_vx, log_vy, log_yaw, log_l, log_w, log_v,
+          out_win_vals + static_cast<int64_t>(b) * 7 * N * win_steps,
+          out_win_valid + static_cast<int64_t>(b) * N * win_steps,
+          out_win_start + b);
+    } else if (tid == 0) {
+      out_obs[b] = 0.0f;
+      out_win_vals[b] = 0.0f;
+      out_win_valid[b] = 0u;
+      out_win_start[b] = 0;
+    }
+  }
 }
 
 // ============================================================================
-// 8. Fused Single-Step AI Kernel (256 threads, in-place donated state!):
-//    Early-exits done scenarios -> bicycle step -> CONCURRENT all-14 exact 2D
-//    grid metrics (Warps 0..3, bar.sync 1) + next-step VecObs (Warps 4..7,
-//    bar.sync 2) -> ep_metrics write + termination/done/steps!
+// 8. Fused Single-Step Session Kernel (256 threads, in-place donated state!)
 // ============================================================================
 
-__global__ __launch_bounds__(256, 2) void vmax_ai_step_kernel(
+template <bool IS_EXT>
+__global__ __launch_bounds__(256, 2) void vmax_session_step_kernel(
     float* __restrict__ sdc_buf,        // [B, 6, T] (in-place)
-    float* __restrict__ obs_buf,        // [B, obs_dim] (in-place)
-    uint8_t* __restrict__ done_buf,     // [B] (in-place)
-    int32_t* __restrict__ steps_buf,    // [B] (in-place)
+    const float* in_obs_buf,
+    const float* in_win_vals_buf,
+    const uint8_t* in_win_valid_buf,
+    const int32_t* in_win_start_buf,
+    const uint8_t* in_done_buf,
+    const int32_t* in_steps_buf,
+    float* obs_buf,
+    float* win_vals_buf,
+    uint8_t* win_valid_buf,
+    int32_t* win_start_buf,
+    uint8_t* done_buf,
+    int32_t* steps_buf,
+    int32_t* out_timestep_buf,
     float* __restrict__ prog_max_buf,   // [B] (in-place)
     int32_t* __restrict__ prev_rl_buf,  // [B] (in-place)
     float* __restrict__ ep_metrics,     // [14, B, num_steps] (in-place)
-    const float* __restrict__ actions,  // [B, 2]
-    const int32_t* __restrict__ step_s_ptr,  // scalar [1]
+    const float* __restrict__ actions,  // [B, 2 or 5]
+    const int32_t* __restrict__ step_s_ptr,  // scalar [1] or nullptr
+    int32_t step_s_val,
     const float* __restrict__ log_x, const float* __restrict__ log_y, const float* __restrict__ log_z,
     const float* __restrict__ log_vx, const float* __restrict__ log_vy, const float* __restrict__ log_yaw,
     const float* __restrict__ log_l, const float* __restrict__ log_w, const uint8_t* __restrict__ log_v,
@@ -2729,15 +2562,55 @@ __global__ __launch_bounds__(256, 2) void vmax_ai_step_kernel(
     const float* __restrict__ sp_start_d, const float* __restrict__ sp_end_d,
     const int32_t* __restrict__ sp_last_valid, const float* __restrict__ sp_chunk_bbox,
     int32_t B, int32_t N, int32_t T, int32_t P, int32_t M_paths, int32_t L_pts, int32_t C_ch, int32_t N_tl,
-    int32_t init_steps, int32_t num_steps, float dt, float max_accel, float max_steering,
+    int32_t init_steps, int32_t num_steps, int32_t dynamics_mode, int32_t obs_mode, int32_t win_steps,
+    float dt, float max_accel, float max_steering,
     int32_t normalize_actions, int32_t allow_injection, int32_t term_mask, ObsConfig cfg) {
   const int32_t b = blockIdx.x;
   if (b >= B) return;
-  if (done_buf[b]) return;  // Instant zero-work exit for already-terminated scenarios!
-
   const int32_t tid = threadIdx.x;
-  const int32_t s = step_s_ptr[0];
-  if (s < 0 || s >= num_steps) return;
+  const uint8_t was_done = in_done_buf[b];
+  const int32_t s = (step_s_ptr != nullptr) ? step_s_ptr[0] : step_s_val;
+  if constexpr (!IS_EXT) {
+    if (was_done || s < 0 || s >= num_steps) return;
+  } else if (was_done || s < 0 || s >= num_steps) {
+    if (tid == 0) {
+      const int32_t prev_st = in_steps_buf[b];
+      if (done_buf != in_done_buf) done_buf[b] = was_done;
+      if (steps_buf != in_steps_buf) steps_buf[b] = prev_st;
+      if (out_timestep_buf != nullptr) out_timestep_buf[b] = (init_steps - 1) + prev_st;
+    }
+    if (obs_mode == 1) {
+      if (obs_buf != in_obs_buf) {
+        const int64_t off = static_cast<int64_t>(b) * cfg.obs_dim;
+        for (int32_t i = tid; i < cfg.obs_dim; i += 256) obs_buf[off + i] = in_obs_buf[off + i];
+      }
+      if (tid == 0) {
+        if (win_vals_buf != in_win_vals_buf) win_vals_buf[b] = in_win_vals_buf[b];
+        if (win_valid_buf != in_win_valid_buf) win_valid_buf[b] = in_win_valid_buf[b];
+        if (win_start_buf != in_win_start_buf) win_start_buf[b] = in_win_start_buf[b];
+      }
+    } else if (obs_mode == 2) {
+      if (tid == 0 && obs_buf != in_obs_buf) obs_buf[b] = in_obs_buf[b];
+      if (win_vals_buf != in_win_vals_buf) {
+        const int64_t n_v = static_cast<int64_t>(7) * N * win_steps;
+        const int64_t off_v = static_cast<int64_t>(b) * n_v;
+        for (int64_t i = tid; i < n_v; i += 256) win_vals_buf[off_v + i] = in_win_vals_buf[off_v + i];
+      }
+      if (win_valid_buf != in_win_valid_buf) {
+        const int64_t n_m = static_cast<int64_t>(N) * win_steps;
+        const int64_t off_m = static_cast<int64_t>(b) * n_m;
+        for (int64_t i = tid; i < n_m; i += 256) win_valid_buf[off_m + i] = in_win_valid_buf[off_m + i];
+      }
+      if (tid == 0 && win_start_buf != in_win_start_buf) win_start_buf[b] = in_win_start_buf[b];
+    } else if (tid == 0) {
+      if (obs_buf != in_obs_buf) obs_buf[b] = in_obs_buf[b];
+      if (win_vals_buf != in_win_vals_buf) win_vals_buf[b] = in_win_vals_buf[b];
+      if (win_valid_buf != in_win_valid_buf) win_valid_buf[b] = in_win_valid_buf[b];
+      if (win_start_buf != in_win_start_buf) win_start_buf[b] = in_win_start_buf[b];
+    }
+    return;
+  }
+
   const int32_t t0 = init_steps - 1;
   const int32_t t_prev = t0 + s;
   const int32_t t_next = t_prev + 1;
@@ -2746,7 +2619,7 @@ __global__ __launch_bounds__(256, 2) void vmax_ai_step_kernel(
   const int32_t sp_long_p = sdc_info[b * 4 + 2];
   const uint32_t lc_global_qm = static_cast<uint32_t>(sdc_info[b * 4 + 3]);
 
-  // Step 1: Advance SDC by 1 bicycle step
+  // Step 1: Advance SDC by 1 dynamics step
   if (tid == 0) {
     const int64_t sb = static_cast<int64_t>(b) * 6 * T;
     const int64_t off_log = (static_cast<int64_t>(b) * N + sdc_idx) * T;
@@ -2759,7 +2632,7 @@ __global__ __launch_bounds__(256, 2) void vmax_ai_step_kernel(
       nvy = log_vy[off_log + t_next];
       nyaw = log_yaw[off_log + t_next];
       nv = log_v[off_log + t_next] ? 1u : 0u;
-    } else {
+    } else if (!IS_EXT || dynamics_mode == 0) {
       bicycle_forward_step(
           sdc_buf[sb + 0 * T + t_prev], sdc_buf[sb + 1 * T + t_prev],
           sdc_buf[sb + 2 * T + t_prev], sdc_buf[sb + 3 * T + t_prev],
@@ -2769,6 +2642,15 @@ __global__ __launch_bounds__(256, 2) void vmax_ai_step_kernel(
           actions[b * 2 + 0], actions[b * 2 + 1],
           dt, max_accel, max_steering, normalize_actions, allow_injection,
           nx, ny, nvx, nvy, nyaw, nv);
+    } else {
+      const uint8_t cur_v = (sdc_buf[sb + 5 * T + t_prev] != 0.0f) ? 1u : 0u;
+      const uint8_t log_v_next = log_v[off_log + t_next] ? 1u : 0u;
+      nx = actions[b * 5 + 0];
+      ny = actions[b * 5 + 1];
+      nyaw = actions[b * 5 + 2];
+      nvx = actions[b * 5 + 3];
+      nvy = actions[b * 5 + 4];
+      nv = cur_v ? 1u : (allow_injection ? log_v_next : 0u);
     }
     sdc_buf[sb + 0 * T + t_next] = nx;
     sdc_buf[sb + 1 * T + t_next] = ny;
@@ -2776,10 +2658,24 @@ __global__ __launch_bounds__(256, 2) void vmax_ai_step_kernel(
     sdc_buf[sb + 3 * T + t_next] = nvy;
     sdc_buf[sb + 4 * T + t_next] = nyaw;
     sdc_buf[sb + 5 * T + t_next] = nv ? 1.0f : 0.0f;
+    if constexpr (IS_EXT) {
+      if (obs_mode == 0) {
+        obs_buf[b] = 0.0f;
+        win_vals_buf[b] = 0.0f;
+        win_valid_buf[b] = 0u;
+        win_start_buf[b] = 0;
+      } else if (obs_mode == 1) {
+        win_vals_buf[b] = 0.0f;
+        win_valid_buf[b] = 0u;
+        win_start_buf[b] = 0;
+      } else {
+        obs_buf[b] = 0.0f;
+      }
+    }
   }
   __syncthreads();
 
-  // Step 2 (CONCURRENT!): Warps 0..3 evaluate all 14 metrics while Warps 4..7 extract next VecObs!
+  // Step 2 (CONCURRENT!): Warps 0..3 evaluate all 14 metrics while Warps 4..7 extract next obs!
   __shared__ StepMetricsOut s_out;
   if (tid < 128) {
     block128_eval_step_metrics<1>(
@@ -2801,7 +2697,7 @@ __global__ __launch_bounds__(256, 2) void vmax_ai_step_kernel(
         sp_last_valid + static_cast<int64_t>(b) * M_paths,
         reinterpret_cast<const float4*>(sp_chunk_bbox) + static_cast<int64_t>(b) * 2 * M_paths * C_ch,
         true, prev_rl_buf[b], &s_out, allow_injection);
-  } else if (s + 1 < num_steps) {
+  } else if ((!IS_EXT && (s + 1 < num_steps)) || (IS_EXT && obs_mode == 1)) {
     block128_extract_vec_obs<2>(
         tid - 128, b, t_next, t0, N, T, P, M_paths, L_pts, C_ch, N_tl,
         sdc_buf, log_x, log_y, log_vx, log_vy, log_yaw, log_l, log_w, log_v, obj_types,
@@ -2814,6 +2710,15 @@ __global__ __launch_bounds__(256, 2) void vmax_ai_step_kernel(
         reinterpret_cast<const float4*>(sp_chunk_bbox) + (static_cast<int64_t>(b) * 2 + 1) * M_paths * C_ch,
         grid_origin[b * 2 + 0], grid_origin[b * 2 + 1],
         sdc_idx, has_sdc, cfg, obs_buf + static_cast<int64_t>(b) * cfg.obs_dim, allow_injection);
+  } else if constexpr (IS_EXT) {
+    if (obs_mode == 2) {
+      block128_extract_state_window(
+          tid - 128, b, t_next, t0, N, T, win_steps, sdc_idx, has_sdc,
+          sdc_buf, log_x, log_y, log_vx, log_vy, log_yaw, log_l, log_w, log_v,
+          win_vals_buf + static_cast<int64_t>(b) * 7 * N * win_steps,
+          win_valid_buf + static_cast<int64_t>(b) * N * win_steps,
+          win_start_buf + b, allow_injection);
+    }
   }
   __syncthreads();
 
@@ -2833,6 +2738,9 @@ __global__ __launch_bounds__(256, 2) void vmax_ai_step_kernel(
       const bool nd = (tsum > 0.0f) || (s >= num_steps - 1);
       done_buf[b] = nd ? 1u : 0u;
       steps_buf[b] = s + 1;
+      if constexpr (IS_EXT) {
+        if (out_timestep_buf != nullptr) out_timestep_buf[b] = t0 + (s + 1);
+      }
     }
     __syncwarp();
     if (tid < 14) {
@@ -2867,6 +2775,77 @@ template <typename BufT>
 inline bool r15_dims_5d(const BufT& buf, int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_t d4) {
   auto d = buf.dimensions();
   return d.size() == 5 && d[0] == d0 && d[1] == d1 && d[2] == d2 && d[3] == d3 && d[4] == d4;
+}
+
+template <typename BufT>
+inline bool r15_dims_4d(const BufT& buf, int64_t d0, int64_t d1, int64_t d2, int64_t d3) {
+  auto d = buf.dimensions();
+  return d.size() == 4 && d[0] == d0 && d[1] == d1 && d[2] == d2 && d[3] == d3;
+}
+
+inline cudaError_t r15_ensure_alias(const void* src, void* dst, size_t nbytes, cudaStream_t stream) {
+  return (src != dst) ? cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyDeviceToDevice, stream) : cudaSuccess;
+}
+
+inline bool r15_check_static_init_bufs(
+    int32_t B, int32_t N, int32_t T, int32_t P, int32_t M_paths, int32_t L_pts, int32_t C_ch, int32_t N_tl,
+    ffi::Buffer<ffi::F32> log_y, ffi::Buffer<ffi::F32> log_vx, ffi::Buffer<ffi::F32> log_vy,
+    ffi::Buffer<ffi::F32> log_yaw, ffi::Buffer<ffi::F32> log_l, ffi::Buffer<ffi::F32> log_w,
+    ffi::Buffer<ffi::PRED> log_v, ffi::Buffer<ffi::S32> obj_types,
+    ffi::Buffer<ffi::F32> rg_y, ffi::Buffer<ffi::F32> rg_dx, ffi::Buffer<ffi::F32> rg_dy,
+    ffi::Buffer<ffi::S32> rg_ids, ffi::Buffer<ffi::S32> rg_types, ffi::Buffer<ffi::PRED> rg_valid,
+    ffi::Buffer<ffi::F32> sp_y, ffi::Buffer<ffi::S32> sp_ids,
+    ffi::Buffer<ffi::PRED> sp_valid, ffi::Buffer<ffi::PRED> sp_on_route,
+    ffi::Buffer<ffi::F32> tl_x, ffi::Buffer<ffi::F32> tl_y,
+    ffi::Buffer<ffi::S32> tl_ids, ffi::Buffer<ffi::PRED> tl_valid,
+    ffi::Buffer<ffi::F32> g_xyzi, ffi::Buffer<ffi::S32> cell_offs,
+    ffi::Buffer<ffi::U32> occ_bits, ffi::Buffer<ffi::F32> grid_origin,
+    ffi::Buffer<ffi::S32> sdc_info, ffi::Buffer<ffi::F32> exp_cum,
+    ffi::Buffer<ffi::S32> sp_last_valid, ffi::Buffer<ffi::F32> sp_chunk_bbox) {
+  return r15_dims_3d(log_y, B, N, T) && r15_dims_3d(log_vx, B, N, T) && r15_dims_3d(log_vy, B, N, T) &&
+         r15_dims_3d(log_yaw, B, N, T) && r15_dims_3d(log_l, B, N, T) && r15_dims_3d(log_w, B, N, T) &&
+         r15_dims_3d(log_v, B, N, T) && r15_dims_2d(obj_types, B, N) &&
+         r15_dims_2d(rg_y, B, P) && r15_dims_2d(rg_dx, B, P) && r15_dims_2d(rg_dy, B, P) &&
+         r15_dims_2d(rg_ids, B, P) && r15_dims_2d(rg_types, B, P) && r15_dims_2d(rg_valid, B, P) &&
+         r15_dims_3d(sp_y, B, M_paths, L_pts) && r15_dims_3d(sp_ids, B, M_paths, L_pts) &&
+         r15_dims_3d(sp_valid, B, M_paths, L_pts) && r15_dims_2d(sp_on_route, B, M_paths) &&
+         r15_dims_3d(tl_x, B, N_tl, T) && r15_dims_3d(tl_y, B, N_tl, T) &&
+         r15_dims_3d(tl_ids, B, N_tl, T) && r15_dims_3d(tl_valid, B, N_tl, T) &&
+         r15_dims_3d(g_xyzi, B, P, 4) && r15_dims_3d(cell_offs, B, 3, kCellOffStride) &&
+         r15_dims_3d(occ_bits, B, 3, 32) && r15_dims_2d(grid_origin, B, 2) &&
+         r15_dims_2d(sdc_info, B, 4) && r15_dims_2d(exp_cum, B, T) &&
+         r15_dims_2d(sp_last_valid, B, M_paths) && r15_dims_5d(sp_chunk_bbox, B, 2, M_paths, C_ch, 4);
+}
+
+inline bool r15_check_static_step_bufs(
+    int32_t B, int32_t N, int32_t T, int32_t P, int32_t M_paths, int32_t L_pts, int32_t C_ch, int32_t N_tl,
+    ffi::Buffer<ffi::F32> log_y, ffi::Buffer<ffi::F32> log_z,
+    ffi::Buffer<ffi::F32> log_vx, ffi::Buffer<ffi::F32> log_vy, ffi::Buffer<ffi::F32> log_yaw,
+    ffi::Buffer<ffi::F32> log_l, ffi::Buffer<ffi::F32> log_w, ffi::Buffer<ffi::PRED> log_v,
+    ffi::Buffer<ffi::PRED> is_sdc, ffi::Buffer<ffi::S32> obj_types,
+    ffi::Buffer<ffi::F32> rg_y, ffi::Buffer<ffi::F32> rg_dx, ffi::Buffer<ffi::F32> rg_dy,
+    ffi::Buffer<ffi::S32> rg_ids, ffi::Buffer<ffi::S32> rg_types, ffi::Buffer<ffi::PRED> rg_valid,
+    ffi::Buffer<ffi::F32> sp_y, ffi::Buffer<ffi::F32> sp_arc,
+    ffi::Buffer<ffi::S32> sp_ids, ffi::Buffer<ffi::PRED> sp_valid, ffi::Buffer<ffi::PRED> sp_on_route,
+    ffi::Buffer<ffi::F32> tl_x, ffi::Buffer<ffi::F32> tl_y,
+    ffi::Buffer<ffi::S32> tl_lane_ids, ffi::Buffer<ffi::PRED> tl_valid,
+    ffi::Buffer<ffi::F32> g_xyzi, ffi::Buffer<ffi::F32> g_dir,
+    ffi::Buffer<ffi::S32> cell_offs, ffi::Buffer<ffi::U8> lc_qm, ffi::Buffer<ffi::U32> occ_bits,
+    ffi::Buffer<ffi::F32> grid_origin, ffi::Buffer<ffi::S32> sdc_info,
+    ffi::Buffer<ffi::F32> max_exp_spd, ffi::Buffer<ffi::F32> exp_cum,
+    ffi::Buffer<ffi::F32> sp_start_d, ffi::Buffer<ffi::F32> sp_end_d,
+    ffi::Buffer<ffi::S32> sp_last_valid, ffi::Buffer<ffi::F32> sp_chunk_bbox) {
+  return r15_check_static_init_bufs(
+             B, N, T, P, M_paths, L_pts, C_ch, N_tl,
+             log_y, log_vx, log_vy, log_yaw, log_l, log_w, log_v, obj_types,
+             rg_y, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
+             sp_y, sp_ids, sp_valid, sp_on_route,
+             tl_x, tl_y, tl_lane_ids, tl_valid,
+             g_xyzi, cell_offs, occ_bits, grid_origin, sdc_info, exp_cum, sp_last_valid, sp_chunk_bbox) &&
+         r15_dims_3d(log_z, B, N, T) && r15_dims_2d(is_sdc, B, N) &&
+         r15_dims_3d(sp_arc, B, M_paths, L_pts) && r15_dims_3d(g_dir, B, P, 2) &&
+         r15_dims_2d(lc_qm, B, kNumGridCells) && r15_dims_1d(max_exp_spd, B) &&
+         r15_dims_2d(sp_start_d, B, M_paths) && r15_dims_2d(sp_end_d, B, M_paths);
 }
 
 inline bool r15_validate_obs_config(
@@ -3209,25 +3188,19 @@ ffi::Error VmaxAiInitImpl(
       !r15_validate_obs_config(cfg, N, P, L_pts, N_tl, init_steps)) {
     return ffi::Error::InvalidArgument("vmax_ai_init_cuda: invalid tensor dims or obs config");
   }
-  if (!r15_dims_3d(log_y, B, N, T) || !r15_dims_3d(log_vx, B, N, T) || !r15_dims_3d(log_vy, B, N, T) ||
-      !r15_dims_3d(log_yaw, B, N, T) || !r15_dims_3d(log_l, B, N, T) || !r15_dims_3d(log_w, B, N, T) ||
-      !r15_dims_3d(log_v, B, N, T) || !r15_dims_2d(obj_types, B, N) ||
-      !r15_dims_2d(rg_y, B, P) || !r15_dims_2d(rg_dx, B, P) || !r15_dims_2d(rg_dy, B, P) ||
-      !r15_dims_2d(rg_ids, B, P) || !r15_dims_2d(rg_types, B, P) || !r15_dims_2d(rg_valid, B, P) ||
-      !r15_dims_3d(sp_y, B, M_paths, L_pts) || !r15_dims_3d(sp_ids, B, M_paths, L_pts) ||
-      !r15_dims_3d(sp_valid, B, M_paths, L_pts) || !r15_dims_2d(sp_on_route, B, M_paths) ||
-      !r15_dims_3d(tl_x, B, N_tl, T) || !r15_dims_3d(tl_y, B, N_tl, T) ||
-      !r15_dims_3d(tl_ids, B, N_tl, T) || !r15_dims_3d(tl_valid, B, N_tl, T) ||
-      !r15_dims_3d(g_xyzi, B, P, 4) || !r15_dims_3d(cell_offs, B, 3, kCellOffStride) ||
-      !r15_dims_3d(occ_bits, B, 3, 32) || !r15_dims_2d(grid_origin, B, 2) ||
-      !r15_dims_2d(sdc_info, B, 4) || !r15_dims_2d(exp_cum, B, T) ||
-      !r15_dims_2d(sp_last_valid, B, M_paths) || !r15_dims_5d(sp_chunk_bbox, B, 2, M_paths, C_ch, 4) ||
+  if (!r15_check_static_init_bufs(
+          B, N, T, P, M_paths, L_pts, C_ch, N_tl,
+          log_y, log_vx, log_vy, log_yaw, log_l, log_w, log_v, obj_types,
+          rg_y, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
+          sp_y, sp_ids, sp_valid, sp_on_route,
+          tl_x, tl_y, tl_ids, tl_valid,
+          g_xyzi, cell_offs, occ_bits, grid_origin, sdc_info, exp_cum, sp_last_valid, sp_chunk_bbox) ||
       !r15_dims_3d(*out_sdc_buf, B, 6, T) || !r15_dims_2d(*out_obs, B, obs_dim) ||
       !r15_dims_1d(*out_prog_max, B) || !r15_dims_1d(*out_prev_rl, B)) {
     return ffi::Error::InvalidArgument("vmax_ai_init_cuda: buffer shape mismatch");
   }
   if (B == 0) return ffi::Error::Success();
-  vmax_ai_init_kernel<<<B, 128, 0, stream>>>(
+  vmax_session_init_kernel<false><<<B, 128, 0, stream>>>(
       log_x.typed_data(), log_y.typed_data(), log_vx.typed_data(), log_vy.typed_data(),
       log_yaw.typed_data(), log_l.typed_data(), log_w.typed_data(),
       reinterpret_cast<const uint8_t*>(log_v.typed_data()), obj_types.typed_data(),
@@ -3240,9 +3213,9 @@ ffi::Error VmaxAiInitImpl(
       reinterpret_cast<const uint8_t*>(tl_valid.typed_data()),
       g_xyzi.typed_data(), cell_offs.typed_data(), occ_bits.typed_data(), grid_origin.typed_data(),
       sdc_info.typed_data(), exp_cum.typed_data(), sp_last_valid.typed_data(), sp_chunk_bbox.typed_data(),
-      out_sdc_buf->typed_data(), out_obs->typed_data(), out_prog_max->typed_data(),
-      out_prev_rl->typed_data(),
-      B, N, T, P, M_paths, L_pts, C_ch, N_tl, init_steps, cfg);
+      out_sdc_buf->typed_data(), out_obs->typed_data(), nullptr, nullptr, nullptr,
+      out_prog_max->typed_data(), out_prev_rl->typed_data(),
+      B, N, T, P, M_paths, L_pts, C_ch, N_tl, init_steps, 1, 0, cfg);
   cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(err));
   return ffi::Error::Success();
@@ -3315,54 +3288,44 @@ ffi::Error VmaxAiStepImpl(
       !r15_validate_obs_config(cfg, N, P, L_pts, N_tl, init_steps)) {
     return ffi::Error::InvalidArgument("vmax_ai_step_cuda: invalid tensor dims or obs config");
   }
-  if (!r15_dims_3d(in_sdc_buf, B, 6, T) || !r15_dims_3d(*out_sdc_buf, B, 6, T) ||
+  if (!r15_check_static_step_bufs(
+          B, N, T, P, M_paths, L_pts, C_ch, N_tl,
+          log_y, log_z, log_vx, log_vy, log_yaw, log_l, log_w, log_v, is_sdc, obj_types,
+          rg_y, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
+          sp_y, sp_arc, sp_ids, sp_valid, sp_on_route,
+          tl_x, tl_y, tl_lane_ids, tl_valid,
+          g_xyzi, g_dir, cell_offs, lc_qm, occ_bits, grid_origin, sdc_info,
+          max_exp_spd, exp_cum, sp_start_d, sp_end_d, sp_last_valid, sp_chunk_bbox) ||
+      !r15_dims_3d(in_sdc_buf, B, 6, T) || !r15_dims_3d(*out_sdc_buf, B, 6, T) ||
       !r15_dims_2d(in_obs_buf, B, obs_dim) || !r15_dims_2d(*out_obs_buf, B, obs_dim) ||
       !r15_dims_1d(in_done_buf, B) || !r15_dims_1d(*out_done_buf, B) ||
       !r15_dims_1d(in_steps_buf, B) || !r15_dims_1d(*out_steps_buf, B) ||
       !r15_dims_1d(in_prog_max_buf, B) || !r15_dims_1d(*out_prog_max_buf, B) ||
       !r15_dims_1d(in_prev_rl_buf, B) || !r15_dims_1d(*out_prev_rl_buf, B) ||
       !r15_dims_3d(in_ep_metrics, 14, B, num_steps) || !r15_dims_3d(*out_ep_metrics, 14, B, num_steps) ||
-      !r15_dims_2d(actions, B, 2) || step_s_buf.element_count() != 1 ||
-      !r15_dims_3d(log_y, B, N, T) || !r15_dims_3d(log_z, B, N, T) ||
-      !r15_dims_3d(log_vx, B, N, T) || !r15_dims_3d(log_vy, B, N, T) || !r15_dims_3d(log_yaw, B, N, T) ||
-      !r15_dims_3d(log_l, B, N, T) || !r15_dims_3d(log_w, B, N, T) || !r15_dims_3d(log_v, B, N, T) ||
-      !r15_dims_2d(is_sdc, B, N) || !r15_dims_2d(obj_types, B, N) ||
-      !r15_dims_2d(rg_y, B, P) || !r15_dims_2d(rg_dx, B, P) || !r15_dims_2d(rg_dy, B, P) ||
-      !r15_dims_2d(rg_ids, B, P) || !r15_dims_2d(rg_types, B, P) || !r15_dims_2d(rg_valid, B, P) ||
-      !r15_dims_3d(sp_y, B, M_paths, L_pts) || !r15_dims_3d(sp_arc, B, M_paths, L_pts) ||
-      !r15_dims_3d(sp_ids, B, M_paths, L_pts) || !r15_dims_3d(sp_valid, B, M_paths, L_pts) ||
-      !r15_dims_2d(sp_on_route, B, M_paths) ||
-      !r15_dims_3d(tl_x, B, N_tl, T) || !r15_dims_3d(tl_y, B, N_tl, T) ||
-      !r15_dims_3d(tl_lane_ids, B, N_tl, T) || !r15_dims_3d(tl_valid, B, N_tl, T) ||
-      !r15_dims_3d(g_xyzi, B, P, 4) || !r15_dims_3d(g_dir, B, P, 2) ||
-      !r15_dims_3d(cell_offs, B, 3, kCellOffStride) || !r15_dims_2d(lc_qm, B, kNumGridCells) ||
-      !r15_dims_3d(occ_bits, B, 3, 32) || !r15_dims_2d(grid_origin, B, 2) ||
-      !r15_dims_2d(sdc_info, B, 4) || !r15_dims_1d(max_exp_spd, B) ||
-      !r15_dims_2d(exp_cum, B, T) || !r15_dims_2d(sp_start_d, B, M_paths) ||
-      !r15_dims_2d(sp_end_d, B, M_paths) || !r15_dims_2d(sp_last_valid, B, M_paths) ||
-      !r15_dims_5d(sp_chunk_bbox, B, 2, M_paths, C_ch, 4)) {
+      !r15_dims_2d(actions, B, 2) || step_s_buf.element_count() != 1) {
     return ffi::Error::InvalidArgument("vmax_ai_step_cuda: buffer shape mismatch");
   }
   if (B == 0) return ffi::Error::Success();
   // Safe defensive copy if XLA did not alias any buffer (normally zero-copy aliased!).
-  auto ensure_alias = [&](const void* src, void* dst, size_t nbytes) -> cudaError_t {
-    if (src != dst) return cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyDeviceToDevice, stream);
-    return cudaSuccess;
-  };
-  if (ensure_alias(in_sdc_buf.typed_data(), out_sdc_buf->typed_data(), in_sdc_buf.size_bytes()) != cudaSuccess ||
-      ensure_alias(in_obs_buf.typed_data(), out_obs_buf->typed_data(), in_obs_buf.size_bytes()) != cudaSuccess ||
-      ensure_alias(in_done_buf.typed_data(), out_done_buf->typed_data(), in_done_buf.size_bytes()) != cudaSuccess ||
-      ensure_alias(in_steps_buf.typed_data(), out_steps_buf->typed_data(), in_steps_buf.size_bytes()) != cudaSuccess ||
-      ensure_alias(in_prog_max_buf.typed_data(), out_prog_max_buf->typed_data(), in_prog_max_buf.size_bytes()) != cudaSuccess ||
-      ensure_alias(in_prev_rl_buf.typed_data(), out_prev_rl_buf->typed_data(), in_prev_rl_buf.size_bytes()) != cudaSuccess ||
-      ensure_alias(in_ep_metrics.typed_data(), out_ep_metrics->typed_data(), in_ep_metrics.size_bytes()) != cudaSuccess) {
+  if (r15_ensure_alias(in_sdc_buf.typed_data(), out_sdc_buf->typed_data(), in_sdc_buf.size_bytes(), stream) != cudaSuccess ||
+      r15_ensure_alias(in_obs_buf.typed_data(), out_obs_buf->typed_data(), in_obs_buf.size_bytes(), stream) != cudaSuccess ||
+      r15_ensure_alias(in_done_buf.typed_data(), out_done_buf->typed_data(), in_done_buf.size_bytes(), stream) != cudaSuccess ||
+      r15_ensure_alias(in_steps_buf.typed_data(), out_steps_buf->typed_data(), in_steps_buf.size_bytes(), stream) != cudaSuccess ||
+      r15_ensure_alias(in_prog_max_buf.typed_data(), out_prog_max_buf->typed_data(), in_prog_max_buf.size_bytes(), stream) != cudaSuccess ||
+      r15_ensure_alias(in_prev_rl_buf.typed_data(), out_prev_rl_buf->typed_data(), in_prev_rl_buf.size_bytes(), stream) != cudaSuccess ||
+      r15_ensure_alias(in_ep_metrics.typed_data(), out_ep_metrics->typed_data(), in_ep_metrics.size_bytes(), stream) != cudaSuccess) {
     return ffi::Error::Internal("vmax_ai_step_cuda: cudaMemcpyAsync failed");
   }
-  vmax_ai_step_kernel<<<B, 256, 0, stream>>>(
-      out_sdc_buf->typed_data(), out_obs_buf->typed_data(),
+  vmax_session_step_kernel<false><<<B, 256, 0, stream>>>(
+      out_sdc_buf->typed_data(),
+      out_obs_buf->typed_data(), nullptr, nullptr, nullptr,
+      reinterpret_cast<const uint8_t*>(out_done_buf->typed_data()), out_steps_buf->typed_data(),
+      out_obs_buf->typed_data(), nullptr, nullptr, nullptr,
       reinterpret_cast<uint8_t*>(out_done_buf->typed_data()), out_steps_buf->typed_data(),
+      nullptr,
       out_prog_max_buf->typed_data(), out_prev_rl_buf->typed_data(), out_ep_metrics->typed_data(),
-      actions.typed_data(), step_s_buf.typed_data(),
+      actions.typed_data(), step_s_buf.typed_data(), 0,
       log_x.typed_data(), log_y.typed_data(), log_z.typed_data(),
       log_vx.typed_data(), log_vy.typed_data(), log_yaw.typed_data(),
       log_l.typed_data(), log_w.typed_data(), reinterpret_cast<const uint8_t*>(log_v.typed_data()),
@@ -3378,8 +3341,8 @@ ffi::Error VmaxAiStepImpl(
       occ_bits.typed_data(),
       grid_origin.typed_data(), sdc_info.typed_data(), max_exp_spd.typed_data(), exp_cum.typed_data(),
       sp_start_d.typed_data(), sp_end_d.typed_data(), sp_last_valid.typed_data(), sp_chunk_bbox.typed_data(),
-      B, N, T, P, M_paths, L_pts, C_ch, N_tl, init_steps, num_steps, dt, max_accel, max_steering,
-      normalize_actions, allow_injection, term_mask, cfg);
+      B, N, T, P, M_paths, L_pts, C_ch, N_tl, init_steps, num_steps, 0, 1, 0,
+      dt, max_accel, max_steering, normalize_actions, allow_injection, term_mask, cfg);
   cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(err));
   return ffi::Error::Success();
@@ -3494,13 +3457,9 @@ __global__ __launch_bounds__(128, 4) void vmax_all14_metrics_grid_kernel(
     s_sdc_valid = oh_sv;
     s_sdc_prev_valid = oh_psv;
 
-    const float hl = el * 0.5f, hw = ew * 0.5f;
-    const float lc = hl * ca, ls = hl * sa, wc = hw * ca, ws = hw * sa;
-    s_cx[0] = (lc + ws) + ex; s_cy[0] = (ls - wc) + ey;
-    s_cx[1] = (lc - ws) + ex; s_cy[1] = (ls + wc) + ey;
-    s_cx[2] = (-lc - ws) + ex; s_cy[2] = (-ls + wc) + ey;
-    s_cx[3] = (-lc + ws) + ex; s_cy[3] = (-ls - wc) + ey;
+    eval_ego_corners_4(ex, ey, el, ew, ca, sa, s_cx, s_cy);
 
+    const float hl = 0.5f * el;
     s_fcur[0] = ex + hl * ca;
     s_fcur[1] = ey + hl * sa;
     const float pyaw = sim_yaw[off + t_prev_ds];
@@ -3537,24 +3496,8 @@ __global__ __launch_bounds__(128, 4) void vmax_all14_metrics_grid_kernel(
         lane, s_ego[2], s_cx, s_cy, ox, oy, g_xyzi_b,
         cell_offs_b + 0 * kCellOffStride, occ_bits_b + 0 * 32, s_ed_idx);
     if (lane == 0) {
-      bool any_off = false;
-      #pragma unroll
-      for (int c = 0; c < 4; ++c) {
-        const int32_t ie = s_ed_idx[c];
-        const int32_t ip = (ie > 0) ? (ie - 1) : 0;
-        const float nx = rg_x[base_p + ie], ny = rg_y[base_p + ie];
-        const float nvx = rg_dx[base_p + ie], nvy = rg_dy[base_p + ie];
-        const float pvx = rg_dx[base_p + ip], pvy = rg_dy[base_p + ip];
-        const bool psame = (rg_ids[base_p + ie] == rg_ids[base_p + ip]);
-        const float tex = s_cx[c] - nx, tey = s_cy[c] - ny;
-        const float cp = tex * nvy - tey * nvx;
-        const float cp_prior = tex * pvy - tey * pvx;
-        const float chosen = (psame && (cp_prior < cp)) ? cp_prior : cp;
-        const float sgn = sign_f32(chosen);
-        const float dx = nx - s_cx[c], dy = ny - s_cy[c];
-        if (sqrtf(dx * dx + dy * dy) * sgn > 0.0f) any_off = true;
-      }
-      out_offroad_v[b] = any_off ? 1.0f : 0.0f;
+      out_offroad_v[b] = eval_ed_offroad_4<false>(
+          s_cx, s_cy, s_ed_idx, base_p, rg_x, rg_y, rg_dx, rg_dy, rg_ids);
     }
     const int32_t sp_long_p = s_sp_long_p;
     const int64_t prow = (static_cast<int64_t>(b) * M_paths + sp_long_p) * L_pts;
@@ -3575,116 +3518,22 @@ __global__ __launch_bounds__(128, 4) void vmax_all14_metrics_grid_kernel(
     }
     cur_id = __shfl_sync(0xFFFFFFFFu, cur_id, 0);
     last_id = __shfl_sync(0xFFFFFFFFu, last_id, 0);
-    bool closed_hit = false;
-    const int64_t tl_base = static_cast<int64_t>(b) * N_tl;
-    for (int32_t k = lane; k < N_tl; k += 32) {
-      const int64_t toff = (tl_base + k) * T + t_cur;
-      const int32_t st = tl_state[toff];
-      const bool is_red = (st == 1) || (st == 4) || (st == 7);
-      if (is_red && tl_lane_ids[toff] == cur_id) closed_hit = true;
-    }
-    const uint32_t any_closed = __ballot_sync(0xFFFFFFFFu, closed_hit);
+    const float rl_v = warp_eval_redlight_tl(lane, b, t_cur, T, N_tl, cur_id, last_id, tl_state, tl_lane_ids);
     if (lane == 0) {
-      out_redlight_v[b] = ((last_id != cur_id) && (any_closed != 0u)) ? 1.0f : 0.0f;
+      out_redlight_v[b] = rl_v;
     }
   } else if (wid == 2) {
     // Warp 2: overlap + at_fault_collision + TTC + comfort + progress_ratio_nuplan
-    const float xa = s_ego[0], ya = s_ego[1];
-    const float vxa = s_ego[3], vya = s_ego[4];
-    const float eyaw = s_ego[5], el = s_ego[6], ew = s_ego[7];
-    const float ca = s_ego[8], sa = s_ego[9];
-    const float hla = 0.5f * fabsf(el), hwa = 0.5f * fabsf(ew);
-    const float ra_bound = hla + hwa;
-    const float rear_x = xa - (el * 0.4f) * ca;
-    const float rear_y = ya - (el * 0.4f) * sa;
-    const float bump_x = xa + (el * 0.5f) * ca;
-    const float bump_y = ya + (el * 0.5f) * sa;
-    const bool ego_stopped = (vxa * vxa + vya * vya) < 2.5e-3f;
-    const bool ego_nonzero = (hla > 0.0f) && (hwa > 0.0f);
-
     uint32_t ov_hit = 0u;
     int32_t af_cert = 0, af_lat = 0;
     float min_ttc = 5.0f;
-
-    for (int32_t j = lane; j < N; j += 32) {
-      const int64_t joff = (b_obj + j) * T + t_cur;
-      if (!sim_v[joff]) continue;
-      const bool is_self = (j == sdc_idx);
-      const bool is_sdc_j = (is_sdc[b_obj + j] != 0);
-      if (is_self && is_sdc_j) continue;
-
-      const float xb = sim_x[joff], yb = sim_y[joff];
-      const float vxb = sim_vx[joff], vyb = sim_vy[joff];
-      const float yawb = sim_yaw[joff];
-      const float lb = sim_l[joff], wb = sim_w[joff];
-      const float hlb = 0.5f * fabsf(lb), hwb = 0.5f * fabsf(wb);
-      const float cb = cosf(yawb), sb_ang = sinf(yawb);
-
-      bool hit_ov = false;
-      if (has_sdc && !is_self && ego_nonzero && hlb > 0.0f && hwb > 0.0f) {
-        const float r_sum = ra_bound + hlb + hwb + 1e-3f;
-        if (fabsf(xb - xa) <= r_sum && fabsf(yb - ya) <= r_sum) {
-          hit_ov = rel_center_overlap_1v1(xa, ya, hla, hwa, ca, sa, xb, yb, hlb, hwb, cb, sb_ang);
-          if (hit_ov && !is_sdc_j) ov_hit = 1u;
-        }
-      }
-
-      if (hit_ov && !is_self && j >= 1) {
-        const int32_t ot = obj_types[b_obj + j];
-        const bool is_vru = (ot == 2) || (ot == 3);
-        const bool j_stopped = (vxb * vxb + vyb * vyb) < 2.5e-3f;
-        if (is_vru || j_stopped) {
-          af_cert += 1;
-        } else if (!ego_stopped) {
-          const float rdx = xb - rear_x, rdy = yb - rear_y;
-          const float rel_ang = rel_angle_f32(rdx, rdy, ca, sa);
-          const bool is_rear = (rel_ang > kDeg150Rad);
-          const bool is_front = upstream_corner_overlap_1v1(bump_x, bump_y, 0.0f, ew, eyaw, xb, yb, lb, wb, yawb);
-          if (is_front) af_cert += 1;
-          else if (!is_rear) af_lat += 1;
-        }
-      }
-
-      if (!is_self && ego_nonzero && hlb > 0.0f && hwb > 0.0f) {
-        const float rdx = xb - rear_x, rdy = yb - rear_y;
-        const float rel_ang = rel_angle_f32(rdx, rdy, ca, sa);
-        if (rel_ang < kDeg30Rad) {
-          const float r_cc = fabsf(ca * cb + sa * sb_ang);
-          const float r_cs = fabsf(ca * sb_ang - sa * cb);
-          const float r1 = hla + hlb * r_cc + hwb * r_cs;
-          const float r2 = hwa + hlb * r_cs + hwb * r_cc;
-          const float r3 = hlb + hla * r_cc + hwa * r_cs;
-          const float r4 = hwb + hla * r_cs + hwa * r_cc;
-          const float dx0 = xb - xa, dy0 = yb - ya;
-          const float dvx = vxb - vxa, dvy = vyb - vya;
-          const float a1 = dx0 * ca + dy0 * sa, b1 = dvx * ca + dvy * sa;
-          const float a2 = -dx0 * sa + dy0 * ca, b2 = -dvx * sa + dvy * ca;
-          const float a3 = dx0 * cb + dy0 * sb_ang, b3 = dvx * cb + dvy * sb_ang;
-          const float a4 = -dx0 * sb_ang + dy0 * cb, b4 = -dvx * sb_ang + dvy * cb;
-          for (int k = 0; k < 50; ++k) {
-            const float tk = static_cast<float>(k) * kTimeDelta;
-            if (tk >= min_ttc) break;
-            const float p1 = fabsf(a1 + b1 * tk);
-            const float p2 = fabsf(a2 + b2 * tk);
-            const float p3 = fabsf(a3 + b3 * tk);
-            const float p4 = fabsf(a4 + b4 * tk);
-            if (p1 < r1 && p2 < r2 && p3 < r3 && p4 < r4) {
-              min_ttc = tk;
-              break;
-            }
-          }
-        }
-      }
-    }
-    const uint32_t any_ov = __ballot_sync(0xFFFFFFFFu, ov_hit != 0u);
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-      af_cert += __shfl_down_sync(0xFFFFFFFFu, af_cert, off);
-      af_lat += __shfl_down_sync(0xFFFFFFFFu, af_lat, off);
-      min_ttc = fminf(min_ttc, __shfl_down_sync(0xFFFFFFFFu, min_ttc, off));
-    }
+    warp_eval_kinematics<true>(
+        lane, b, N, T, sdc_idx, has_sdc, t_cur, t_cur, 0, 1,
+        s_ego[0], s_ego[1], s_ego[3], s_ego[4], s_ego[5], s_ego[6], s_ego[7], s_ego[8], s_ego[9],
+        nullptr, 0, sim_x, sim_y, sim_vx, sim_vy, sim_yaw, sim_l, sim_w, sim_v,
+        is_sdc, obj_types, ov_hit, af_cert, af_lat, min_ttc);
     if (lane == 0) {
-      out_overlap_v[b] = (any_ov != 0u) ? 1.0f : 0.0f;
+      out_overlap_v[b] = (ov_hit != 0u) ? 1.0f : 0.0f;
       out_overlap_m[b] = s_sdc_valid;
       out_ttc_v[b] = min_ttc;
       s_af_cert = af_cert;
@@ -3695,61 +3544,10 @@ __global__ __launch_bounds__(128, 4) void vmax_all14_metrics_grid_kernel(
     const int64_t off_sdc = (b_obj + sdc_idx) * T;
     const int32_t raw_c_start = s_t_raw - 9;
     const int32_t c_start = clamp_i32((raw_c_start < 0) ? (raw_c_start + T) : raw_c_start, 0, T - 10);
-    uint32_t cmf_valid_lane = 1u;
-    if (lane < 10) {
-      const int64_t ko = off_sdc + c_start + lane;
-      const float yk = sim_yaw[ko], vxk = sim_vx[ko], vyk = sim_vy[ko];
-      const float ck = cosf(yk), sk = sinf(yk);
-      s_cmf_uy[lane] = yk;
-      s_cmf_tv[lane] = -sk * vxk + ck * vyk;
-      s_cmf_lv[lane] = ck * vxk + sk * vyk;
-      cmf_valid_lane = sim_v[ko] ? 1u : 0u;
-    }
-    const uint32_t cmf_v_ballot = __ballot_sync(0xFFFFFFFFu, cmf_valid_lane != 0u);
-    __syncwarp();
-    if (lane == 0) {
-      float adj = 0.0f, prev_y = s_cmf_uy[0];
-      for (int k = 1; k < 10; ++k) {
-        const float cur_y = s_cmf_uy[k];
-        adj += nearbyintf((cur_y - prev_y) / kTwoPi);
-        prev_y = cur_y;
-        s_cmf_uy[k] = cur_y - kTwoPi * adj;
-      }
-      const float d1_c2 = __uint_as_float(0x27278ddeu);
-      const float d2_p = __uint_as_float(0x41e49249u);
-      const float d2_m = __uint_as_float(0xc1649249u);
-      const float d2_c = __uint_as_float(0xc1e49249u);
-      float max_abs_lat_a = 0.0f, min_lon_a = INFINITY, max_lon_a = -INFINITY;
-      float max_abs_jerk = 0.0f, max_abs_yr = 0.0f, max_abs_ya = 0.0f;
-      for (int k = 0; k < 6; ++k) {
-        float la = -2.0f * s_cmf_tv[k] - s_cmf_tv[k + 1] + d1_c2 * s_cmf_tv[k + 2] + s_cmf_tv[k + 3] + 2.0f * s_cmf_tv[k + 4];
-        float lo = -2.0f * s_cmf_lv[k] - s_cmf_lv[k + 1] + d1_c2 * s_cmf_lv[k + 2] + s_cmf_lv[k + 3] + 2.0f * s_cmf_lv[k + 4];
-        float jk = d2_p * s_cmf_lv[k] + d2_m * s_cmf_lv[k + 1] + d2_c * s_cmf_lv[k + 2] + d2_m * s_cmf_lv[k + 3] + d2_p * s_cmf_lv[k + 4];
-        float yr = -2.0f * s_cmf_uy[k] - s_cmf_uy[k + 1] + d1_c2 * s_cmf_uy[k + 2] + s_cmf_uy[k + 3] + 2.0f * s_cmf_uy[k + 4];
-        float ya = d2_p * s_cmf_uy[k] + d2_m * s_cmf_uy[k + 1] + d2_c * s_cmf_uy[k + 2] + d2_m * s_cmf_uy[k + 3] + d2_p * s_cmf_uy[k + 4];
-        max_abs_lat_a = fmaxf_nan(max_abs_lat_a, fabsf(la));
-        min_lon_a = fminf_nan(min_lon_a, lo);
-        max_lon_a = fmaxf_nan(max_lon_a, lo);
-        max_abs_jerk = fmaxf_nan(max_abs_jerk, fabsf(jk));
-        max_abs_yr = fmaxf_nan(max_abs_yr, fabsf(yr));
-        max_abs_ya = fmaxf_nan(max_abs_ya, fabsf(ya));
-      }
-      const bool comf_ok = (max_abs_lat_a <= 2.0f) && (min_lon_a >= -4.05f) && (max_lon_a <= 2.40f) &&
-                           (max_abs_jerk <= 8.3f) && (max_abs_ya <= 2.2f) && (max_abs_yr <= 0.95f);
-      out_comfort_v[b] = comf_ok ? 1.0f : 0.0f;
-      out_comfort_m[b] = ((cmf_v_ballot & 0x3FFu) == 0x3FFu) ? 1u : 0u;
-      if (need_comfort_reward) {
-        float v0 = expf(-fmaxf_nan(0.0f, max_abs_lat_a - 2.0f));
-        float v1 = expf(-fmaxf_nan(0.0f, -min_lon_a - 4.05f)) * expf(-fmaxf_nan(0.0f, max_lon_a - 2.40f));
-        float v2 = expf(-fmaxf_nan(0.0f, max_abs_jerk - 8.3f));
-        float v3 = expf(-fmaxf_nan(0.0f, max_abs_ya - 2.2f));
-        float v4 = expf(-fmaxf_nan(0.0f, max_abs_yr - 0.95f));
-        float w0 = expf(-v0), w1 = expf(-v1), w2 = expf(-v2), w3 = expf(-v3), w4 = expf(-v4);
-        out_comfort_rew[b] = (v0 * w0 + v1 * w1 + v2 * w2 + v3 * w3 + v4 * w4) / (w0 + w1 + w2 + w3 + w4);
-      } else {
-        out_comfort_rew[b] = 0.0f;
-      }
-    }
+    warp_eval_comfort_window<false>(
+        lane, c_start, T, off_sdc, sim_yaw, sim_vx, sim_vy, sim_v,
+        s_cmf_uy, s_cmf_tv, s_cmf_lv, need_comfort_reward,
+        out_comfort_v + b, out_comfort_m + b, out_comfort_rew + b);
 
     // Exact progress_ratio_nuplan using precomputed exp_cum_b!
     const int32_t M_exp = T - 10;
@@ -3867,53 +3665,10 @@ __global__ __launch_bounds__(128, 4) void vmax_all14_metrics_grid_kernel(
   __syncthreads();
 
   if (tid == 0) {
-    const float espd = s_ego[10];
-    const int32_t lane_idx = s_lc_idx[0];
-
-    const int32_t ltype = rg_types[base_p + lane_idx];
-    const float sl_rg = (ltype == 1) ? static_cast<float>(70.0 / 2.237) : static_cast<float>(45.0 / 2.237);
-    const float lims[4] = {
-        static_cast<float>(25.0 / 2.237), static_cast<float>(35.0 / 2.237),
-        static_cast<float>(45.0 / 2.237), static_cast<float>(70.0 / 2.237),
-    };
-    const float max_es = max_exp_spd[b];
-    int32_t sl_i = 0;
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-      if (!(lims[k] >= max_es)) sl_i += 1;
-    }
-    if (sl_i > 3) sl_i = 3;
-    const float sl_eff = (ltype == 1) ? fmaxf(sl_rg, lims[sl_i]) : fminf(sl_rg, lims[sl_i]);
-    const float over = espd - sl_eff;
-    out_speedlim_v[b] = (over > 0.0f) ? over : 0.0f;
-
-    const float lcx = rg_x[base_p + lane_idx], lcy = rg_y[base_p + lane_idx];
-    const float ltx = rg_dx[base_p + lane_idx], lty = rg_dy[base_p + lane_idx];
-    float max_lat_ml = 0.0f;
-    #pragma unroll
-    for (int c = 0; c < 4; ++c) {
-      max_lat_ml = fmaxf_nan(max_lat_ml, fabsf((s_cx[c] - lcx) * (-lty) + (s_cy[c] - lcy) * ltx));
-    }
-    const bool ego_on_ml = (max_lat_ml > kLaneThresh);
-    out_oml_v[b] = ego_on_ml ? __fmul_rn(espd, kTimeDelta) : 0.0f;
-    out_afc_v[b] = static_cast<float>(s_af_cert + (ego_on_ml ? s_af_lat : 0));
-
-    float max_lat_al = 0.0f, max_lat_mi = 0.0f;
-    #pragma unroll
-    for (int c = 0; c < 4; ++c) {
-      const int32_t ia = s_lc_idx[1 + c];
-      const int32_t im = s_lc_idx[5 + c];
-      max_lat_al = fmaxf_nan(
-          max_lat_al,
-          fabsf((s_cx[c] - rg_x[base_p + ia]) * (-rg_dy[base_p + ia]) +
-                (s_cy[c] - rg_y[base_p + ia]) * rg_dx[base_p + ia]));
-      max_lat_mi = fmaxf_nan(
-          max_lat_mi,
-          fabsf((s_cx[c] - rg_x[base_p + im]) * (-rg_dy[base_p + im]) +
-                (s_cy[c] - rg_y[base_p + im]) * rg_dx[base_p + im]));
-    }
-    const bool ego_ww = (max_lat_al > kLaneThresh) && (max_lat_mi <= kLaneThresh);
-    out_ddc_v[b] = ego_ww ? __fmul_rn(kTimeDelta, espd) : 0.0f;
+    eval_lane_metrics_scalar(
+        base_p, s_lc_idx[0], s_lc_idx + 1, s_lc_idx + 5, s_ego[10], max_exp_spd[b],
+        s_af_cert, s_af_lat, s_cx, s_cy, rg_x, rg_y, rg_dx, rg_dy, rg_types,
+        out_speedlim_v[b], out_oml_v[b], out_afc_v[b], out_ddc_v[b]);
     out_max_rg_sq[b] = 0.0f;
   }
 }
@@ -4260,7 +4015,7 @@ __device__ __forceinline__ void block128_extract_state_window(
     float* __restrict__ out_win_vals_b,     // [7, N, H_win]
     uint8_t* __restrict__ out_win_valid_b,  // [N, H_win]
     int32_t* __restrict__ out_win_start_b,
-    int32_t allow_injection = 1) {
+    int32_t allow_injection) {
   const int32_t start_t = clamp_i32(t_cur - H_win + 1, 0, T - H_win);
   if (tid == 0) *out_win_start_b = start_t;
 
@@ -4300,374 +4055,6 @@ __device__ __forceinline__ void block128_extract_state_window(
           : (non_sdc_valid_at(log_v, jbase, t0, ts, allow_injection) ? 1u : 0u);
     }
   }
-}
-
-__global__ __launch_bounds__(128, 2) void vmax_ext_init_kernel(
-    const float* __restrict__ log_x, const float* __restrict__ log_y,
-    const float* __restrict__ log_vx, const float* __restrict__ log_vy,
-    const float* __restrict__ log_yaw, const float* __restrict__ log_l,
-    const float* __restrict__ log_w, const uint8_t* __restrict__ log_v,
-    const int32_t* __restrict__ obj_types,
-    const float* __restrict__ rg_x, const float* __restrict__ rg_y,
-    const float* __restrict__ rg_dx, const float* __restrict__ rg_dy,
-    const int32_t* __restrict__ rg_ids, const int32_t* __restrict__ rg_types,
-    const uint8_t* __restrict__ rg_valid,
-    const float* __restrict__ sp_x, const float* __restrict__ sp_y,
-    const int32_t* __restrict__ sp_ids, const uint8_t* __restrict__ sp_valid,
-    const uint8_t* __restrict__ sp_on_route,
-    const float* __restrict__ tl_x, const float* __restrict__ tl_y,
-    const int32_t* __restrict__ tl_state, const int32_t* __restrict__ tl_ids,
-    const uint8_t* __restrict__ tl_valid,
-    const float* __restrict__ g_xyzi, const int32_t* __restrict__ cell_offs,
-    const uint32_t* __restrict__ occ_bits, const float* __restrict__ grid_origin,
-    const int32_t* __restrict__ sdc_info, const float* __restrict__ exp_cum,
-    const int32_t* __restrict__ sp_last_valid, const float* __restrict__ sp_chunk_bbox,
-    float* __restrict__ out_sdc_buf,
-    float* __restrict__ out_obs,
-    float* __restrict__ out_win_vals,
-    uint8_t* __restrict__ out_win_valid,
-    int32_t* __restrict__ out_win_start,
-    float* __restrict__ out_prog_max,
-    int32_t* __restrict__ out_prev_rl,
-    int32_t B, int32_t N, int32_t T, int32_t P, int32_t M_paths, int32_t L_pts, int32_t C_ch,
-    int32_t N_tl, int32_t init_steps, int32_t obs_mode, int32_t win_steps, ObsConfig cfg) {
-  const int32_t b = blockIdx.x;
-  if (b >= B) return;
-  const int32_t tid = threadIdx.x;
-  const int32_t t0 = init_steps - 1;
-  const int32_t sdc_idx = sdc_info[b * 4 + 0];
-  const int32_t has_sdc = sdc_info[b * 4 + 1];
-  const int32_t sp_long_p = sdc_info[b * 4 + 2];
-  const int64_t off_log = (static_cast<int64_t>(b) * N + sdc_idx) * T;
-  const int64_t sb = static_cast<int64_t>(b) * 6 * T;
-
-  for (int32_t t = tid; t < T; t += 128) {
-    if (t <= t0) {
-      out_sdc_buf[sb + 0 * T + t] = log_x[off_log + t];
-      out_sdc_buf[sb + 1 * T + t] = log_y[off_log + t];
-      out_sdc_buf[sb + 2 * T + t] = log_vx[off_log + t];
-      out_sdc_buf[sb + 3 * T + t] = log_vy[off_log + t];
-      out_sdc_buf[sb + 4 * T + t] = log_yaw[off_log + t];
-      out_sdc_buf[sb + 5 * T + t] = log_v[off_log + t] ? 1.0f : 0.0f;
-    } else {
-      out_sdc_buf[sb + 0 * T + t] = -1.0f;
-      out_sdc_buf[sb + 1 * T + t] = -1.0f;
-      out_sdc_buf[sb + 2 * T + t] = -1.0f;
-      out_sdc_buf[sb + 3 * T + t] = -1.0f;
-      out_sdc_buf[sb + 4 * T + t] = -1.0f;
-      out_sdc_buf[sb + 5 * T + t] = 0.0f;
-    }
-  }
-  __syncthreads();
-
-  if (tid < 32) {
-    const uint8_t v10 = (log_v[off_log + 10] != 0) ? 1u : 0u;
-    if (v10) {
-      const float sx10 = log_x[off_log + 10], sy10 = log_y[off_log + 10];
-      const int32_t M_exp = T - 10;
-      const int64_t off10 = off_log + 10;
-      float bd = INFINITY;
-      int32_t bi = INT_MAX;
-      for (int32_t j = tid; j < M_exp; j += 32) {
-        const float dx = sx10 - log_x[off10 + j], dy = sy10 - log_y[off10 + j];
-        const float sq = canonicalize_sq(__fadd_rn(__fmul_rn(dx, dx), __fmul_rn(dy, dy)));
-        if (argmin_better(sq, j, bd, bi)) { bd = sq; bi = j; }
-      }
-      warp_reduce_argmin(bd, bi);
-      if (tid == 0) {
-        out_prog_max[b] = fmaxf_nan(0.0f, exp_cum[static_cast<int64_t>(b) * T + ((bi == INT_MAX) ? 0 : bi)]);
-      }
-    } else if (tid == 0) {
-      out_prog_max[b] = 0.0f;
-    }
-  } else if (tid < 64) {
-    const int32_t lane = tid - 32;
-    const float yaw0 = out_sdc_buf[sb + 4 * T + t0];
-    const float hl0 = 0.5f * log_l[off_log + t0];
-    const float fx0 = out_sdc_buf[sb + 0 * T + t0] + hl0 * cosf(yaw0);
-    const float fy0 = out_sdc_buf[sb + 1 * T + t0] + hl0 * sinf(yaw0);
-    const int64_t prow = (static_cast<int64_t>(b) * M_paths + sp_long_p) * L_pts;
-    const int32_t l_lim = sp_last_valid[static_cast<int64_t>(b) * M_paths + sp_long_p];
-    float bd = INFINITY;
-    int32_t bi = INT_MAX;
-    for (int32_t l = lane; l < l_lim; l += 32) {
-      if (!sp_valid[prow + l]) continue;
-      const float dx = fx0 - sp_x[prow + l], dy = fy0 - sp_y[prow + l];
-      const float sq = canonicalize_sq(__fadd_rn(__fmul_rn(dx, dx), __fmul_rn(dy, dy)));
-      if (argmin_better(sq, l, bd, bi)) { bd = sq; bi = l; }
-    }
-    warp_reduce_argmin(bd, bi);
-    if (lane == 0) {
-      out_prev_rl[b] = sp_ids[prow + ((bi == INT_MAX) ? 0 : bi)];
-    }
-  }
-  __syncthreads();
-
-  if (obs_mode == 1) {
-    if (tid == 0) {
-      out_win_vals[b] = 0.0f;
-      out_win_valid[b] = 0u;
-      out_win_start[b] = 0;
-    }
-    block128_extract_vec_obs<0>(
-        tid, b, t0, t0, N, T, P, M_paths, L_pts, C_ch, N_tl,
-        out_sdc_buf, log_x, log_y, log_vx, log_vy, log_yaw, log_l, log_w, log_v, obj_types,
-        rg_x, rg_y, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
-        sp_x, sp_y, sp_valid, sp_on_route,
-        tl_x, tl_y, tl_state, tl_ids, tl_valid,
-        reinterpret_cast<const float4*>(g_xyzi) + static_cast<int64_t>(b) * P,
-        cell_offs + static_cast<int64_t>(b) * 3 * kCellOffStride,
-        occ_bits + (static_cast<int64_t>(b) * 3 + 2) * 32,
-        reinterpret_cast<const float4*>(sp_chunk_bbox) + (static_cast<int64_t>(b) * 2 + 1) * M_paths * C_ch,
-        grid_origin[b * 2 + 0], grid_origin[b * 2 + 1],
-        sdc_idx, has_sdc, cfg, out_obs + static_cast<int64_t>(b) * cfg.obs_dim);
-  } else if (obs_mode == 2) {
-    if (tid == 0) out_obs[b] = 0.0f;
-    block128_extract_state_window(
-        tid, b, t0, t0, N, T, win_steps, sdc_idx, has_sdc,
-        out_sdc_buf, log_x, log_y, log_vx, log_vy, log_yaw, log_l, log_w, log_v,
-        out_win_vals + static_cast<int64_t>(b) * 7 * N * win_steps,
-        out_win_valid + static_cast<int64_t>(b) * N * win_steps,
-        out_win_start + b);
-  } else if (tid == 0) {
-    out_obs[b] = 0.0f;
-    out_win_vals[b] = 0.0f;
-    out_win_valid[b] = 0u;
-    out_win_start[b] = 0;
-  }
-}
-
-__global__ __launch_bounds__(256, 2) void vmax_ext_step_kernel(
-    float* __restrict__ sdc_buf,
-    const float* in_obs_buf,
-    const float* in_win_vals_buf,
-    const uint8_t* in_win_valid_buf,
-    const int32_t* in_win_start_buf,
-    const uint8_t* in_done_buf,
-    const int32_t* in_steps_buf,
-    float* obs_buf,
-    float* win_vals_buf,
-    uint8_t* win_valid_buf,
-    int32_t* win_start_buf,
-    uint8_t* done_buf,
-    int32_t* steps_buf,
-    int32_t* out_timestep_buf,
-    float* __restrict__ prog_max_buf,
-    int32_t* __restrict__ prev_rl_buf,
-    float* __restrict__ ep_metrics,
-    const float* __restrict__ actions,
-    const int32_t* __restrict__ step_s_ptr,
-    int32_t step_s_val,
-    const float* __restrict__ log_x, const float* __restrict__ log_y, const float* __restrict__ log_z,
-    const float* __restrict__ log_vx, const float* __restrict__ log_vy, const float* __restrict__ log_yaw,
-    const float* __restrict__ log_l, const float* __restrict__ log_w, const uint8_t* __restrict__ log_v,
-    const uint8_t* __restrict__ is_sdc, const int32_t* __restrict__ obj_types,
-    const float* __restrict__ rg_x, const float* __restrict__ rg_y,
-    const float* __restrict__ rg_dx, const float* __restrict__ rg_dy,
-    const int32_t* __restrict__ rg_ids, const int32_t* __restrict__ rg_types,
-    const uint8_t* __restrict__ rg_valid,
-    const float* __restrict__ sp_x, const float* __restrict__ sp_y, const float* __restrict__ sp_arc,
-    const int32_t* __restrict__ sp_ids, const uint8_t* __restrict__ sp_valid,
-    const uint8_t* __restrict__ sp_on_route,
-    const float* __restrict__ tl_x, const float* __restrict__ tl_y,
-    const int32_t* __restrict__ tl_state, const int32_t* __restrict__ tl_lane_ids,
-    const uint8_t* __restrict__ tl_valid,
-    const float* __restrict__ g_xyzi, const float* __restrict__ g_dir,
-    const int32_t* __restrict__ cell_offs, const uint8_t* __restrict__ lc_qm,
-    const uint32_t* __restrict__ occ_bits,
-    const float* __restrict__ grid_origin, const int32_t* __restrict__ sdc_info,
-    const float* __restrict__ max_exp_spd, const float* __restrict__ exp_cum,
-    const float* __restrict__ sp_start_d, const float* __restrict__ sp_end_d,
-    const int32_t* __restrict__ sp_last_valid, const float* __restrict__ sp_chunk_bbox,
-    int32_t B, int32_t N, int32_t T, int32_t P, int32_t M_paths, int32_t L_pts, int32_t C_ch, int32_t N_tl,
-    int32_t init_steps, int32_t num_steps, int32_t dynamics_mode, int32_t obs_mode, int32_t win_steps,
-    float dt, float max_accel, float max_steering,
-    int32_t normalize_actions, int32_t allow_injection, int32_t term_mask, ObsConfig cfg) {
-  const int32_t b = blockIdx.x;
-  if (b >= B) return;
-  const int32_t tid = threadIdx.x;
-  const uint8_t was_done = in_done_buf[b];
-  const int32_t s = (step_s_ptr != nullptr) ? step_s_ptr[0] : step_s_val;
-  if (was_done || s < 0 || s >= num_steps) {
-    if (tid == 0) {
-      const int32_t prev_st = in_steps_buf[b];
-      if (done_buf != in_done_buf) done_buf[b] = was_done;
-      if (steps_buf != in_steps_buf) steps_buf[b] = prev_st;
-      if (out_timestep_buf != nullptr) out_timestep_buf[b] = (init_steps - 1) + prev_st;
-    }
-    if (obs_mode == 1) {
-      if (obs_buf != in_obs_buf) {
-        const int64_t off = static_cast<int64_t>(b) * cfg.obs_dim;
-        for (int32_t i = tid; i < cfg.obs_dim; i += 256) {
-          obs_buf[off + i] = in_obs_buf[off + i];
-        }
-      }
-      if (tid == 0) {
-        if (win_vals_buf != in_win_vals_buf) win_vals_buf[b] = in_win_vals_buf[b];
-        if (win_valid_buf != in_win_valid_buf) win_valid_buf[b] = in_win_valid_buf[b];
-        if (win_start_buf != in_win_start_buf) win_start_buf[b] = in_win_start_buf[b];
-      }
-    } else if (obs_mode == 2) {
-      if (tid == 0 && obs_buf != in_obs_buf) obs_buf[b] = in_obs_buf[b];
-      if (win_vals_buf != in_win_vals_buf) {
-        const int64_t n_v = static_cast<int64_t>(7) * N * win_steps;
-        const int64_t off_v = static_cast<int64_t>(b) * n_v;
-        for (int64_t i = tid; i < n_v; i += 256) {
-          win_vals_buf[off_v + i] = in_win_vals_buf[off_v + i];
-        }
-      }
-      if (win_valid_buf != in_win_valid_buf) {
-        const int64_t n_m = static_cast<int64_t>(N) * win_steps;
-        const int64_t off_m = static_cast<int64_t>(b) * n_m;
-        for (int64_t i = tid; i < n_m; i += 256) {
-          win_valid_buf[off_m + i] = in_win_valid_buf[off_m + i];
-        }
-      }
-      if (tid == 0 && win_start_buf != in_win_start_buf) win_start_buf[b] = in_win_start_buf[b];
-    } else if (tid == 0) {
-      if (obs_buf != in_obs_buf) obs_buf[b] = in_obs_buf[b];
-      if (win_vals_buf != in_win_vals_buf) win_vals_buf[b] = in_win_vals_buf[b];
-      if (win_valid_buf != in_win_valid_buf) win_valid_buf[b] = in_win_valid_buf[b];
-      if (win_start_buf != in_win_start_buf) win_start_buf[b] = in_win_start_buf[b];
-    }
-    return;
-  }
-
-  const int32_t t0 = init_steps - 1;
-  const int32_t t_prev = t0 + s;
-  const int32_t t_next = t_prev + 1;
-  const int32_t sdc_idx = sdc_info[b * 4 + 0];
-  const int32_t has_sdc = sdc_info[b * 4 + 1];
-  const int32_t sp_long_p = sdc_info[b * 4 + 2];
-  const uint32_t lc_global_qm = static_cast<uint32_t>(sdc_info[b * 4 + 3]);
-
-  if (tid == 0) {
-    const int64_t sb = static_cast<int64_t>(b) * 6 * T;
-    const int64_t off_log = (static_cast<int64_t>(b) * N + sdc_idx) * T;
-    float nx, ny, nvx, nvy, nyaw;
-    uint8_t nv;
-    if (!has_sdc) {
-      nx = log_x[off_log + t_next];
-      ny = log_y[off_log + t_next];
-      nvx = log_vx[off_log + t_next];
-      nvy = log_vy[off_log + t_next];
-      nyaw = log_yaw[off_log + t_next];
-      nv = log_v[off_log + t_next] ? 1u : 0u;
-    } else if (dynamics_mode == 0) {
-      bicycle_forward_step(
-          sdc_buf[sb + 0 * T + t_prev], sdc_buf[sb + 1 * T + t_prev],
-          sdc_buf[sb + 2 * T + t_prev], sdc_buf[sb + 3 * T + t_prev],
-          sdc_buf[sb + 4 * T + t_prev],
-          (sdc_buf[sb + 5 * T + t_prev] != 0.0f) ? 1u : 0u,
-          log_v[off_log + t_next] ? 1u : 0u,
-          actions[b * 2 + 0], actions[b * 2 + 1],
-          dt, max_accel, max_steering, normalize_actions, allow_injection,
-          nx, ny, nvx, nvy, nyaw, nv);
-    } else {
-      // StateDynamics: 5-dim global action [x, y, yaw, vel_x, vel_y]
-      const uint8_t cur_v = (sdc_buf[sb + 5 * T + t_prev] != 0.0f) ? 1u : 0u;
-      const uint8_t log_v_next = log_v[off_log + t_next] ? 1u : 0u;
-      nx = actions[b * 5 + 0];
-      ny = actions[b * 5 + 1];
-      nyaw = actions[b * 5 + 2];
-      nvx = actions[b * 5 + 3];
-      nvy = actions[b * 5 + 4];
-      nv = cur_v ? 1u : (allow_injection ? log_v_next : 0u);
-    }
-    sdc_buf[sb + 0 * T + t_next] = nx;
-    sdc_buf[sb + 1 * T + t_next] = ny;
-    sdc_buf[sb + 2 * T + t_next] = nvx;
-    sdc_buf[sb + 3 * T + t_next] = nvy;
-    sdc_buf[sb + 4 * T + t_next] = nyaw;
-    sdc_buf[sb + 5 * T + t_next] = nv ? 1.0f : 0.0f;
-    if (obs_mode == 0) {
-      obs_buf[b] = 0.0f;
-      win_vals_buf[b] = 0.0f;
-      win_valid_buf[b] = 0u;
-      win_start_buf[b] = 0;
-    } else if (obs_mode == 1) {
-      win_vals_buf[b] = 0.0f;
-      win_valid_buf[b] = 0u;
-      win_start_buf[b] = 0;
-    } else {
-      obs_buf[b] = 0.0f;
-    }
-  }
-  __syncthreads();
-
-  __shared__ StepMetricsOut s_out;
-  if (tid < 128) {
-    block128_eval_step_metrics<1>(
-        tid, b, t_next, t0, N, T, P, M_paths, L_pts, C_ch, N_tl,
-        sdc_buf, log_x, log_y, log_z, log_vx, log_vy, log_yaw, log_l, log_w, log_v,
-        is_sdc, obj_types, rg_x, rg_y, rg_dx, rg_dy, rg_ids, rg_types,
-        sp_x, sp_y, sp_arc, sp_ids, sp_valid, sp_on_route, tl_state, tl_lane_ids,
-        reinterpret_cast<const float4*>(g_xyzi) + static_cast<int64_t>(b) * P,
-        reinterpret_cast<const float2*>(g_dir) + static_cast<int64_t>(b) * P,
-        cell_offs + static_cast<int64_t>(b) * 3 * kCellOffStride,
-        lc_qm + static_cast<int64_t>(b) * kNumGridCells,
-        occ_bits + static_cast<int64_t>(b) * 3 * 32,
-        grid_origin[b * 2 + 0], grid_origin[b * 2 + 1],
-        sdc_idx, has_sdc, sp_long_p, lc_global_qm,
-        max_exp_spd[b],
-        exp_cum + static_cast<int64_t>(b) * T,
-        sp_start_d + static_cast<int64_t>(b) * M_paths,
-        sp_end_d + static_cast<int64_t>(b) * M_paths,
-        sp_last_valid + static_cast<int64_t>(b) * M_paths,
-        reinterpret_cast<const float4*>(sp_chunk_bbox) + static_cast<int64_t>(b) * 2 * M_paths * C_ch,
-        true, prev_rl_buf[b], &s_out, allow_injection);
-  } else if (obs_mode == 1) {
-    block128_extract_vec_obs<2>(
-        tid - 128, b, t_next, t0, N, T, P, M_paths, L_pts, C_ch, N_tl,
-        sdc_buf, log_x, log_y, log_vx, log_vy, log_yaw, log_l, log_w, log_v, obj_types,
-        rg_x, rg_y, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
-        sp_x, sp_y, sp_valid, sp_on_route,
-        tl_x, tl_y, tl_state, tl_lane_ids, tl_valid,
-        reinterpret_cast<const float4*>(g_xyzi) + static_cast<int64_t>(b) * P,
-        cell_offs + static_cast<int64_t>(b) * 3 * kCellOffStride,
-        occ_bits + (static_cast<int64_t>(b) * 3 + 2) * 32,
-        reinterpret_cast<const float4*>(sp_chunk_bbox) + (static_cast<int64_t>(b) * 2 + 1) * M_paths * C_ch,
-        grid_origin[b * 2 + 0], grid_origin[b * 2 + 1],
-        sdc_idx, has_sdc, cfg, obs_buf + static_cast<int64_t>(b) * cfg.obs_dim, allow_injection);
-  } else if (obs_mode == 2) {
-    block128_extract_state_window(
-        tid - 128, b, t_next, t0, N, T, win_steps, sdc_idx, has_sdc,
-        sdc_buf, log_x, log_y, log_vx, log_vy, log_yaw, log_l, log_w, log_v,
-        win_vals_buf + static_cast<int64_t>(b) * 7 * N * win_steps,
-        win_valid_buf + static_cast<int64_t>(b) * N * win_steps,
-        win_start_buf + b, allow_injection);
-  }
-  __syncthreads();
-
-  if (tid < 32) {
-    if (tid == 0) {
-      const float new_pmax = fmaxf_nan(prog_max_buf[b], s_out.step_proj);
-      prog_max_buf[b] = new_pmax;
-      const float total = exp_cum[static_cast<int64_t>(b) * T + (T - 11)];
-      s_out.m[13] = (total < 0.5f) ? 1.0f : __fdiv_rn(new_pmax, total);
-      prev_rl_buf[b] = s_out.cur_rl_id;
-
-      float tsum = 0.0f;
-      #pragma unroll
-      for (int m = 0; m < 14; ++m) {
-        if (term_mask & (1 << m)) tsum += s_out.m[m];
-      }
-      const bool nd = (tsum > 0.0f) || (s >= num_steps - 1);
-      done_buf[b] = nd ? 1u : 0u;
-      steps_buf[b] = s + 1;
-      if (out_timestep_buf != nullptr) out_timestep_buf[b] = t0 + (s + 1);
-    }
-    __syncwarp();
-    if (tid < 14) {
-      ep_metrics[(static_cast<int64_t>(tid) * B + b) * num_steps + s] = s_out.m[tid];
-    }
-  }
-}
-
-template <typename BufT>
-inline bool r15_dims_4d(const BufT& buf, int64_t d0, int64_t d1, int64_t d2, int64_t d3) {
-  auto d = buf.dimensions();
-  return d.size() == 4 && d[0] == d0 && d[1] == d1 && d[2] == d2 && d[3] == d3;
 }
 
 ffi::Error VmaxExtInitImpl(
@@ -4735,19 +4122,13 @@ ffi::Error VmaxExtInitImpl(
   const int32_t exp_wn = (obs_mode == 2) ? N : 1;
   const int32_t exp_wh = (obs_mode == 2) ? win_steps : 1;
   const int32_t exp_wc = (obs_mode == 2) ? 7 : 1;
-  if (!r15_dims_3d(log_y, B, N, T) || !r15_dims_3d(log_vx, B, N, T) || !r15_dims_3d(log_vy, B, N, T) ||
-      !r15_dims_3d(log_yaw, B, N, T) || !r15_dims_3d(log_l, B, N, T) || !r15_dims_3d(log_w, B, N, T) ||
-      !r15_dims_3d(log_v, B, N, T) || !r15_dims_2d(obj_types, B, N) ||
-      !r15_dims_2d(rg_y, B, P) || !r15_dims_2d(rg_dx, B, P) || !r15_dims_2d(rg_dy, B, P) ||
-      !r15_dims_2d(rg_ids, B, P) || !r15_dims_2d(rg_types, B, P) || !r15_dims_2d(rg_valid, B, P) ||
-      !r15_dims_3d(sp_y, B, M_paths, L_pts) || !r15_dims_3d(sp_ids, B, M_paths, L_pts) ||
-      !r15_dims_3d(sp_valid, B, M_paths, L_pts) || !r15_dims_2d(sp_on_route, B, M_paths) ||
-      !r15_dims_3d(tl_x, B, N_tl, T) || !r15_dims_3d(tl_y, B, N_tl, T) ||
-      !r15_dims_3d(tl_ids, B, N_tl, T) || !r15_dims_3d(tl_valid, B, N_tl, T) ||
-      !r15_dims_3d(g_xyzi, B, P, 4) || !r15_dims_3d(cell_offs, B, 3, kCellOffStride) ||
-      !r15_dims_3d(occ_bits, B, 3, 32) || !r15_dims_2d(grid_origin, B, 2) ||
-      !r15_dims_2d(sdc_info, B, 4) || !r15_dims_2d(exp_cum, B, T) ||
-      !r15_dims_2d(sp_last_valid, B, M_paths) || !r15_dims_5d(sp_chunk_bbox, B, 2, M_paths, C_ch, 4) ||
+  if (!r15_check_static_init_bufs(
+          B, N, T, P, M_paths, L_pts, C_ch, N_tl,
+          log_y, log_vx, log_vy, log_yaw, log_l, log_w, log_v, obj_types,
+          rg_y, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
+          sp_y, sp_ids, sp_valid, sp_on_route,
+          tl_x, tl_y, tl_ids, tl_valid,
+          g_xyzi, cell_offs, occ_bits, grid_origin, sdc_info, exp_cum, sp_last_valid, sp_chunk_bbox) ||
       !r15_dims_3d(*out_sdc_buf, B, 6, T) || !r15_dims_2d(*out_obs, B, exp_obs_dim) ||
       !r15_dims_4d(*out_win_vals, B, exp_wc, exp_wn, exp_wh) ||
       !r15_dims_3d(*out_win_valid, B, exp_wn, exp_wh) ||
@@ -4756,7 +4137,7 @@ ffi::Error VmaxExtInitImpl(
     return ffi::Error::InvalidArgument("vmax_ext_init_cuda: buffer shape mismatch");
   }
   if (B == 0) return ffi::Error::Success();
-  vmax_ext_init_kernel<<<B, 128, 0, stream>>>(
+  vmax_session_init_kernel<true><<<B, 128, 0, stream>>>(
       log_x.typed_data(), log_y.typed_data(), log_vx.typed_data(), log_vy.typed_data(),
       log_yaw.typed_data(), log_l.typed_data(), log_w.typed_data(),
       reinterpret_cast<const uint8_t*>(log_v.typed_data()), obj_types.typed_data(),
@@ -4865,7 +4246,15 @@ ffi::Error VmaxExtStepImpl(
   const int32_t exp_wn = (obs_mode == 2) ? N : 1;
   const int32_t exp_wh = (obs_mode == 2) ? win_steps : 1;
   const int32_t exp_wc = (obs_mode == 2) ? 7 : 1;
-  if (!r15_dims_3d(in_sdc_buf, B, 6, T) || !r15_dims_3d(*out_sdc_buf, B, 6, T) ||
+  if (!r15_check_static_step_bufs(
+          B, N, T, P, M_paths, L_pts, C_ch, N_tl,
+          log_y, log_z, log_vx, log_vy, log_yaw, log_l, log_w, log_v, is_sdc, obj_types,
+          rg_y, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
+          sp_y, sp_arc, sp_ids, sp_valid, sp_on_route,
+          tl_x, tl_y, tl_lane_ids, tl_valid,
+          g_xyzi, g_dir, cell_offs, lc_qm, occ_bits, grid_origin, sdc_info,
+          max_exp_spd, exp_cum, sp_start_d, sp_end_d, sp_last_valid, sp_chunk_bbox) ||
+      !r15_dims_3d(in_sdc_buf, B, 6, T) || !r15_dims_3d(*out_sdc_buf, B, 6, T) ||
       !r15_dims_2d(in_obs_buf, B, exp_obs_dim) || !r15_dims_2d(*out_obs_buf, B, exp_obs_dim) ||
       !r15_dims_4d(in_win_vals_buf, B, exp_wc, exp_wn, exp_wh) ||
       !r15_dims_4d(*out_win_vals_buf, B, exp_wc, exp_wn, exp_wh) ||
@@ -4877,39 +4266,17 @@ ffi::Error VmaxExtStepImpl(
       !r15_dims_1d(in_prog_max_buf, B) || !r15_dims_1d(*out_prog_max_buf, B) ||
       !r15_dims_1d(in_prev_rl_buf, B) || !r15_dims_1d(*out_prev_rl_buf, B) ||
       !r15_dims_3d(in_ep_metrics, 14, B, num_steps) || !r15_dims_3d(*out_ep_metrics, 14, B, num_steps) ||
-      !r15_dims_2d(actions, B, exp_act_dim) || step_s_buf.element_count() != 1 ||
-      !r15_dims_3d(log_y, B, N, T) || !r15_dims_3d(log_z, B, N, T) ||
-      !r15_dims_3d(log_vx, B, N, T) || !r15_dims_3d(log_vy, B, N, T) || !r15_dims_3d(log_yaw, B, N, T) ||
-      !r15_dims_3d(log_l, B, N, T) || !r15_dims_3d(log_w, B, N, T) || !r15_dims_3d(log_v, B, N, T) ||
-      !r15_dims_2d(is_sdc, B, N) || !r15_dims_2d(obj_types, B, N) ||
-      !r15_dims_2d(rg_y, B, P) || !r15_dims_2d(rg_dx, B, P) || !r15_dims_2d(rg_dy, B, P) ||
-      !r15_dims_2d(rg_ids, B, P) || !r15_dims_2d(rg_types, B, P) || !r15_dims_2d(rg_valid, B, P) ||
-      !r15_dims_3d(sp_y, B, M_paths, L_pts) || !r15_dims_3d(sp_arc, B, M_paths, L_pts) ||
-      !r15_dims_3d(sp_ids, B, M_paths, L_pts) || !r15_dims_3d(sp_valid, B, M_paths, L_pts) ||
-      !r15_dims_2d(sp_on_route, B, M_paths) ||
-      !r15_dims_3d(tl_x, B, N_tl, T) || !r15_dims_3d(tl_y, B, N_tl, T) ||
-      !r15_dims_3d(tl_lane_ids, B, N_tl, T) || !r15_dims_3d(tl_valid, B, N_tl, T) ||
-      !r15_dims_3d(g_xyzi, B, P, 4) || !r15_dims_3d(g_dir, B, P, 2) ||
-      !r15_dims_3d(cell_offs, B, 3, kCellOffStride) || !r15_dims_2d(lc_qm, B, kNumGridCells) ||
-      !r15_dims_3d(occ_bits, B, 3, 32) || !r15_dims_2d(grid_origin, B, 2) ||
-      !r15_dims_2d(sdc_info, B, 4) || !r15_dims_1d(max_exp_spd, B) ||
-      !r15_dims_2d(exp_cum, B, T) || !r15_dims_2d(sp_start_d, B, M_paths) ||
-      !r15_dims_2d(sp_end_d, B, M_paths) || !r15_dims_2d(sp_last_valid, B, M_paths) ||
-      !r15_dims_5d(sp_chunk_bbox, B, 2, M_paths, C_ch, 4)) {
+      !r15_dims_2d(actions, B, exp_act_dim) || step_s_buf.element_count() != 1) {
     return ffi::Error::InvalidArgument("vmax_ext_step_cuda: buffer shape mismatch");
   }
   if (B == 0) return ffi::Error::Success();
-  auto ensure_alias = [&](const void* src, void* dst, size_t nbytes) -> cudaError_t {
-    if (src != dst) return cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyDeviceToDevice, stream);
-    return cudaSuccess;
-  };
-  if (ensure_alias(in_sdc_buf.typed_data(), out_sdc_buf->typed_data(), in_sdc_buf.size_bytes()) != cudaSuccess ||
-      ensure_alias(in_prog_max_buf.typed_data(), out_prog_max_buf->typed_data(), in_prog_max_buf.size_bytes()) != cudaSuccess ||
-      ensure_alias(in_prev_rl_buf.typed_data(), out_prev_rl_buf->typed_data(), in_prev_rl_buf.size_bytes()) != cudaSuccess ||
-      ensure_alias(in_ep_metrics.typed_data(), out_ep_metrics->typed_data(), in_ep_metrics.size_bytes()) != cudaSuccess) {
+  if (r15_ensure_alias(in_sdc_buf.typed_data(), out_sdc_buf->typed_data(), in_sdc_buf.size_bytes(), stream) != cudaSuccess ||
+      r15_ensure_alias(in_prog_max_buf.typed_data(), out_prog_max_buf->typed_data(), in_prog_max_buf.size_bytes(), stream) != cudaSuccess ||
+      r15_ensure_alias(in_prev_rl_buf.typed_data(), out_prev_rl_buf->typed_data(), in_prev_rl_buf.size_bytes(), stream) != cudaSuccess ||
+      r15_ensure_alias(in_ep_metrics.typed_data(), out_ep_metrics->typed_data(), in_ep_metrics.size_bytes(), stream) != cudaSuccess) {
     return ffi::Error::Internal("vmax_ext_step_cuda: cudaMemcpyAsync failed");
   }
-  vmax_ext_step_kernel<<<B, 256, 0, stream>>>(
+  vmax_session_step_kernel<true><<<B, 256, 0, stream>>>(
       out_sdc_buf->typed_data(),
       in_obs_buf.typed_data(),
       in_win_vals_buf.typed_data(),
@@ -5106,7 +4473,7 @@ int32_t VmaxExtStepDirectImpl(const void* raw_args) {
     if (err != cudaSuccess) return static_cast<int32_t>(err);
   }
   cudaStream_t stream = reinterpret_cast<cudaStream_t>(a->stream_ptr);
-  vmax_ext_step_kernel<<<a->B, 256, 0, stream>>>(
+  vmax_session_step_kernel<true><<<a->B, 256, 0, stream>>>(
       a->sdc_buf,
       a->in_obs_buf, a->in_win_vals_buf, a->in_win_valid_buf, a->in_win_start_buf,
       a->in_done_buf, a->in_steps_buf,

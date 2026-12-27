@@ -216,27 +216,67 @@ _STANDARD_VECTORIZED_KEYS = frozenset(
 )
 
 
+def _finish_batch_cols(
+    batch_cols: dict[str, np.ndarray],
+    eval_metrics: dict,
+    term_keys,
+    batch_size: int,
+) -> dict:
+    term_fail = np.zeros(batch_size, dtype=bool)
+    for tk in term_keys or ():
+        if tk in batch_cols:
+            term_fail |= ~(batch_cols[tk] <= 0.0)
+    batch_cols["accuracy"] = (~term_fail).astype(np.int64)
+    batch_cols["nuplan_aggregate_score"] = nuplan_aggregate_score(batch_cols)
+    batch_cols["vmax_aggregate_score"] = vmax_aggregate_score(batch_cols)
+    for col_key, col_vals in batch_cols.items():
+        eval_metrics.setdefault(col_key, []).extend(col_vals.tolist())
+    return eval_metrics
+
+
+def _derive_progress_ratio_nuplan(last: np.ndarray, batch_cols: dict[str, np.ndarray]) -> None:
+    batch_cols["progress_ratio"] = last
+    batch_cols["making_progress"] = ((last >= 0.2) & (last <= np.inf)).astype(np.float32)
+
+
+def _derive_speed_limit(
+    max_ov: np.ndarray, s_sum: np.ndarray, steps_int: np.ndarray, batch_cols: dict[str, np.ndarray],
+) -> None:
+    dt = constants.TIME_DELTA
+    batch_cols["max_overspeed_m_per_s"] = max_ov
+    batch_cols["max_overspeed_km_per_h"] = 3.6 * max_ov.astype(np.float64)
+    dur = dt * (steps_int - 1)
+    safe_dur = np.where(dur == 0, 1.0, dur)
+    raw_score = 1.0 - (dt * s_sum) / (2.23 * safe_dur)
+    batch_cols["nuplan_speed_compliance"] = np.where(dur == 0, 1.0, np.where(raw_score > 0.0, raw_score, 0.0))
+
+
+def _derive_on_multiple_lanes(dist_ml: np.ndarray, cnt_ml: np.ndarray, batch_cols: dict[str, np.ndarray]) -> None:
+    t_spent = constants.TIME_DELTA * cnt_ml
+    batch_cols["distance_on_multiple_lanes"] = dist_ml
+    batch_cols["time_on_multiple_lanes"] = t_spent
+    ml_lo = 3.4 if _mode.is_math_exact() else 3.0
+    batch_cols["multiple_lanes_score"] = 1.0 * (t_spent <= 3.4) + 0.5 * (t_spent > ml_lo) * (t_spent <= 5.7)
+
+
+def _derive_driving_direction(d_on: np.ndarray, batch_cols: dict[str, np.ndarray]) -> None:
+    batch_cols["distance_into_oncoming_traffic"] = d_on
+    batch_cols["nuplan_driving_direction_compliance"] = 1.0 * (d_on <= 2.0) + 0.5 * (d_on > 2.0) * (d_on <= 6.0)
+
+
 def _reduce_vectorized_metric(key, arr, mask, b_idx, last_idx, steps_int, batch_cols):
     """Reduce one standard 2D ``(B, T)`` metric array into ``batch_cols``."""
-    dt = constants.TIME_DELTA
     if key in ("ep_len_mean", "ep_rew_mean", "sdc_progression"):
         batch_cols[key] = arr[b_idx, last_idx]
-        return
-    if key in ("log_divergence", "sdc_off_route", "sdc_wrongway"):
+    elif key in ("log_divergence", "sdc_off_route", "sdc_wrongway"):
         batch_cols[key] = np.where(mask, arr, 0.0).sum(axis=1, dtype=np.float64) / steps_int.astype(np.float64)
-        return
-    if key in ("offroad", "overlap", "at_fault_collision", "run_red_light"):
+    elif key in ("offroad", "overlap", "at_fault_collision", "run_red_light"):
         batch_cols[key] = np.where(mask, arr, -np.inf).max(axis=1).astype(arr.dtype)
-        return
-    if key == "comfort":
+    elif key == "comfort":
         batch_cols[key] = np.where(mask, arr, np.inf).min(axis=1).astype(arr.dtype)
-        return
-    if key == "progress_ratio_nuplan":
-        last = arr[b_idx, last_idx]
-        batch_cols["progress_ratio"] = last
-        batch_cols["making_progress"] = ((last >= 0.2) & (last <= np.inf)).astype(np.float32)
-        return
-    if key == "ttc":
+    elif key == "progress_ratio_nuplan":
+        _derive_progress_ratio_nuplan(arr[b_idx, last_idx], batch_cols)
+    elif key == "ttc":
         batch_cols["min_ttc"] = np.where(mask, arr, np.inf).min(axis=1).astype(arr.dtype)
         batch_cols["average_ttc"] = np.where(mask, arr, 0.0).sum(axis=1, dtype=np.float64) / steps_int.astype(
             np.float64,
@@ -245,32 +285,21 @@ def _reduce_vectorized_metric(key, arr, mask, b_idx, last_idx, steps_int, batch_
             np.where(mask, (arr >= 0.95) & (arr <= np.inf), True),
             axis=1,
         ).astype(np.float32)
-        return
-    if key == "speed_limit":
-        max_ov = np.where(mask, arr, -np.inf).max(axis=1).astype(arr.dtype)
-        batch_cols["max_overspeed_m_per_s"] = max_ov
-        batch_cols["max_overspeed_km_per_h"] = 3.6 * max_ov.astype(np.float64)
-        dur = dt * (steps_int - 1)
-        safe_dur = np.where(dur == 0, 1.0, dur)
-        s_sum = np.where(mask, arr, 0.0).sum(axis=1, dtype=np.float64)
-        raw_score = 1.0 - (dt * s_sum) / (2.23 * safe_dur)
-        batch_cols["nuplan_speed_compliance"] = np.where(
-            dur == 0,
-            1.0,
-            np.where(raw_score > 0.0, raw_score, 0.0),
+    elif key == "speed_limit":
+        _derive_speed_limit(
+            np.where(mask, arr, -np.inf).max(axis=1).astype(arr.dtype),
+            np.where(mask, arr, 0.0).sum(axis=1, dtype=np.float64),
+            steps_int,
+            batch_cols,
         )
-        return
-    if key == "on_multiple_lanes":
-        batch_cols["distance_on_multiple_lanes"] = np.where(mask, arr, 0.0).sum(axis=1, dtype=np.float64)
-        t_spent = dt * np.sum(mask & (arr > 0), axis=1)
-        batch_cols["time_on_multiple_lanes"] = t_spent
-        ml_lo = 3.4 if _mode.is_math_exact() else 3.0
-        batch_cols["multiple_lanes_score"] = 1.0 * (t_spent <= 3.4) + 0.5 * (t_spent > ml_lo) * (t_spent <= 5.7)
-        return
-    if key == "driving_direction_compliance":
-        d_on = np.where(mask, arr, 0.0).sum(axis=1, dtype=np.float64)
-        batch_cols["distance_into_oncoming_traffic"] = d_on
-        batch_cols["nuplan_driving_direction_compliance"] = 1.0 * (d_on <= 2.0) + 0.5 * (d_on > 2.0) * (d_on <= 6.0)
+    elif key == "on_multiple_lanes":
+        _derive_on_multiple_lanes(
+            np.where(mask, arr, 0.0).sum(axis=1, dtype=np.float64),
+            np.sum(mask & (arr > 0), axis=1),
+            batch_cols,
+        )
+    elif key == "driving_direction_compliance":
+        _derive_driving_direction(np.where(mask, arr, 0.0).sum(axis=1, dtype=np.float64), batch_cols)
 
 
 def _append_episode_metrics_vectorized(steps_1d, eval_metrics, episode_metrics_np, term_keys, batch_size):
@@ -286,19 +315,7 @@ def _append_episode_metrics_vectorized(steps_1d, eval_metrics, episode_metrics_n
     batch_cols = {"episode_length": steps_1d}
     for key, arr in episode_metrics_np.items():
         _reduce_vectorized_metric(key, arr[:batch_size], mask, b_idx, last_idx, steps_int, batch_cols)
-
-    term_fail = np.zeros(batch_size, dtype=bool)
-    for tk in term_keys or ():
-        if tk in batch_cols:
-            term_fail |= ~(batch_cols[tk] <= 0.0)
-    batch_cols["accuracy"] = (~term_fail).astype(np.int64)
-    batch_cols["nuplan_aggregate_score"] = nuplan_aggregate_score(batch_cols)
-    batch_cols["vmax_aggregate_score"] = vmax_aggregate_score(batch_cols)
-
-    for col_key, col_vals in batch_cols.items():
-        eval_metrics.setdefault(col_key, []).extend(col_vals.tolist())
-
-    return eval_metrics
+    return _finish_batch_cols(batch_cols, eval_metrics, term_keys, batch_size)
 
 
 @functools.lru_cache(maxsize=32)
@@ -399,7 +416,6 @@ def _consume_gpu_reduced_key(
     batch_size: int,
     batch_cols: dict[str, np.ndarray],
 ) -> int:
-    dt = constants.TIME_DELTA
     if key in (
         "ep_len_mean",
         "ep_rew_mean",
@@ -417,43 +433,24 @@ def _consume_gpu_reduced_key(
         batch_cols[key] = s_val / steps_int.astype(s_val.dtype)
         return pos + 1
     if key == "progress_ratio_nuplan":
-        last = reduced_host[pos, :batch_size]
-        batch_cols["progress_ratio"] = last
-        batch_cols["making_progress"] = ((last >= 0.2) & (last <= np.inf)).astype(np.float32)
+        _derive_progress_ratio_nuplan(reduced_host[pos, :batch_size], batch_cols)
         return pos + 1
     if key == "ttc":
-        min_ttc = reduced_host[pos, :batch_size]
         sum_ttc = reduced_host[pos + 1, :batch_size]
-        in_bnd = reduced_host[pos + 2, :batch_size]
-        batch_cols["min_ttc"] = min_ttc
+        batch_cols["min_ttc"] = reduced_host[pos, :batch_size]
         batch_cols["average_ttc"] = sum_ttc / steps_int.astype(sum_ttc.dtype)
-        batch_cols["ttc_within_bound"] = in_bnd.astype(np.float32)
+        batch_cols["ttc_within_bound"] = reduced_host[pos + 2, :batch_size].astype(np.float32)
         return pos + 3
     if key == "speed_limit":
-        max_ov = reduced_host[pos, :batch_size]
-        s_sum = reduced_host[pos + 1, :batch_size]
-        batch_cols["max_overspeed_m_per_s"] = max_ov
-        batch_cols["max_overspeed_km_per_h"] = 3.6 * max_ov.astype(np.float64)
-        dur = dt * (steps_int - 1)
-        safe_dur = np.where(dur == 0, 1.0, dur)
-        raw_score = 1.0 - (dt * s_sum) / (2.23 * safe_dur)
-        batch_cols["nuplan_speed_compliance"] = np.where(dur == 0, 1.0, np.where(raw_score > 0.0, raw_score, 0.0))
+        _derive_speed_limit(reduced_host[pos, :batch_size], reduced_host[pos + 1, :batch_size], steps_int, batch_cols)
         return pos + 2
     if key == "on_multiple_lanes":
-        dist_ml = reduced_host[pos, :batch_size]
-        cnt_ml = reduced_host[pos + 1, :batch_size].astype(np.int64)
-        t_spent = dt * cnt_ml
-        batch_cols["distance_on_multiple_lanes"] = dist_ml
-        batch_cols["time_on_multiple_lanes"] = t_spent
-        ml_lo = 3.4 if _mode.is_math_exact() else 3.0
-        batch_cols["multiple_lanes_score"] = 1.0 * (t_spent <= 3.4) + 0.5 * (t_spent > ml_lo) * (t_spent <= 5.7)
+        _derive_on_multiple_lanes(
+            reduced_host[pos, :batch_size], reduced_host[pos + 1, :batch_size].astype(np.int64), batch_cols,
+        )
         return pos + 2
     if key == "driving_direction_compliance":
-        d_on = reduced_host[pos, :batch_size]
-        batch_cols["distance_into_oncoming_traffic"] = d_on
-        batch_cols["nuplan_driving_direction_compliance"] = (
-            1.0 * (d_on <= 2.0) + 0.5 * (d_on > 2.0) * (d_on <= 6.0)
-        )
+        _derive_driving_direction(reduced_host[pos, :batch_size], batch_cols)
         return pos + 1
     return pos
 
@@ -474,18 +471,7 @@ def _finalize_gpu_reduced_metrics(
     pos = 0
     for key in orig_keys:
         pos = _consume_gpu_reduced_key(key, reduced_arr, pos, steps_int, batch_size, batch_cols)
-
-    term_fail = np.zeros(batch_size, dtype=bool)
-    for tk in term_keys or ():
-        if tk in batch_cols:
-            term_fail |= ~(batch_cols[tk] <= 0.0)
-    batch_cols["accuracy"] = (~term_fail).astype(np.int64)
-    batch_cols["nuplan_aggregate_score"] = nuplan_aggregate_score(batch_cols)
-    batch_cols["vmax_aggregate_score"] = vmax_aggregate_score(batch_cols)
-
-    for col_key, col_vals in batch_cols.items():
-        eval_metrics.setdefault(col_key, []).extend(col_vals.tolist())
-    return eval_metrics
+    return _finish_batch_cols(batch_cols, eval_metrics, term_keys, batch_size)
 
 
 def append_episode_metrics(steps_done, eval_metrics, episode_metrics, term_keys, batch_size):

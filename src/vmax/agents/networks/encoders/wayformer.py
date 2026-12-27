@@ -15,6 +15,7 @@ from flax import linen as nn
 from vmax import mode as _mode
 from vmax.agents import datatypes
 from vmax.agents.networks import encoders
+from vmax.agents.networks.encoders.embedding_utils import encode_five_modalities
 
 
 _MODALITY_ATTN_NAMES = (
@@ -437,110 +438,18 @@ class WayformerEncoder(nn.Module):
 
     @nn.compact
     def __call__(self, obs: jax.Array) -> jax.Array:
-        """Forward pass of the Wayformer encoder.
-
-        Args:
-            obs: Input observation tensor.
-
-        Returns:
-            Output encoded tensor.
-
-        """
-        features, masks = self.unflatten_fn(obs)
-
-        sdc_traj_features, other_traj_features, rg_features, tl_features, gps_path_features = features
-        sdc_traj_valid_mask, other_traj_valid_mask, rg_valid_mask, tl_valid_mask = masks
-
-        num_objects, timestep_agent = other_traj_features.shape[-3:-1]
-        num_roadgraph = rg_features.shape[-2]
-        target_len = gps_path_features.shape[-2]
-        num_light, timestep_tl = tl_features.shape[-3:-1]
-
-        # Latent encoding - Projection (Page 3 paper)
-        # We found the simple transformation Projection(xi) = relu(Wxi + b)
-        # Latent encoding
-        sdc_traj_encoding = encoders.build_mlp_embedding(
-            sdc_traj_features,
-            self.dk,
-            self.embedding_layer_sizes,
-            self.embedding_activation,
-            "sdc_traj_enc",
-        )
-        other_traj_encoding = encoders.build_mlp_embedding(
-            other_traj_features,
-            self.dk,
-            self.embedding_layer_sizes,
-            self.embedding_activation,
-            "other_traj_enc",
-        )
-        rg_encoding = encoders.build_mlp_embedding(
-            rg_features,
-            self.dk,
-            self.embedding_layer_sizes,
-            self.embedding_activation,
-            "rg_enc",
-        )
-        tl_encoding = encoders.build_mlp_embedding(
-            tl_features,
-            self.dk,
-            self.embedding_layer_sizes,
-            self.embedding_activation,
-            "tl_enc",
-        )
-        gps_path_encoding = encoders.build_mlp_embedding(
-            gps_path_features,
-            self.dk,
-            self.embedding_layer_sizes,
-            self.embedding_activation,
-            "gps_path_enc",
-        )
-
-        # Positional Encoding - Page 3 paper (cast to compute_dtype; master params stay FP32)
+        """Forward pass of the Wayformer encoder."""
         compute_dtype = _mode.get_compute_dtype()
-        sdc_traj_encoding += jnp.expand_dims(
-            self.param("sdc_traj_pe", init.normal(), (1, timestep_agent, self.dk)).astype(compute_dtype),
-            0,
-        )
-        other_traj_encoding += jnp.expand_dims(
-            self.param("other_traj_pe", init.normal(), (num_objects, timestep_agent, self.dk)).astype(compute_dtype),
-            0,
-        )
-        rg_encoding += jnp.expand_dims(
-            self.param("rg_pe", init.normal(), (num_roadgraph, self.dk)).astype(compute_dtype),
-            0,
-        )
-        tl_encoding += jnp.expand_dims(
-            self.param("tj_pe", init.normal(), (num_light, timestep_tl, self.dk)).astype(compute_dtype),
-            0,
-        )
-        gps_path_encoding += jnp.expand_dims(
-            self.param("gps_path_pe", init.normal(), (target_len, self.dk)).astype(compute_dtype),
-            0,
+        encs, masks = encode_five_modalities(
+            self,
+            obs,
+            self.unflatten_fn,
+            self.dk,
+            self.embedding_layer_sizes,
+            self.embedding_activation,
+            add_temporal_pe=True,
         )
 
-        # Temporal Encoding
-        temp_pe_agents = self.param("temp_pe_agents", init.normal(), (timestep_agent,)).astype(compute_dtype)
-        temp_pe_tl = self.param("temp_pe_tl", init.normal(), (timestep_tl,)).astype(compute_dtype)
-        sdc_traj_encoding += temp_pe_agents[None, None, :, None]
-        other_traj_encoding += temp_pe_agents[None, None, :, None]
-        tl_encoding += temp_pe_tl[None, None, :, None]
-
-        # Rearrange embeddings with temporal dim
-        sdc_traj_encoding = sdc_traj_encoding.reshape(sdc_traj_encoding.shape[0], -1, sdc_traj_encoding.shape[-1])
-        other_traj_encoding = other_traj_encoding.reshape(
-            other_traj_encoding.shape[0],
-            -1,
-            other_traj_encoding.shape[-1],
-        )
-        tl_encoding = tl_encoding.reshape(tl_encoding.shape[0], -1, tl_encoding.shape[-1])
-
-        # Masks
-        sdc_traj_valid_mask = sdc_traj_valid_mask.reshape(sdc_traj_valid_mask.shape[0], -1)
-        other_traj_valid_mask = other_traj_valid_mask.reshape(other_traj_valid_mask.shape[0], -1)
-        tl_valid_mask = tl_valid_mask.reshape(tl_valid_mask.shape[0], -1)
-        gps_path_mask = jnp.ones(gps_path_encoding.shape[:-1])
-
-        # Only self attention mechanism in wayformer
         self_attn = partial(
             WayformerAttention,
             num_latents=self.num_latents,
@@ -564,103 +473,30 @@ class WayformerEncoder(nn.Module):
             )
         )
 
-        # Early Fusion - fuse after attention for all types of features
         if self.fusion_type == "early":
-            # Concat the embeddings then apply self attention on the input concatenated
-            concat_embeddings = jnp.concatenate(
-                [sdc_traj_encoding, other_traj_encoding, rg_encoding, tl_encoding, gps_path_encoding],
-                axis=1,
-            )
-            concat_masks = jnp.concatenate(
-                [
-                    sdc_traj_valid_mask,
-                    other_traj_valid_mask,
-                    rg_valid_mask,
-                    tl_valid_mask,
-                    gps_path_mask,
-                ],
-                axis=1,
-            )
             output = self_attn(depth=self.attention_depth, name="concat_attention")(
-                concat_embeddings,
-                concat_masks,
+                jnp.concatenate(encs, axis=1),
+                jnp.concatenate(masks, axis=1),
             )
-
-        elif self.fusion_type == "late":
+        else:
+            mod_masks = (*masks[:4], None)
             if use_batched_modalities:
                 lat_b = _run_batched_modality_attentions(
-                    (sdc_traj_encoding, other_traj_encoding, rg_encoding, tl_encoding, gps_path_encoding),
-                    (sdc_traj_valid_mask, other_traj_valid_mask, rg_valid_mask, tl_valid_mask, None),
-                    [params[name] for name in _MODALITY_ATTN_NAMES],
-                    self.attention_depth,
-                    self.latent_num_heads,
-                    self.latent_head_features,
-                    compute_dtype,
+                    encs, mod_masks, [params[name] for name in _MODALITY_ATTN_NAMES],
+                    self.attention_depth, self.latent_num_heads, self.latent_head_features, compute_dtype,
                 )
-                return lat_b.mean(axis=(0, 2))
-
-            # Late Fusion - fuse after attention for all types of features
-            # Self attention all features embeddings
-            output_sdc_traj = self_attn(depth=self.attention_depth, name="sdc_traj_attention")(
-                sdc_traj_encoding,
-                sdc_traj_valid_mask,
-            )
-            output_other_traj = self_attn(depth=self.attention_depth, name="other_traj_attention")(
-                other_traj_encoding,
-                other_traj_valid_mask,
-            )
-            output_rg = self_attn(depth=self.attention_depth, name="rg_attention")(rg_encoding, rg_valid_mask)
-            output_tl = self_attn(depth=self.attention_depth, name="tl_attention")(tl_encoding, tl_valid_mask)
-            output_gps_path = self_attn(depth=self.attention_depth, name="gps_path_attention")(gps_path_encoding)
-
-            # [B,M,D]
-            output = jnp.concatenate(
-                [output_sdc_traj, output_other_traj, output_rg, output_tl, output_gps_path],
-                axis=-2,
-            )
-
-        elif self.fusion_type == "hierarchical":
-            if use_batched_modalities:
-                lat_b = _run_batched_modality_attentions(
-                    (sdc_traj_encoding, other_traj_encoding, rg_encoding, tl_encoding, gps_path_encoding),
-                    (sdc_traj_valid_mask, other_traj_valid_mask, rg_valid_mask, tl_valid_mask, None),
-                    [params[name] for name in _MODALITY_ATTN_NAMES],
-                    self.attention_depth,
-                    self.latent_num_heads,
-                    self.latent_head_features,
-                    compute_dtype,
-                )
-                output = jnp.transpose(lat_b, (1, 0, 2, 3)).reshape(
-                    sdc_traj_encoding.shape[0],
-                    5 * self.num_latents,
-                    -1,
-                )
+                if self.fusion_type == "late":
+                    return lat_b.mean(axis=(0, 2))
+                output = jnp.transpose(lat_b, (1, 0, 2, 3)).reshape(encs[0].shape[0], 5 * self.num_latents, -1)
             else:
-                # Do both attention for each features + self attention after concatenation
-                output_sdc_traj = self_attn(depth=self.attention_depth, name="sdc_traj_attention")(
-                    sdc_traj_encoding,
-                    sdc_traj_valid_mask,
-                )
-                output_other_traj = self_attn(depth=self.attention_depth, name="other_traj_attention")(
-                    other_traj_encoding,
-                    other_traj_valid_mask,
-                )
-                output_rg = self_attn(depth=self.attention_depth, name="rg_attention")(rg_encoding, rg_valid_mask)
-                output_tl = self_attn(depth=self.attention_depth, name="tl_attention")(tl_encoding, tl_valid_mask)
-                output_gps_path = self_attn(depth=self.attention_depth, name="gps_path_attention")(gps_path_encoding)
-
-                # [B,M,D]
                 output = jnp.concatenate(
-                    [output_sdc_traj, output_other_traj, output_rg, output_tl, output_gps_path],
+                    [
+                        self_attn(depth=self.attention_depth, name=name)(enc, m)
+                        for name, enc, m in zip(_MODALITY_ATTN_NAMES, encs, mod_masks, strict=True)
+                    ],
                     axis=-2,
                 )
+            if self.fusion_type == "hierarchical":
+                output = self_attn(depth=self.attention_depth, name="concat_attention")(output, None)
 
-            # Self attention after concatenation of single attention per features
-            output = self_attn(depth=self.attention_depth, name="concat_attention")(
-                output,
-                None,
-            )
-
-        # average over latent dimensions
-        output = output.mean(axis=1)
-        return output
+        return output.mean(axis=1)

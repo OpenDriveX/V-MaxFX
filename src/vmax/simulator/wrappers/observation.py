@@ -207,45 +207,17 @@ class ObservationWrapper(Wrapper):
         # Return total size
         return sdc_size + other_objects_size + roadgraph_size + traffic_lights_size + path_target_size
 
+    def _flatten_and_concat_obs(self, features: tuple[jax.Array, ...], batch_dims: tuple[int, ...]) -> jax.Array:
+        flat = [jnp.reshape(m, (*batch_dims, -1)) for m in features]
+        return jnp.concatenate(flat, axis=len(batch_dims))
+
     def observe(self, simulator_state: datatypes.SimulatorState, key: jax.Array = None) -> jax.Array:
-        """Generate observation vector from simulator state.
-
-        This method extracts features from the simulator state and concatenates them
-        into a single flat vector for use by agents. The features include:
-        - SDC trajectory features
-        - Other agents' trajectory features
-        - Roadgraph features
-        - Traffic light features
-        - GPS path features
-
-        Args:
-            simulator_state: Current simulator state.
-            key: Random key for observation noise. If None, no noise will be added.
-
-        Returns:
-            A flattened array containing all observation features concatenated.
-
-        """
+        """Generate observation vector from simulator state."""
         with _mode.precision_mode(_mode.get_precision_mode(self._precision_mode)):
             features = self._features_extractor.extract_features(simulator_state, key)
-
         if not self._flatten_observation:
             return features
-
-        sdc_traj_matrix, other_traj_matrix, rg_matrix, tl_matrix, gps_path_matrix = features
-
-        # Features reshape by batch dimension - and flatten
-        sdc_traj_matrix = jnp.reshape(sdc_traj_matrix, (*simulator_state.batch_dims, -1))
-        other_traj_matrix = jnp.reshape(other_traj_matrix, (*simulator_state.batch_dims, -1))
-        rg_matrix = jnp.reshape(rg_matrix, (*simulator_state.batch_dims, -1))
-        tl_matrix = jnp.reshape(tl_matrix, (*simulator_state.batch_dims, -1))
-        gps_path_matrix = jnp.reshape(gps_path_matrix, (*simulator_state.batch_dims, -1))
-
-        # Flatten all the matrices
-        return jnp.concatenate(
-            [sdc_traj_matrix, other_traj_matrix, rg_matrix, tl_matrix, gps_path_matrix],
-            axis=len(simulator_state.batch_dims),
-        )
+        return self._flatten_and_concat_obs(features, simulator_state.batch_dims)
 
     def _observe_with_max_rg_sq(
         self,
@@ -265,18 +237,7 @@ class ObservationWrapper(Wrapper):
 
         if not self._flatten_observation:
             return features, max_rg_sq
-
-        sdc_traj_matrix, other_traj_matrix, rg_matrix, tl_matrix, gps_path_matrix = features
-        sdc_traj_matrix = jnp.reshape(sdc_traj_matrix, (*simulator_state.batch_dims, -1))
-        other_traj_matrix = jnp.reshape(other_traj_matrix, (*simulator_state.batch_dims, -1))
-        rg_matrix = jnp.reshape(rg_matrix, (*simulator_state.batch_dims, -1))
-        tl_matrix = jnp.reshape(tl_matrix, (*simulator_state.batch_dims, -1))
-        gps_path_matrix = jnp.reshape(gps_path_matrix, (*simulator_state.batch_dims, -1))
-        obs = jnp.concatenate(
-            [sdc_traj_matrix, other_traj_matrix, rg_matrix, tl_matrix, gps_path_matrix],
-            axis=len(simulator_state.batch_dims),
-        )
-        return obs, max_rg_sq
+        return self._flatten_and_concat_obs(features, simulator_state.batch_dims), max_rg_sq
 
     def _observe_with_grid_cache(
         self,

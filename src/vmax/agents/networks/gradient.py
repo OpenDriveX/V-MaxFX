@@ -47,6 +47,28 @@ def flat_pmean(flat_grad: jax.Array, pmap_axis_name: str | None) -> jax.Array:
     return jax.lax.pmean(flat_grad, axis_name=pmap_axis_name)
 
 
+def _flat_adam_update(
+    flat_g: jax.Array,
+    opt_state: FlatAdamState,
+    learning_rate: float | Callable[[jax.Array], jax.Array],
+    b1: float,
+    b2: float,
+    eps: float,
+) -> tuple[jax.Array, FlatAdamState]:
+    dtype = flat_g.dtype
+    one = jnp.asarray(1.0, dtype=dtype)
+    b1_a, b2_a, eps_a = jnp.asarray(b1, dtype=dtype), jnp.asarray(b2, dtype=dtype), jnp.asarray(eps, dtype=dtype)
+    lr_a = jnp.asarray(learning_rate(opt_state.count) if callable(learning_rate) else learning_rate, dtype=dtype)
+    max_i32 = jnp.int32(jnp.iinfo(jnp.int32).max)
+    count = jnp.where(opt_state.count < max_i32, opt_state.count + jnp.int32(1), opt_state.count)
+    mu = b1_a * opt_state.mu + (one - b1_a) * flat_g
+    nu = b2_a * opt_state.nu + (one - b2_a) * (flat_g * flat_g)
+    m_hat = mu / (one - b1_a**count)
+    v_hat = nu / (one - b2_a**count)
+    updates = (-lr_a) * (m_hat / (jnp.sqrt(v_hat) + eps_a))
+    return updates, FlatAdamState(count=count, mu=mu, nu=nu)
+
+
 def flat_adam_step(
     flat_params: jax.Array,
     flat_grads: jax.Array,
@@ -60,24 +82,10 @@ def flat_adam_step(
     tau: float | None = None,
 ):
     """Fused single-kernel Adam update + parameter apply (+ optional target EMA)."""
-    dtype = flat_params.dtype
-    b1_a = jnp.asarray(b1, dtype=dtype)
-    b2_a = jnp.asarray(b2, dtype=dtype)
-    eps_a = jnp.asarray(eps, dtype=dtype)
-    step_lr = learning_rate(opt_state.count) if callable(learning_rate) else learning_rate
-    lr_a = jnp.asarray(step_lr, dtype=dtype)
-
-    max_i32 = jnp.int32(jnp.iinfo(jnp.int32).max)
-    count = jnp.where(opt_state.count < max_i32, opt_state.count + jnp.int32(1), opt_state.count)
-    mu = b1_a * opt_state.mu + (jnp.asarray(1.0, dtype=dtype) - b1_a) * flat_grads
-    nu = b2_a * opt_state.nu + (jnp.asarray(1.0, dtype=dtype) - b2_a) * (flat_grads * flat_grads)
-    m_hat = mu / (jnp.asarray(1.0, dtype=dtype) - b1_a**count)
-    v_hat = nu / (jnp.asarray(1.0, dtype=dtype) - b2_a**count)
-    updates = (-lr_a) * (m_hat / (jnp.sqrt(v_hat) + eps_a))
-    new_params = flat_params + updates
-    new_state = FlatAdamState(count=count, mu=mu, nu=nu)
-
+    updates, new_state = _flat_adam_update(flat_grads, opt_state, learning_rate, b1, b2, eps)
+    new_params = flat_params + updates.astype(flat_params.dtype)
     if target_flat_params is not None and tau is not None:
+        dtype = flat_params.dtype
         tau_a = jnp.asarray(tau, dtype=dtype)
         new_target = tau_a * new_params + (jnp.asarray(1.0, dtype=dtype) - tau_a) * target_flat_params
         return new_params, new_target, new_state
@@ -112,21 +120,8 @@ class FlatAdamOptimizer:
             return fallback.update(updates, state, params)
         del params
         flat_g, unravel = flatten_util.ravel_pytree(updates)
-        dtype = flat_g.dtype
-        b1_a = jnp.asarray(self.b1, dtype=dtype)
-        b2_a = jnp.asarray(self.b2, dtype=dtype)
-        eps_a = jnp.asarray(self.eps, dtype=dtype)
-        step_lr = self.learning_rate(state.count) if callable(self.learning_rate) else self.learning_rate
-        lr_a = jnp.asarray(step_lr, dtype=dtype)
-
-        max_i32 = jnp.int32(jnp.iinfo(jnp.int32).max)
-        count = jnp.where(state.count < max_i32, state.count + jnp.int32(1), state.count)
-        mu = b1_a * state.mu + (jnp.asarray(1.0, dtype=dtype) - b1_a) * flat_g
-        nu = b2_a * state.nu + (jnp.asarray(1.0, dtype=dtype) - b2_a) * (flat_g * flat_g)
-        m_hat = mu / (jnp.asarray(1.0, dtype=dtype) - b1_a**count)
-        v_hat = nu / (jnp.asarray(1.0, dtype=dtype) - b2_a**count)
-        flat_step = -lr_a * (m_hat / (jnp.sqrt(v_hat) + eps_a))
-        return unravel(flat_step), FlatAdamState(count=count, mu=mu, nu=nu)
+        flat_step, new_state = _flat_adam_update(flat_g, state, self.learning_rate, self.b1, self.b2, self.eps)
+        return unravel(flat_step), new_state
 
 
 def flat_adam(

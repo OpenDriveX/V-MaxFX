@@ -148,6 +148,295 @@ __device__ __forceinline__ float rel_angle_f32(float rdx, float rdy, float ca, f
   return acosf(dot);
 }
 
+__device__ __forceinline__ bool non_sdc_valid_at(
+    const uint8_t* __restrict__ log_v, int64_t obj_base, int32_t t0, int32_t t, int32_t allow_injection) {
+  if (allow_injection || t <= t0) return log_v[obj_base + t] != 0;
+  for (int32_t tau = t0; tau <= t; ++tau) {
+    if (!log_v[obj_base + tau]) return false;
+  }
+  return true;
+}
+
+__device__ __forceinline__ void eval_ego_corners_4(
+    float ex, float ey, float el, float ew, float ca, float sa, float* cx, float* cy) {
+  const float hl = el * 0.5f, hw = ew * 0.5f;
+  const float lc = hl * ca, ls = hl * sa, wc = hw * ca, ws = hw * sa;
+  cx[0] = (lc + ws) + ex; cy[0] = (ls - wc) + ey;
+  cx[1] = (lc - ws) + ex; cy[1] = (ls + wc) + ey;
+  cx[2] = (-lc - ws) + ex; cy[2] = (-ls + wc) + ey;
+  cx[3] = (-lc + ws) + ex; cy[3] = (-ls - wc) + ey;
+}
+
+template <bool USE_PRIOR>
+__device__ __forceinline__ float eval_ed_offroad_4(
+    const float* cx, const float* cy, const int32_t* ed_idx, int64_t base_p,
+    const float* rg_x, const float* rg_y, const float* rg_dx, const float* rg_dy,
+    const int32_t* rg_ids, const float* prior_dx = nullptr, const float* prior_dy = nullptr,
+    const uint8_t* prior_same = nullptr) {
+  bool any_off = false;
+  #pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    const int32_t ie = ed_idx[c];
+    const float nx = rg_x[base_p + ie], ny = rg_y[base_p + ie];
+    const float nvx = rg_dx[base_p + ie], nvy = rg_dy[base_p + ie];
+    float pvx, pvy;
+    bool psame;
+    if constexpr (USE_PRIOR) {
+      pvx = prior_dx[base_p + ie];
+      pvy = prior_dy[base_p + ie];
+      psame = (prior_same[base_p + ie] != 0);
+    } else {
+      const int32_t ip = (ie > 0) ? (ie - 1) : 0;
+      pvx = rg_dx[base_p + ip];
+      pvy = rg_dy[base_p + ip];
+      psame = (rg_ids[base_p + ie] == rg_ids[base_p + ip]);
+    }
+    const float tex = cx[c] - nx, tey = cy[c] - ny;
+    const float cp = tex * nvy - tey * nvx;
+    const float cp_prior = tex * pvy - tey * pvx;
+    const float chosen = (psame && (cp_prior < cp)) ? cp_prior : cp;
+    const float dx = nx - cx[c], dy = ny - cy[c];
+    if (sqrtf(dx * dx + dy * dy) * sign_f32(chosen) > 0.0f) any_off = true;
+  }
+  return any_off ? 1.0f : 0.0f;
+}
+
+template <bool FULL_SIM>
+__device__ __forceinline__ void warp_eval_kinematics(
+    int32_t lane, int32_t b, int32_t N, int32_t T, int32_t sdc_idx, int32_t has_sdc,
+    int32_t t_cur, int32_t t_dim, int32_t t0, int32_t allow_injection,
+    float xa, float ya, float vxa, float vya, float eyaw, float el, float ew, float ca, float sa,
+    const float* sdc_buf, int64_t sb,
+    const float* log_x, const float* log_y, const float* log_vx, const float* log_vy,
+    const float* log_yaw, const float* log_l, const float* log_w, const uint8_t* log_v,
+    const uint8_t* is_sdc, const int32_t* obj_types,
+    uint32_t& any_ov_out, int32_t& af_cert_out, int32_t& af_lat_out, float& min_ttc_out) {
+  const float hla = 0.5f * fabsf(el), hwa = 0.5f * fabsf(ew);
+  const float ra_bound = hla + hwa;
+  const float rear_x = xa - (el * 0.4f) * ca, rear_y = ya - (el * 0.4f) * sa;
+  const float bump_x = xa + (el * 0.5f) * ca, bump_y = ya + (el * 0.5f) * sa;
+  const bool ego_stopped = (vxa * vxa + vya * vya) < 2.5e-3f;
+  const bool ego_nonzero = (hla > 0.0f) && (hwa > 0.0f);
+  const int64_t b_obj = static_cast<int64_t>(b) * N;
+
+  uint32_t ov_hit = 0u;
+  int32_t af_cert = 0, af_lat = 0;
+  float min_ttc = 5.0f;
+
+  for (int32_t j = lane; j < N; j += 32) {
+    const bool is_self = (j == sdc_idx);
+    const bool is_sdc_j = (is_sdc[b_obj + j] != 0);
+    if (is_self && is_sdc_j) continue;
+
+    const int64_t jbase = (b_obj + j) * T;
+    const int64_t joff = jbase + t_cur;
+    if constexpr (FULL_SIM) {
+      if (!log_v[joff]) continue;
+    } else {
+      const uint8_t jv = (is_self && has_sdc)
+          ? (sdc_buf[sb + 5 * T + t_cur] != 0.0f ? 1u : 0u)
+          : (non_sdc_valid_at(log_v, jbase, t0, t_cur, allow_injection) ? 1u : 0u);
+      if (!jv) continue;
+    }
+
+    const bool use_sdc_ego = !FULL_SIM && is_self && (has_sdc != 0);
+    const float xb = use_sdc_ego ? xa : log_x[joff];
+    const float yb = use_sdc_ego ? ya : log_y[joff];
+    const float vxb = use_sdc_ego ? vxa : log_vx[joff];
+    const float vyb = use_sdc_ego ? vya : log_vy[joff];
+    const float yawb = use_sdc_ego ? eyaw : log_yaw[joff];
+    const int64_t jdim = FULL_SIM ? joff : (jbase + t_dim);
+    const float lb = log_l[jdim], wb = log_w[jdim];
+    const float hlb = 0.5f * fabsf(lb), hwb = 0.5f * fabsf(wb);
+    const float cb = cosf(yawb), sb_ang = sinf(yawb);
+
+    bool hit_ov = false;
+    if (has_sdc && !is_self && ego_nonzero && hlb > 0.0f && hwb > 0.0f) {
+      const float r_sum = ra_bound + hlb + hwb + 1e-3f;
+      if (fabsf(xb - xa) <= r_sum && fabsf(yb - ya) <= r_sum) {
+        hit_ov = rel_center_overlap_1v1(xa, ya, hla, hwa, ca, sa, xb, yb, hlb, hwb, cb, sb_ang);
+        if (hit_ov && !is_sdc_j) ov_hit = 1u;
+      }
+    }
+
+    if (hit_ov && !is_self && j >= 1) {
+      const int32_t ot = obj_types[b_obj + j];
+      const bool is_vru = (ot == 2) || (ot == 3);
+      const bool j_stopped = (vxb * vxb + vyb * vyb) < 2.5e-3f;
+      if (is_vru || j_stopped) {
+        af_cert += 1;
+      } else if (!ego_stopped) {
+        const float rel_ang = rel_angle_f32(xb - rear_x, yb - rear_y, ca, sa);
+        const bool is_rear = (rel_ang > kDeg150Rad);
+        const bool is_front = upstream_corner_overlap_1v1(bump_x, bump_y, 0.0f, ew, eyaw, xb, yb, lb, wb, yawb);
+        if (is_front) af_cert += 1;
+        else if (!is_rear) af_lat += 1;
+      }
+    }
+
+    if (!is_self && ego_nonzero && hlb > 0.0f && hwb > 0.0f) {
+      const float rel_ang = rel_angle_f32(xb - rear_x, yb - rear_y, ca, sa);
+      if (rel_ang < kDeg30Rad) {
+        const float r_cc = fabsf(ca * cb + sa * sb_ang), r_cs = fabsf(ca * sb_ang - sa * cb);
+        const float r1 = hla + hlb * r_cc + hwb * r_cs, r2 = hwa + hlb * r_cs + hwb * r_cc;
+        const float r3 = hlb + hla * r_cc + hwa * r_cs, r4 = hwb + hla * r_cs + hwa * r_cc;
+        const float dx0 = xb - xa, dy0 = yb - ya, dvx = vxb - vxa, dvy = vyb - vya;
+        const float a1 = dx0 * ca + dy0 * sa, b1 = dvx * ca + dvy * sa;
+        const float a2 = -dx0 * sa + dy0 * ca, b2 = -dvx * sa + dvy * ca;
+        const float a3 = dx0 * cb + dy0 * sb_ang, b3 = dvx * cb + dvy * sb_ang;
+        const float a4 = -dx0 * sb_ang + dy0 * cb, b4 = -dvx * sb_ang + dvy * cb;
+        for (int k = 0; k < 50; ++k) {
+          const float tk = static_cast<float>(k) * kTimeDelta;
+          if (tk >= min_ttc) break;
+          if (fabsf(a1 + b1 * tk) < r1 && fabsf(a2 + b2 * tk) < r2 &&
+              fabsf(a3 + b3 * tk) < r3 && fabsf(a4 + b4 * tk) < r4) {
+            min_ttc = tk;
+            break;
+          }
+        }
+      }
+    }
+  }
+  any_ov_out = __ballot_sync(0xFFFFFFFFu, ov_hit != 0u);
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    af_cert += __shfl_down_sync(0xFFFFFFFFu, af_cert, off);
+    af_lat += __shfl_down_sync(0xFFFFFFFFu, af_lat, off);
+    min_ttc = fminf(min_ttc, __shfl_down_sync(0xFFFFFFFFu, min_ttc, off));
+  }
+  af_cert_out = af_cert;
+  af_lat_out = af_lat;
+  min_ttc_out = min_ttc;
+}
+
+template <bool FROM_SDC_BUF>
+__device__ __forceinline__ void warp_eval_comfort_window(
+    int32_t lane, int32_t c_start, int32_t T, int64_t off_base,
+    const float* yaw_p, const float* vx_p, const float* vy_p, const uint8_t* v_p,
+    float* s_cmf_uy, float* s_cmf_tv, float* s_cmf_lv,
+    int32_t need_rew, float* out_v, uint8_t* out_m, float* out_rew) {
+  uint32_t cmf_valid_lane = 1u;
+  if (lane < 10) {
+    const int32_t kt = c_start + lane;
+    const float yk = FROM_SDC_BUF ? yaw_p[off_base + 4 * T + kt] : yaw_p[off_base + kt];
+    const float vxk = FROM_SDC_BUF ? vx_p[off_base + 2 * T + kt] : vx_p[off_base + kt];
+    const float vyk = FROM_SDC_BUF ? vy_p[off_base + 3 * T + kt] : vy_p[off_base + kt];
+    const float ck = cosf(yk), sk = sinf(yk);
+    s_cmf_uy[lane] = yk;
+    s_cmf_tv[lane] = -sk * vxk + ck * vyk;
+    s_cmf_lv[lane] = ck * vxk + sk * vyk;
+    if (!FROM_SDC_BUF && v_p != nullptr) cmf_valid_lane = v_p[off_base + kt] ? 1u : 0u;
+  }
+  const uint32_t cmf_v_ballot = FROM_SDC_BUF ? 0x3FFu : __ballot_sync(0xFFFFFFFFu, cmf_valid_lane != 0u);
+  __syncwarp();
+  if (lane == 0) {
+    float adj = 0.0f, prev_y = s_cmf_uy[0];
+    for (int k = 1; k < 10; ++k) {
+      const float cur_y = s_cmf_uy[k];
+      adj += nearbyintf((cur_y - prev_y) / kTwoPi);
+      prev_y = cur_y;
+      s_cmf_uy[k] = cur_y - kTwoPi * adj;
+    }
+    const float d1_c2 = __uint_as_float(0x27278ddeu);
+    const float d2_p = __uint_as_float(0x41e49249u);
+    const float d2_m = __uint_as_float(0xc1649249u);
+    const float d2_c = __uint_as_float(0xc1e49249u);
+    float max_abs_lat_a = 0.0f, min_lon_a = INFINITY, max_lon_a = -INFINITY;
+    float max_abs_jerk = 0.0f, max_abs_yr = 0.0f, max_abs_ya = 0.0f;
+    for (int k = 0; k < 6; ++k) {
+      float la = -2.0f * s_cmf_tv[k] - s_cmf_tv[k + 1] + d1_c2 * s_cmf_tv[k + 2] + s_cmf_tv[k + 3] + 2.0f * s_cmf_tv[k + 4];
+      float lo = -2.0f * s_cmf_lv[k] - s_cmf_lv[k + 1] + d1_c2 * s_cmf_lv[k + 2] + s_cmf_lv[k + 3] + 2.0f * s_cmf_lv[k + 4];
+      float jk = d2_p * s_cmf_lv[k] + d2_m * s_cmf_lv[k + 1] + d2_c * s_cmf_lv[k + 2] + d2_m * s_cmf_lv[k + 3] + d2_p * s_cmf_lv[k + 4];
+      float yr = -2.0f * s_cmf_uy[k] - s_cmf_uy[k + 1] + d1_c2 * s_cmf_uy[k + 2] + s_cmf_uy[k + 3] + 2.0f * s_cmf_uy[k + 4];
+      float ya = d2_p * s_cmf_uy[k] + d2_m * s_cmf_uy[k + 1] + d2_c * s_cmf_uy[k + 2] + d2_m * s_cmf_uy[k + 3] + d2_p * s_cmf_uy[k + 4];
+      max_abs_lat_a = fmaxf_nan(max_abs_lat_a, fabsf(la));
+      min_lon_a = fminf_nan(min_lon_a, lo);
+      max_lon_a = fmaxf_nan(max_lon_a, lo);
+      max_abs_jerk = fmaxf_nan(max_abs_jerk, fabsf(jk));
+      max_abs_yr = fmaxf_nan(max_abs_yr, fabsf(yr));
+      max_abs_ya = fmaxf_nan(max_abs_ya, fabsf(ya));
+    }
+    const bool comf_ok = (max_abs_lat_a <= 2.0f) && (min_lon_a >= -4.05f) && (max_lon_a <= 2.40f) &&
+                         (max_abs_jerk <= 8.3f) && (max_abs_ya <= 2.2f) && (max_abs_yr <= 0.95f);
+    *out_v = comf_ok ? 1.0f : 0.0f;
+    if (out_m != nullptr) *out_m = ((cmf_v_ballot & 0x3FFu) == 0x3FFu) ? 1u : 0u;
+    if (out_rew != nullptr) {
+      if (need_rew) {
+        float v0 = expf(-fmaxf_nan(0.0f, max_abs_lat_a - 2.0f));
+        float v1 = expf(-fmaxf_nan(0.0f, -min_lon_a - 4.05f)) * expf(-fmaxf_nan(0.0f, max_lon_a - 2.40f));
+        float v2 = expf(-fmaxf_nan(0.0f, max_abs_jerk - 8.3f));
+        float v3 = expf(-fmaxf_nan(0.0f, max_abs_ya - 2.2f));
+        float v4 = expf(-fmaxf_nan(0.0f, max_abs_yr - 0.95f));
+        float w0 = expf(-v0), w1 = expf(-v1), w2 = expf(-v2), w3 = expf(-v3), w4 = expf(-v4);
+        *out_rew = (v0 * w0 + v1 * w1 + v2 * w2 + v3 * w3 + v4 * w4) / (w0 + w1 + w2 + w3 + w4);
+      } else {
+        *out_rew = 0.0f;
+      }
+    }
+  }
+}
+
+__device__ __forceinline__ float warp_eval_redlight_tl(
+    int32_t lane, int32_t b, int32_t t_cur, int32_t T, int32_t N_tl,
+    int32_t cur_id, int32_t last_id, const int32_t* tl_state, const int32_t* tl_lane_ids) {
+  bool closed_hit = false;
+  const int64_t tl_base = static_cast<int64_t>(b) * N_tl;
+  for (int32_t k = lane; k < N_tl; k += 32) {
+    const int64_t toff = (tl_base + k) * T + t_cur;
+    const int32_t st = tl_state[toff];
+    const bool is_red = (st == 1) || (st == 4) || (st == 7);
+    if (is_red && tl_lane_ids[toff] == cur_id) closed_hit = true;
+  }
+  const uint32_t any_closed = __ballot_sync(0xFFFFFFFFu, closed_hit);
+  return ((last_id != cur_id) && (any_closed != 0u)) ? 1.0f : 0.0f;
+}
+
+__device__ __forceinline__ void eval_lane_metrics_scalar(
+    int64_t base_p, int32_t lane_idx, const int32_t* al_idx, const int32_t* mi_idx,
+    float espd, float max_exp_spd, int32_t af_cert, int32_t af_lat,
+    const float* s_cx, const float* s_cy,
+    const float* rg_x, const float* rg_y, const float* rg_dx, const float* rg_dy, const int32_t* rg_types,
+    float& out_sl, float& out_oml, float& out_afc, float& out_ddc) {
+  const int32_t ltype = rg_types[base_p + lane_idx];
+  const float sl_rg = (ltype == 1) ? static_cast<float>(70.0 / 2.237) : static_cast<float>(45.0 / 2.237);
+  const float lims[4] = {
+      static_cast<float>(25.0 / 2.237), static_cast<float>(35.0 / 2.237),
+      static_cast<float>(45.0 / 2.237), static_cast<float>(70.0 / 2.237),
+  };
+  int32_t sl_i = 0;
+  #pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    if (!(lims[k] >= max_exp_spd)) sl_i += 1;
+  }
+  if (sl_i > 3) sl_i = 3;
+  const float sl_eff = (ltype == 1) ? fmaxf(sl_rg, lims[sl_i]) : fminf(sl_rg, lims[sl_i]);
+  const float over = espd - sl_eff;
+  out_sl = (over > 0.0f) ? over : 0.0f;
+
+  const float lcx = rg_x[base_p + lane_idx], lcy = rg_y[base_p + lane_idx];
+  const float ltx = rg_dx[base_p + lane_idx], lty = rg_dy[base_p + lane_idx];
+  float max_lat_ml = 0.0f;
+  #pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    max_lat_ml = fmaxf_nan(max_lat_ml, fabsf((s_cx[c] - lcx) * (-lty) + (s_cy[c] - lcy) * ltx));
+  }
+  const bool ego_on_ml = (max_lat_ml > kLaneThresh);
+  out_oml = ego_on_ml ? __fmul_rn(espd, kTimeDelta) : 0.0f;
+  out_afc = static_cast<float>(af_cert + (ego_on_ml ? af_lat : 0));
+
+  float max_lat_al = 0.0f, max_lat_mi = 0.0f;
+  #pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    const int32_t ia = al_idx[c], im = mi_idx[c];
+    max_lat_al = fmaxf_nan(max_lat_al, fabsf((s_cx[c] - rg_x[base_p + ia]) * (-rg_dy[base_p + ia]) +
+                                              (s_cy[c] - rg_y[base_p + ia]) * rg_dx[base_p + ia]));
+    max_lat_mi = fmaxf_nan(max_lat_mi, fabsf((s_cx[c] - rg_x[base_p + im]) * (-rg_dy[base_p + im]) +
+                                              (s_cy[c] - rg_y[base_p + im]) * rg_dx[base_p + im]));
+  }
+  const bool ego_ww = (max_lat_al > kLaneThresh) && (max_lat_mi <= kLaneThresh);
+  out_ddc = ego_ww ? __fmul_rn(kTimeDelta, espd) : 0.0f;
+}
+
 // ============================================================================
 // 1. Standalone fused 1D roadgraph scan (lane center + DDC + algo_exact offroad)
 // ============================================================================
@@ -548,13 +837,9 @@ __global__ void vmax_all14_metrics_algo_kernel(
     s_sdc_valid = oh_sv;
     s_sdc_prev_valid = oh_psv;
 
-    const float hl = el * 0.5f, hw = ew * 0.5f;
-    const float lc = hl * ca, ls = hl * sa, wc = hw * ca, ws = hw * sa;
-    s_cx[0] = (lc + ws) + ex; s_cy[0] = (ls - wc) + ey;
-    s_cx[1] = (lc - ws) + ex; s_cy[1] = (ls + wc) + ey;
-    s_cx[2] = (-lc - ws) + ex; s_cy[2] = (-ls + wc) + ey;
-    s_cx[3] = (-lc + ws) + ex; s_cy[3] = (-ls - wc) + ey;
+    eval_ego_corners_4(ex, ey, el, ew, ca, sa, s_cx, s_cy);
 
+    const float hl = 0.5f * el;
     s_front_cur[0] = ex + hl * ca;
     s_front_cur[1] = ey + hl * sa;
     const float pyaw_rl = sim_yaw[off + t_prev_rl];
@@ -721,107 +1006,14 @@ __global__ void vmax_all14_metrics_algo_kernel(
   } else if (tid < 224) {
     // Warp 6 (192..223): overlap + at_fault_collision + TTC
     const int lane = tid - 192;
-    const float xa = s_ego[0], ya = s_ego[1];
-    const float vxa = s_ego[3], vya = s_ego[4];
-    const float eyaw = s_ego[5], el = s_ego[6], ew = s_ego[7];
-    const float ca = s_ego[8], sa = s_ego[9];
-    const float hla = 0.5f * fabsf(el), hwa = 0.5f * fabsf(ew);
-    const float ra_bound = hla + hwa;
-    const float rear_x = xa - (el * 0.4f) * ca;
-    const float rear_y = ya - (el * 0.4f) * sa;
-    const float bump_x = xa + (el * 0.5f) * ca;
-    const float bump_y = ya + (el * 0.5f) * sa;
-    const bool ego_stopped = (vxa * vxa + vya * vya) < 2.5e-3f;
-    const bool ego_nonzero = (hla > 0.0f) && (hwa > 0.0f);
-
-    uint32_t ov_hit = 0u;
+    uint32_t any_ov = 0u;
     int32_t af_cert = 0, af_lat = 0;
     float min_ttc = 5.0f;
-
-    const int64_t b_off = static_cast<int64_t>(b) * N;
-    const bool has_sdc = (s_has_sdc != 0);
-
-    for (int32_t j = lane; j < N; j += 32) {
-      const int64_t joff = (b_off + j) * T + t_cur;
-      if (!sim_v[joff]) continue;
-      const bool is_self = (j == sdc_idx);
-      const bool is_sdc_j = (is_sdc[b_off + j] != 0);
-      if (is_self && is_sdc_j) continue;
-
-      const float xb = sim_x[joff], yb = sim_y[joff];
-      const float vxb = sim_vx[joff], vyb = sim_vy[joff];
-      const float yawb = sim_yaw[joff];
-      const float lb = sim_l[joff], wb = sim_w[joff];
-      const float hlb = 0.5f * fabsf(lb), hwb = 0.5f * fabsf(wb);
-      const float cb = cosf(yawb), sb = sinf(yawb);
-
-      bool hit_ov = false;
-      if (has_sdc && !is_self && ego_nonzero && hlb > 0.0f && hwb > 0.0f) {
-        const float r_sum = ra_bound + hlb + hwb + 1e-3f;
-        if (fabsf(xb - xa) <= r_sum && fabsf(yb - ya) <= r_sum) {
-          hit_ov = rel_center_overlap_1v1(xa, ya, hla, hwa, ca, sa, xb, yb, hlb, hwb, cb, sb);
-          if (hit_ov && !is_sdc_j) ov_hit = 1u;
-        }
-      }
-
-      if (hit_ov && !is_self && j >= 1) {
-        const int32_t ot = obj_types[b_off + j];
-        const bool is_vru = (ot == 2) || (ot == 3);
-        const bool j_stopped = (vxb * vxb + vyb * vyb) < 2.5e-3f;
-        if (is_vru || j_stopped) {
-          af_cert += 1;
-        } else if (!ego_stopped) {
-          const float rdx = xb - rear_x, rdy = yb - rear_y;
-          const float rel_ang = rel_angle_f32(rdx, rdy, ca, sa);
-          const bool is_rear = (rel_ang > kDeg150Rad);
-          const bool is_front = upstream_corner_overlap_1v1(bump_x, bump_y, 0.0f, ew, eyaw, xb, yb, lb, wb, yawb);
-          if (is_front) {
-            af_cert += 1;
-          } else if (!is_rear) {
-            af_lat += 1;
-          }
-        }
-      }
-
-      if (!is_self && ego_nonzero && hlb > 0.0f && hwb > 0.0f) {
-        const float rdx = xb - rear_x, rdy = yb - rear_y;
-        const float rel_ang = rel_angle_f32(rdx, rdy, ca, sa);
-        if (rel_ang < kDeg30Rad) {
-          const float r_cc = fabsf(ca * cb + sa * sb);
-          const float r_cs = fabsf(ca * sb - sa * cb);
-          const float r1 = hla + hlb * r_cc + hwb * r_cs;
-          const float r2 = hwa + hlb * r_cs + hwb * r_cc;
-          const float r3 = hlb + hla * r_cc + hwa * r_cs;
-          const float r4 = hwb + hla * r_cs + hwa * r_cc;
-          const float dx0 = xb - xa, dy0 = yb - ya;
-          const float dvx = vxb - vxa, dvy = vyb - vya;
-          const float a1 = dx0 * ca + dy0 * sa, b1 = dvx * ca + dvy * sa;
-          const float a2 = -dx0 * sa + dy0 * ca, b2 = -dvx * sa + dvy * ca;
-          const float a3 = dx0 * cb + dy0 * sb, b3 = dvx * cb + dvy * sb;
-          const float a4 = -dx0 * sb + dy0 * cb, b4 = -dvx * sb + dvy * cb;
-          for (int k = 0; k < 50; ++k) {
-            const float tk = static_cast<float>(k) * kTimeDelta;
-            if (tk >= min_ttc) break;
-            const float p1 = fabsf(a1 + b1 * tk);
-            const float p2 = fabsf(a2 + b2 * tk);
-            const float p3 = fabsf(a3 + b3 * tk);
-            const float p4 = fabsf(a4 + b4 * tk);
-            if (p1 < r1 && p2 < r2 && p3 < r3 && p4 < r4) {
-              min_ttc = tk;
-              break;
-            }
-          }
-        }
-      }
-    }
-
-    const uint32_t any_ov = __ballot_sync(0xFFFFFFFFu, ov_hit != 0u);
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-      af_cert += __shfl_down_sync(0xFFFFFFFFu, af_cert, off);
-      af_lat += __shfl_down_sync(0xFFFFFFFFu, af_lat, off);
-      min_ttc = fminf(min_ttc, __shfl_down_sync(0xFFFFFFFFu, min_ttc, off));
-    }
+    warp_eval_kinematics<true>(
+        lane, b, N, T, sdc_idx, s_has_sdc, t_cur, t_cur, 0, 1,
+        s_ego[0], s_ego[1], s_ego[3], s_ego[4], s_ego[5], s_ego[6], s_ego[7], s_ego[8], s_ego[9],
+        nullptr, 0, sim_x, sim_y, sim_vx, sim_vy, sim_yaw, sim_l, sim_w, sim_v,
+        is_sdc, obj_types, any_ov, af_cert, af_lat, min_ttc);
     if (lane == 0) {
       out_overlap_v[b] = (any_ov != 0u) ? 1.0f : 0.0f;
       out_overlap_m[b] = s_sdc_valid;
@@ -851,62 +1043,10 @@ __global__ void vmax_all14_metrics_algo_kernel(
     // 7b. Comfort (10-step window in shared memory, matching jax.lax.dynamic_slice negative wrap!)
     const int32_t raw_c_start = s_t_raw - 9;
     const int32_t c_start = clamp_i32((raw_c_start < 0) ? (raw_c_start + T) : raw_c_start, 0, T - 10);
-    uint32_t cmf_valid_lane = 1u;
-    if (lane < 10) {
-      const int64_t ko = off_sdc + c_start + lane;
-      const float yk = sim_yaw[ko], vxk = sim_vx[ko], vyk = sim_vy[ko];
-      const float ck = cosf(yk), sk = sinf(yk);
-      s_cmf_uyaw[lane] = yk;
-      s_cmf_tvel[lane] = -sk * vxk + ck * vyk;
-      s_cmf_lvel[lane] = ck * vxk + sk * vyk;
-      cmf_valid_lane = sim_v[ko] ? 1u : 0u;
-    }
-    const uint32_t cmf_v_ballot = __ballot_sync(0xFFFFFFFFu, cmf_valid_lane != 0u);
-    __syncwarp();
-    if (lane == 0) {
-      float adj = 0.0f;
-      float prev_y = s_cmf_uyaw[0];
-      for (int k = 1; k < 10; ++k) {
-        const float cur_y = s_cmf_uyaw[k];
-        adj += nearbyintf((cur_y - prev_y) / kTwoPi);
-        prev_y = cur_y;
-        s_cmf_uyaw[k] = cur_y - kTwoPi * adj;
-      }
-      const float d1_c2 = __uint_as_float(0x27278ddeu);
-      const float d2_p = __uint_as_float(0x41e49249u);
-      const float d2_m = __uint_as_float(0xc1649249u);
-      const float d2_c = __uint_as_float(0xc1e49249u);
-      float max_abs_lat_a = 0.0f, min_lon_a = INFINITY, max_lon_a = -INFINITY;
-      float max_abs_jerk = 0.0f, max_abs_yr = 0.0f, max_abs_ya = 0.0f;
-      for (int k = 0; k < 6; ++k) {
-        float la = -2.0f * s_cmf_tvel[k] - s_cmf_tvel[k + 1] + d1_c2 * s_cmf_tvel[k + 2] + s_cmf_tvel[k + 3] + 2.0f * s_cmf_tvel[k + 4];
-        float lo = -2.0f * s_cmf_lvel[k] - s_cmf_lvel[k + 1] + d1_c2 * s_cmf_lvel[k + 2] + s_cmf_lvel[k + 3] + 2.0f * s_cmf_lvel[k + 4];
-        float jk = d2_p * s_cmf_lvel[k] + d2_m * s_cmf_lvel[k + 1] + d2_c * s_cmf_lvel[k + 2] + d2_m * s_cmf_lvel[k + 3] + d2_p * s_cmf_lvel[k + 4];
-        float yr = -2.0f * s_cmf_uyaw[k] - s_cmf_uyaw[k + 1] + d1_c2 * s_cmf_uyaw[k + 2] + s_cmf_uyaw[k + 3] + 2.0f * s_cmf_uyaw[k + 4];
-        float ya = d2_p * s_cmf_uyaw[k] + d2_m * s_cmf_uyaw[k + 1] + d2_c * s_cmf_uyaw[k + 2] + d2_m * s_cmf_uyaw[k + 3] + d2_p * s_cmf_uyaw[k + 4];
-        max_abs_lat_a = fmaxf_nan(max_abs_lat_a, fabsf(la));
-        min_lon_a = fminf_nan(min_lon_a, lo);
-        max_lon_a = fmaxf_nan(max_lon_a, lo);
-        max_abs_jerk = fmaxf_nan(max_abs_jerk, fabsf(jk));
-        max_abs_yr = fmaxf_nan(max_abs_yr, fabsf(yr));
-        max_abs_ya = fmaxf_nan(max_abs_ya, fabsf(ya));
-      }
-      const bool comf_ok = (max_abs_lat_a <= 2.0f) && (min_lon_a >= -4.05f) && (max_lon_a <= 2.40f) &&
-                           (max_abs_jerk <= 8.3f) && (max_abs_ya <= 2.2f) && (max_abs_yr <= 0.95f);
-      out_comfort_v[b] = comf_ok ? 1.0f : 0.0f;
-      out_comfort_m[b] = ((cmf_v_ballot & 0x3FFu) == 0x3FFu) ? 1 : 0;
-      if (need_comfort_reward) {
-        float v0 = expf(-fmaxf_nan(0.0f, max_abs_lat_a - 2.0f));
-        float v1 = expf(-fmaxf_nan(0.0f, -min_lon_a - 4.05f)) * expf(-fmaxf_nan(0.0f, max_lon_a - 2.40f));
-        float v2 = expf(-fmaxf_nan(0.0f, max_abs_jerk - 8.3f));
-        float v3 = expf(-fmaxf_nan(0.0f, max_abs_ya - 2.2f));
-        float v4 = expf(-fmaxf_nan(0.0f, max_abs_yr - 0.95f));
-        float w0 = expf(-v0), w1 = expf(-v1), w2 = expf(-v2), w3 = expf(-v3), w4 = expf(-v4);
-        out_comfort_rew[b] = (v0 * w0 + v1 * w1 + v2 * w2 + v3 * w3 + v4 * w4) / (w0 + w1 + w2 + w3 + w4);
-      } else {
-        out_comfort_rew[b] = 0.0f;
-      }
-    }
+    warp_eval_comfort_window<false>(
+        lane, c_start, T, off_sdc, sim_yaw, sim_vx, sim_vy, sim_v,
+        s_cmf_uyaw, s_cmf_tvel, s_cmf_lvel, need_comfort_reward,
+        out_comfort_v + b, out_comfort_m + b, out_comfort_rew + b);
 
     // 7c. progress_ratio_nuplan
     const int32_t M = T - 10;
@@ -965,91 +1105,22 @@ __global__ void vmax_all14_metrics_algo_kernel(
     __syncwarp();
     if (tid == 0) {
       const int64_t base_p = static_cast<int64_t>(b) * P;
-      const float espd = s_ego[10];
-      const int32_t lane_idx = s_rg_i[0][0];
-
       float max_w = s_rg_d[0][0];
       #pragma unroll
       for (int s = 1; s < kMaxRgSlots; ++s) max_w = fmaxf(max_w, s_rg_d[s][0]);
       out_max_rg_sq[b] = max_w;
 
-      // speed_limit (match Python float64 literal division -> float32 to 0 ULP)
-      const int32_t ltype = rg_types[base_p + lane_idx];
-      const float sl_rg = (ltype == 1) ? static_cast<float>(70.0 / 2.237) : static_cast<float>(45.0 / 2.237);
-      const float lims[4] = {
-          static_cast<float>(25.0 / 2.237), static_cast<float>(35.0 / 2.237),
-          static_cast<float>(45.0 / 2.237), static_cast<float>(70.0 / 2.237),
-      };
-      const float max_es = s_max_exp_spd;
-      int32_t sl_i = 0;
-      #pragma unroll
-      for (int k = 0; k < 4; ++k) {
-        if (!(lims[k] >= max_es)) sl_i += 1;
-      }
-      if (sl_i > 3) sl_i = 3;
-      const float sl_eff = (ltype == 1) ? fmaxf(sl_rg, lims[sl_i]) : fminf(sl_rg, lims[sl_i]);
-      const float over = espd - sl_eff;
-      out_speedlim_v[b] = (over > 0.0f) ? over : 0.0f;
-
-      // on_multiple_lanes + at_fault_collision
-      const float lcx = rg_x[base_p + lane_idx], lcy = rg_y[base_p + lane_idx];
-      const float ltx = rg_dx[base_p + lane_idx], lty = rg_dy[base_p + lane_idx];
-      float max_lat_ml = 0.0f;
-      #pragma unroll
-      for (int c = 0; c < 4; ++c) {
-        max_lat_ml = fmaxf_nan(max_lat_ml, fabsf((s_cx[c] - lcx) * (-lty) + (s_cy[c] - lcy) * ltx));
-      }
-      const bool ego_on_ml = (max_lat_ml > kLaneThresh);
-      out_oml_v[b] = ego_on_ml ? __fmul_rn(espd, kTimeDelta) : 0.0f;
-      out_afc_v[b] = static_cast<float>(s_af_certain + (ego_on_ml ? s_af_lat_only : 0));
-
-      // driving_direction_compliance
-      float max_lat_al = 0.0f, max_lat_mi = 0.0f;
-      #pragma unroll
-      for (int c = 0; c < 4; ++c) {
-        const int32_t ia = s_rg_i[1 + c][0];
-        const int32_t im = s_rg_i[5 + c][0];
-        max_lat_al = fmaxf_nan(
-            max_lat_al,
-            fabsf((s_cx[c] - rg_x[base_p + ia]) * (-rg_dy[base_p + ia]) +
-                  (s_cy[c] - rg_y[base_p + ia]) * rg_dx[base_p + ia]));
-        max_lat_mi = fmaxf_nan(
-            max_lat_mi,
-            fabsf((s_cx[c] - rg_x[base_p + im]) * (-rg_dy[base_p + im]) +
-                  (s_cy[c] - rg_y[base_p + im]) * rg_dx[base_p + im]));
-      }
-      const bool ego_ww = (max_lat_al > kLaneThresh) && (max_lat_mi <= kLaneThresh);
-      out_ddc_v[b] = ego_ww ? __fmul_rn(kTimeDelta, espd) : 0.0f;
-
-      // offroad
-      bool any_off = false;
-      #pragma unroll
-      for (int c = 0; c < 4; ++c) {
-        const int32_t ie = s_rg_i[9 + c][0];
-        const float nx = rg_x[base_p + ie], ny = rg_y[base_p + ie];
-        const float nvx = rg_dx[base_p + ie], nvy = rg_dy[base_p + ie];
-        float pvx, pvy;
-        bool psame;
-        if (use_rg_prior) {
-          pvx = prior_dx[base_p + ie];
-          pvy = prior_dy[base_p + ie];
-          psame = (prior_same[base_p + ie] != 0);
-        } else {
-          const int32_t ip = (ie > 0) ? (ie - 1) : 0;
-          pvx = rg_dx[base_p + ip];
-          pvy = rg_dy[base_p + ip];
-          psame = (rg_ids[base_p + ie] == rg_ids[base_p + ip]);
-        }
-        const float tex = s_cx[c] - nx, tey = s_cy[c] - ny;
-        const float cp = tex * nvy - tey * nvx;
-        const float cp_prior = tex * pvy - tey * pvx;
-        const float chosen = (psame && (cp_prior < cp)) ? cp_prior : cp;
-        const float sgn = sign_f32(chosen);
-        const float dx = nx - s_cx[c], dy = ny - s_cy[c];
-        const float sdist = sqrtf(dx * dx + dy * dy) * sgn;
-        if (sdist > 0.0f) any_off = true;
-      }
-      out_offroad_v[b] = any_off ? 1.0f : 0.0f;
+      const int32_t al_i[4] = {s_rg_i[1][0], s_rg_i[2][0], s_rg_i[3][0], s_rg_i[4][0]};
+      const int32_t mi_i[4] = {s_rg_i[5][0], s_rg_i[6][0], s_rg_i[7][0], s_rg_i[8][0]};
+      const int32_t ed_i[4] = {s_rg_i[9][0], s_rg_i[10][0], s_rg_i[11][0], s_rg_i[12][0]};
+      eval_lane_metrics_scalar(
+          base_p, s_rg_i[0][0], al_i, mi_i, s_ego[10], s_max_exp_spd, s_af_certain, s_af_lat_only,
+          s_cx, s_cy, rg_x, rg_y, rg_dx, rg_dy, rg_types,
+          out_speedlim_v[b], out_oml_v[b], out_afc_v[b], out_ddc_v[b]);
+      out_offroad_v[b] = use_rg_prior
+          ? eval_ed_offroad_4<true>(s_cx, s_cy, ed_i, base_p, rg_x, rg_y, rg_dx, rg_dy, rg_ids,
+                                    prior_dx, prior_dy, prior_same)
+          : eval_ed_offroad_4<false>(s_cx, s_cy, ed_i, base_p, rg_x, rg_y, rg_dx, rg_dy, rg_ids);
     }
   } else if (tid >= 32 && tid < 64) {
     // Warp 1: sdc_wrongway, sdc_off_route, sdc_progression (+ prev_progression)
@@ -1175,18 +1246,8 @@ __global__ void vmax_all14_metrics_algo_kernel(
     }
     cur_id = __shfl_sync(0xFFFFFFFFu, cur_id, 0);
     last_id = __shfl_sync(0xFFFFFFFFu, last_id, 0);
-    bool closed_hit = false;
-    const int64_t tl_base = static_cast<int64_t>(b) * N_tl;
-    for (int32_t k = lane; k < N_tl; k += 32) {
-      const int64_t toff = (tl_base + k) * T + t_cur;
-      const int32_t st = tl_state[toff];
-      const bool is_red = (st == 1) || (st == 4) || (st == 7);
-      if (is_red && tl_lane_ids[toff] == cur_id) closed_hit = true;
-    }
-    const uint32_t any_closed = __ballot_sync(0xFFFFFFFFu, closed_hit);
-    if (lane == 0) {
-      out_redlight_v[b] = ((last_id != cur_id) && (any_closed != 0u)) ? 1.0f : 0.0f;
-    }
+    const float rl_val = warp_eval_redlight_tl(lane, b, t_cur, T, N_tl, cur_id, last_id, tl_state, tl_lane_ids);
+    if (lane == 0) out_redlight_v[b] = rl_val;
   }
 }
 

@@ -27,12 +27,8 @@ import jax.dlpack as jdlpack
 import jax.numpy as jnp
 import numpy as np
 from tqdm import tqdm
-from waymax import config as wm_config
 from waymax import datatypes as wm_datatypes
-from waymax import dynamics as wm_dynamics
 from waymax import env as wm_env
-from waymax.env.planning_agent_types import PlanningAgentDynamics
-from waymax.metrics import metric_factory as _wm_metric_factory
 
 from vmax import _cpu_kernels as _cpuk
 from vmax import _cuda_kernels as _ck
@@ -41,7 +37,6 @@ from vmax import mode as _mode
 from vmax.agents.pipeline import inference as _inference
 from vmax.scripts.evaluate import _cuda_episode as _ce
 from vmax.scripts.evaluate.reporting import append_episode_metrics
-from vmax.simulator import metrics as _vmax_metrics
 from vmax.simulator import wrappers
 from vmax.simulator.wrappers.base import Wrapper as _BaseWrapper
 from vmax.simulator.wrappers.observation import ObservationWrapper as _ObsWrapper
@@ -86,7 +81,7 @@ class StepBatch:
 
 
 @dataclasses.dataclass(frozen=True)
-class _ExtCudaSpec:
+class _ExtSpec:
     metric_keys: tuple[str, ...]
     term_mask: int
     init_steps: int
@@ -98,6 +93,11 @@ class _ExtCudaSpec:
     max_steering: float
     normalize_actions: bool
     allow_injection: bool
+    math_exact: bool = False
+
+
+_ExtCudaSpec = _ExtSpec
+_ExtCpuSpec = _ExtSpec
 
 
 def _find_wrapper_of_type(env: Any, cls: type) -> Any | None:
@@ -205,297 +205,53 @@ def _squeeze_scenarios(scenarios: wm_datatypes.SimulatorState) -> wm_datatypes.S
     raise ValueError(f"Expected scenarios with shape (B,), (B, 1), or (), got {shape!r}.")
 
 
-def _check_ext_env_and_dynamics(
-    single_env: Any,
-) -> tuple[Any, int, int, float, float, float, bool, int, tuple[str, ...]] | None:
-    if not isinstance(single_env, wrappers.BraxWrapper):
-        return None
-    brax_env = single_env
-    env_pm = _mode.resolve_env_precision_mode(brax_env)
-    if _mode.is_math_exact() or _mode.is_math_exact(env_pm):
-        return None
-    if not (
-        type(brax_env).step is wrappers.BraxWrapper.step
-        and type(brax_env).reset is wrappers.BraxWrapper.reset
-        and type(brax_env).termination is wrappers.BraxWrapper.termination
-        and type(brax_env).metrics is wrappers.BraxWrapper.metrics
-        and type(brax_env).truncation is _BaseWrapper.truncation
-    ):
-        return None
-    base_env = _ce._unwrap_cuda_planning_env(brax_env.env)
-    if (
-        base_env is None
-        or base_env._sim_agent_actors
-        or int(base_env.config.init_steps) != 11
-        or base_env.config.controlled_object != wm_config.ObjectType.SDC
-        or not base_env.config.allow_new_objects_after_warmup
-    ):
-        return None
-
-    pad = base_env._planning_agent_dynamics
-    wdyn = getattr(pad, "wrapped_dynamics", None)
-    if type(pad) is not PlanningAgentDynamics or "compute_update" in pad.__dict__:
-        return None
-    if type(wdyn) is wm_dynamics.InvertibleBicycleModel and "compute_update" not in wdyn.__dict__:
-        dyn_cfg = (
-            0, 2, float(wdyn._dt), float(wdyn._max_accel), float(wdyn._max_steering), bool(wdyn._normalize_actions),
-        )
-    elif type(wdyn) is wm_dynamics.StateDynamics and "compute_update" not in wdyn.__dict__:
-        dyn_cfg = (1, 5, 0.1, 6.0, 0.3, False)
-    else:
-        return None
-
-    metric_keys = tuple(base_env.config.metrics.metrics_to_run)
-    for name in metric_keys:
-        exp_cls = _vmax_metrics._ALL14_METRIC_CLASSES.get(name)
-        if exp_cls is None or type(_wm_metric_factory._METRICS_REGISTRY.get(name)) is not exp_cls:
-            return None
-    term_mask = 0
-    metric_set = set(metric_keys)
-    for tk in brax_env._termination_keys:
-        idx = _ce._ALL14_KEY_TO_IDX.get(tk)
-        if idx is None or tk not in metric_set:
-            return None
-        term_mask |= 1 << idx
-    return (base_env, *dyn_cfg, term_mask, metric_keys)
-
-
-def _check_ext_scenario_arrays(
-    sc: wm_datatypes.SimulatorState,
-    init_steps: int,
-    max_num_objects: int,
-) -> int | None:
-    if _ck._has_active_batch_trace():
-        return None
-    if sc.sdc_paths is None or sc.log_traffic_light is None or sc.roadgraph_points is None:
-        return None
-    lt, rg, sp, tl = sc.log_trajectory, sc.roadgraph_points, sc.sdc_paths, sc.log_traffic_light
-    if (
-        lt.x.ndim != 3
-        or lt.x.shape[1] < 1
-        or lt.x.shape[1] != max_num_objects
-        or not (12 <= lt.x.shape[2] <= 128)
-        or rg.x.ndim != 2
-        or rg.x.shape[0] != lt.x.shape[0]
-        or rg.x.shape[1] < 1
-        or sp.x.ndim != 3
-        or sp.x.shape[0] != lt.x.shape[0]
-        or not (1 <= sp.x.shape[1] <= 128)
-        or sp.x.shape[2] < 1
-        or tl.state.ndim != 3
-        or tl.state.shape[0] != lt.x.shape[0]
-        or tl.state.shape[1] < 1
-        or tl.state.shape[2] != lt.x.shape[2]
-    ):
-        return None
-    lt_shape = lt.x.shape
-    bn_shape = (lt_shape[0], lt_shape[1])
-    rg_shape = rg.x.shape
-    sp_shape = sp.x.shape
-    tl_shape = tl.state.shape
-    sp_onr = _ce._sp_on_route_2d(sp)
-    if (
-        any(a.shape != lt_shape for a in (lt.y, lt.z, lt.vel_x, lt.vel_y, lt.yaw, lt.length, lt.width, lt.valid))
-        or sc.object_metadata.is_sdc.shape != bn_shape
-        or sc.object_metadata.object_types.shape != bn_shape
-        or any(a.shape != rg_shape for a in (rg.y, rg.z, rg.dir_x, rg.dir_y, rg.ids, rg.types, rg.valid))
-        or any(a.shape != sp_shape for a in (sp.y, sp.arc_length, sp.ids, sp.valid))
-        or sp_onr.shape != (sp_shape[0], sp_shape[1])
-        or any(a.shape != tl_shape for a in (tl.x, tl.y, tl.lane_ids, tl.valid))
-    ):
-        return None
-    f32_arrs = (
-        lt.x, lt.y, lt.z, lt.vel_x, lt.vel_y, lt.yaw, lt.length, lt.width,
-        rg.x, rg.y, rg.z, rg.dir_x, rg.dir_y,
-        sp.x, sp.y, sp.arc_length,
-        tl.x, tl.y,
-    )
-    i32_arrs = (sc.object_metadata.object_types, rg.ids, rg.types, sp.ids, tl.state, tl.lane_ids)
-    b8_arrs = (lt.valid, sc.object_metadata.is_sdc, rg.valid, sp.valid, sp_onr, tl.valid)
-    if (
-        any(a.dtype != jnp.float32 for a in f32_arrs)
-        or any(a.dtype != jnp.int32 for a in i32_arrs)
-        or any(a.dtype != jnp.bool_ for a in b8_arrs)
-        or not _ck.can_use_cuda_ffi(*f32_arrs)
-    ):
-        return None
-    return int(lt.x.shape[2] - init_steps)
-
-
-def _resolve_ext_cuda_spec(
+def _resolve_ext_spec(
     brax_env: wrappers.BraxWrapper,
     sc: wm_datatypes.SimulatorState,
-) -> _ExtCudaSpec | None:
-    env_info = _check_ext_env_and_dynamics(brax_env)
-    if env_info is None:
+    *,
+    is_cpu: bool = False,
+    squeeze_axis1: bool = False,
+    expand_axis0: bool = False,
+) -> _ExtSpec | None:
+    if is_cpu and not _cpuk.is_available():
         return None
-    base_env, dynamics_mode, action_dim, dt, max_accel, max_steering, normalize_actions, term_mask, metric_keys = (
-        env_info
+    checked = _ce._check_base_env_common(
+        brax_env, require_vmap=False, allow_math_exact=is_cpu, allow_state_dynamics=True,
     )
+    if checked is None:
+        return None
+    base_env, _, (dyn_mode, act_dim, dt, max_acc, max_str, norm_act), term_mask, metric_keys, is_math = checked
     init_steps = int(base_env.config.init_steps)
-    num_steps = _check_ext_scenario_arrays(sc, init_steps, int(base_env.config.max_num_objects))
+    num_steps = _ce._check_state_arrays_common(
+        sc,
+        init_steps,
+        int(base_env.config.max_num_objects),
+        require_80_steps=False,
+        squeeze_axis1=squeeze_axis1,
+        expand_axis0=expand_axis0,
+        check_batch_trace=not is_cpu,
+        array_check_fn=None if is_cpu else _ck.can_use_cuda_ffi,
+    )
     if num_steps is None:
         return None
-    return _ExtCudaSpec(
+    return _ExtSpec(
         metric_keys=metric_keys,
         term_mask=term_mask,
         init_steps=init_steps,
         num_steps=num_steps,
-        dynamics_mode=dynamics_mode,
-        action_dim=action_dim,
+        dynamics_mode=dyn_mode,
+        action_dim=act_dim,
         dt=dt,
-        max_accel=max_accel,
-        max_steering=max_steering,
-        normalize_actions=normalize_actions,
+        max_accel=max_acc,
+        max_steering=max_str,
+        normalize_actions=norm_act,
         allow_injection=bool(base_env.config.allow_new_objects_after_warmup),
+        math_exact=is_math if is_cpu else False,
     )
 
 
-@dataclasses.dataclass(frozen=True)
-class _ExtCpuSpec:
-    metric_keys: tuple[str, ...]
-    term_mask: int
-    init_steps: int
-    num_steps: int
-    dynamics_mode: int  # 0=InvertibleBicycleModel (2D), 1=StateDynamics (5D)
-    action_dim: int
-    dt: float
-    max_accel: float
-    max_steering: float
-    normalize_actions: bool
-    allow_injection: bool
-    math_exact: bool
-
-
-def _check_ext_env_and_dynamics_cpu(
-    single_env: Any,
-) -> tuple[Any, int, int, float, float, float, bool, int, tuple[str, ...], bool] | None:
-    if not isinstance(single_env, wrappers.BraxWrapper):
-        return None
-    brax_env = single_env
-    if not (
-        type(brax_env).step is wrappers.BraxWrapper.step
-        and type(brax_env).reset is wrappers.BraxWrapper.reset
-        and type(brax_env).termination is wrappers.BraxWrapper.termination
-        and type(brax_env).metrics is wrappers.BraxWrapper.metrics
-        and type(brax_env).truncation is _BaseWrapper.truncation
-    ):
-        return None
-    base_env = _ce._unwrap_cuda_planning_env(brax_env.env)
-    if (
-        base_env is None
-        or base_env._sim_agent_actors
-        or int(base_env.config.init_steps) != 11
-        or base_env.config.controlled_object != wm_config.ObjectType.SDC
-        or not base_env.config.allow_new_objects_after_warmup
-    ):
-        return None
-
-    pad = base_env._planning_agent_dynamics
-    wdyn = getattr(pad, "wrapped_dynamics", None)
-    if type(pad) is not PlanningAgentDynamics or "compute_update" in pad.__dict__:
-        return None
-    if type(wdyn) is wm_dynamics.InvertibleBicycleModel and "compute_update" not in wdyn.__dict__:
-        dyn_cfg = (
-            0, 2, float(wdyn._dt), float(wdyn._max_accel), float(wdyn._max_steering), bool(wdyn._normalize_actions),
-        )
-    elif type(wdyn) is wm_dynamics.StateDynamics and "compute_update" not in wdyn.__dict__:
-        dyn_cfg = (1, 5, 0.1, 6.0, 0.3, False)
-    else:
-        return None
-
-    metric_keys = tuple(base_env.config.metrics.metrics_to_run)
-    for name in metric_keys:
-        exp_cls = _vmax_metrics._ALL14_METRIC_CLASSES.get(name)
-        if exp_cls is None or type(_wm_metric_factory._METRICS_REGISTRY.get(name)) is not exp_cls:
-            return None
-    term_mask = 0
-    metric_set = set(metric_keys)
-    for tk in brax_env._termination_keys:
-        idx = _ce._ALL14_KEY_TO_IDX.get(tk)
-        if idx is None or tk not in metric_set:
-            return None
-        term_mask |= 1 << idx
-    env_pm = _mode.resolve_env_precision_mode(brax_env)
-    is_math = _mode.is_math_exact(env_pm)
-    return (base_env, *dyn_cfg, term_mask, metric_keys, is_math)
-
-
-def _check_ext_scenario_arrays_cpu(
-    sc: wm_datatypes.SimulatorState,
-    init_steps: int,
-    max_num_objects: int,
-    *,
-    squeeze_axis1: bool = False,
-    expand_axis0: bool = False,
-) -> int | None:
-    if sc.sdc_paths is None or sc.log_traffic_light is None or sc.roadgraph_points is None:
-        return None
-    lt, rg, sp, tl = sc.log_trajectory, sc.roadgraph_points, sc.sdc_paths, sc.log_traffic_light
-    if squeeze_axis1:
-        def _sh(a: Any) -> tuple[int, ...]:
-            return (a.shape[0], *a.shape[2:])
-    elif expand_axis0:
-        def _sh(a: Any) -> tuple[int, ...]:
-            return (1, *a.shape)
-    else:
-        def _sh(a: Any) -> tuple[int, ...]:
-            return tuple(a.shape)
-
-    lt_shape = _sh(lt.x)
-    rg_shape = _sh(rg.x)
-    sp_shape = _sh(sp.x)
-    tl_shape = _sh(tl.state)
-    if (
-        len(lt_shape) != 3
-        or lt_shape[1] < 1
-        or lt_shape[1] != max_num_objects
-        or not (12 <= lt_shape[2] <= 128)
-        or len(rg_shape) != 2
-        or rg_shape[0] != lt_shape[0]
-        or rg_shape[1] < 1
-        or len(sp_shape) != 3
-        or sp_shape[0] != lt_shape[0]
-        or not (1 <= sp_shape[1] <= 128)
-        or sp_shape[2] < 1
-        or len(tl_shape) != 3
-        or tl_shape[0] != lt_shape[0]
-        or tl_shape[1] < 1
-        or tl_shape[2] != lt_shape[2]
-    ):
-        return None
-    bn_shape = (lt_shape[0], lt_shape[1])
-    sp_onr_raw = sp.on_route
-    sp_onr_sh = _sh(sp_onr_raw)
-    if len(sp_onr_sh) == 3 and sp_onr_sh[2] == 1:
-        sp_onr_sh = (sp_onr_sh[0], sp_onr_sh[1])
-    if (
-        any(_sh(a) != lt_shape for a in (lt.y, lt.z, lt.vel_x, lt.vel_y, lt.yaw, lt.length, lt.width, lt.valid))
-        or _sh(sc.object_metadata.is_sdc) != bn_shape
-        or _sh(sc.object_metadata.object_types) != bn_shape
-        or any(_sh(a) != rg_shape for a in (rg.y, rg.z, rg.dir_x, rg.dir_y, rg.ids, rg.types, rg.valid))
-        or any(_sh(a) != sp_shape for a in (sp.y, sp.arc_length, sp.ids, sp.valid))
-        or sp_onr_sh != (sp_shape[0], sp_shape[1])
-        or any(_sh(a) != tl_shape for a in (tl.x, tl.y, tl.lane_ids, tl.valid))
-    ):
-        return None
-    f32_arrs = (
-        lt.x, lt.y, lt.z, lt.vel_x, lt.vel_y, lt.yaw, lt.length, lt.width,
-        rg.x, rg.y, rg.z, rg.dir_x, rg.dir_y,
-        sp.x, sp.y, sp.arc_length,
-        tl.x, tl.y,
-    )
-    i32_arrs = (sc.object_metadata.object_types, rg.ids, rg.types, sp.ids, tl.state, tl.lane_ids)
-    b8_arrs = (lt.valid, sc.object_metadata.is_sdc, rg.valid, sp.valid, sp_onr_raw, tl.valid)
-    all_arrs = (*f32_arrs, *i32_arrs, *b8_arrs)
-    if (
-        any(isinstance(a, jax.core.Tracer) for a in all_arrs)
-        or any(a.dtype != jnp.float32 for a in f32_arrs)
-        or any(a.dtype != jnp.int32 for a in i32_arrs)
-        or any(a.dtype != jnp.bool_ for a in b8_arrs)
-    ):
-        return None
-    return int(lt_shape[2] - init_steps)
+def _resolve_ext_cuda_spec(brax_env: wrappers.BraxWrapper, sc: wm_datatypes.SimulatorState) -> _ExtSpec | None:
+    return _resolve_ext_spec(brax_env, sc, is_cpu=False)
 
 
 def _resolve_ext_cpu_spec(
@@ -504,37 +260,8 @@ def _resolve_ext_cpu_spec(
     *,
     squeeze_axis1: bool = False,
     expand_axis0: bool = False,
-) -> _ExtCpuSpec | None:
-    if not _cpuk.is_available():
-        return None
-    env_info = _check_ext_env_and_dynamics_cpu(brax_env)
-    if env_info is None:
-        return None
-    (
-        base_env, dynamics_mode, action_dim, dt, max_accel, max_steering,
-        normalize_actions, term_mask, metric_keys, is_math,
-    ) = env_info
-    init_steps = int(base_env.config.init_steps)
-    num_steps = _check_ext_scenario_arrays_cpu(
-        sc, init_steps, int(base_env.config.max_num_objects),
-        squeeze_axis1=squeeze_axis1, expand_axis0=expand_axis0,
-    )
-    if num_steps is None:
-        return None
-    return _ExtCpuSpec(
-        metric_keys=metric_keys,
-        term_mask=term_mask,
-        init_steps=init_steps,
-        num_steps=num_steps,
-        dynamics_mode=dynamics_mode,
-        action_dim=action_dim,
-        dt=dt,
-        max_accel=max_accel,
-        max_steering=max_steering,
-        normalize_actions=normalize_actions,
-        allow_injection=bool(base_env.config.allow_new_objects_after_warmup),
-        math_exact=is_math,
-    )
+) -> _ExtSpec | None:
+    return _resolve_ext_spec(brax_env, sc, is_cpu=True, squeeze_axis1=squeeze_axis1, expand_axis0=expand_axis0)
 
 
 def _cpu_contig_np(arr: Any, dtype: Any, *, squeeze_axis1: bool = False, expand_axis0: bool = False) -> np.ndarray:
@@ -598,26 +325,18 @@ def _import_actions_cpu_np(
     return arr
 
 
+_OBS_CPU_TUPLE_KEYS = (
+    "past_steps", "num_closest_obj", "rg_top_k", "num_closest_tl",
+    "num_target_pts", "points_gap", "max_meters",
+    "obj_feat_packed", "rg_feat_packed", "tl_feat_packed",
+    "has_path_target", "obj_feat_dim", "rg_feat_dim", "tl_feat_dim", "obs_dim",
+)
+
+
 def _obs_attrs_to_cpu_tuple(obs_attrs: dict[str, Any] | None) -> tuple[Any, ...]:
     if obs_attrs is None:
         return ()
-    return (
-        int(obs_attrs["past_steps"]),
-        int(obs_attrs["num_closest_obj"]),
-        int(obs_attrs["rg_top_k"]),
-        int(obs_attrs["num_closest_tl"]),
-        int(obs_attrs["num_target_pts"]),
-        int(obs_attrs["points_gap"]),
-        float(obs_attrs["max_meters"]),
-        int(obs_attrs["obj_feat_packed"]),
-        int(obs_attrs["rg_feat_packed"]),
-        int(obs_attrs["tl_feat_packed"]),
-        int(obs_attrs["has_path_target"]),
-        int(obs_attrs["obj_feat_dim"]),
-        int(obs_attrs["rg_feat_dim"]),
-        int(obs_attrs["tl_feat_dim"]),
-        int(obs_attrs["obs_dim"]),
-    )
+    return tuple(float(obs_attrs[k]) if k == "max_meters" else int(obs_attrs[k]) for k in _OBS_CPU_TUPLE_KEYS)
 
 
 def _export_leaf(arr: Any, framework: Framework, torch_device: Any = None) -> Any:
@@ -768,21 +487,8 @@ def _populate_direct_args(
     args.term_mask = int(spec.term_mask)
 
     attrs = obs_attrs if (obs_mode_int == 1 and obs_attrs is not None) else _ck._DUMMY_OBS_ATTRS
-    args.obj_feat_packed = int(attrs["obj_feat_packed"])
-    args.past_steps = int(attrs["past_steps"])
-    args.num_closest_obj = int(attrs["num_closest_obj"])
-    args.rg_top_k = int(attrs["rg_top_k"])
-    args.num_closest_tl = int(attrs["num_closest_tl"])
-    args.num_target_pts = int(attrs["num_target_pts"])
-    args.points_gap = int(attrs["points_gap"])
-    args.max_meters = float(attrs["max_meters"])
-    args.rg_feat_packed = int(attrs["rg_feat_packed"])
-    args.tl_feat_packed = int(attrs["tl_feat_packed"])
-    args.has_path_target = int(attrs["has_path_target"])
-    args.obj_feat_dim = int(attrs["obj_feat_dim"])
-    args.rg_feat_dim = int(attrs["rg_feat_dim"])
-    args.tl_feat_dim = int(attrs["tl_feat_dim"])
-    args.obs_dim = int(attrs["obs_dim"])
+    for key in _OBS_CPU_TUPLE_KEYS:
+        setattr(args, key, float(attrs[key]) if key == "max_meters" else int(attrs[key]))
     return args
 
 
@@ -1399,47 +1105,59 @@ class BatchedEvalSession:
             step_index=self._step_idx,
         )
 
-    def _build_step_batch_cuda(self) -> StepBatch:
-        assert self._cuda_state_bufs is not None
-        assert self._cuda_meta_view is not None
-        _, obs_buf, win_vals, win_valid, win_start, done_buf, steps_buf, _, _, _ = self._cuda_state_bufs
+    def _export_step_batch(
+        self,
+        obs_arr: Any,
+        wv: Any,
+        wm: Any,
+        ws: Any,
+        done_arr: Any,
+        steps_arr: Any,
+        ts_arr: Any,
+        *,
+        export_fn: Callable[..., Any] = _export_array,
+        ts_exported: Any = None,
+        ws_exported: Any = None,
+        done_exported: Any = None,
+        steps_exported: Any = None,
+    ) -> StepBatch:
+        fw, tdev = self._framework, self._torch_device
+        ts_exp = export_fn(ts_arr, fw, tdev) if ts_exported is None else ts_exported
+        obs_exp = export_fn(obs_arr, fw, tdev) if (self._obs_mode == "vec" and obs_arr is not None) else None
+        win_exp = None
+        if self._obs_mode == "state_window":
+            ws_val = export_fn(ws, fw, tdev) if ws_exported is None else ws_exported
+            win_exp = StateWindow(
+                hist_vals=export_fn(wv, fw, tdev),
+                hist_valid=export_fn(wm, fw, tdev),
+                win_start=ws_val,
+                timestep=ts_exp,
+            )
+        return StepBatch(
+            obs=obs_exp,
+            state_window=win_exp,
+            done=export_fn(done_arr, fw, tdev) if done_exported is None else done_exported,
+            steps=export_fn(steps_arr, fw, tdev) if steps_exported is None else steps_exported,
+            timestep=ts_exp,
+            batch_size=self._batch_size,
+            step_index=self._step_idx,
+        )
 
+    def _build_step_batch_cuda(self) -> StepBatch:
+        assert self._cuda_state_bufs is not None and self._cuda_meta_view is not None
+        _, obs_buf, win_vals, win_valid, win_start, done_buf, steps_buf, _, _, _ = self._cuda_state_bufs
         if self._framework == "torch":
             import torch
 
             jax.block_until_ready((self._cuda_state_bufs, self._cuda_meta_view))
             meta_t = _export_array(self._cuda_meta_view, "torch", self._torch_device)
-            ws_exp, steps_exp, ts_exp = meta_t[0], meta_t[1], meta_t[2]
-            done_exp = meta_t[3].to(dtype=torch.bool)
-        else:
-            ts_exp = _export_array(self._cuda_meta_view, self._framework, self._torch_device)
-            ws_exp = (
-                _export_array(win_start, self._framework, self._torch_device)
-                if self._obs_mode == "state_window"
-                else None
+            return self._export_step_batch(
+                obs_buf, win_vals, win_valid, win_start, done_buf, steps_buf, None,
+                ws_exported=meta_t[0], steps_exported=meta_t[1], ts_exported=meta_t[2],
+                done_exported=meta_t[3].to(dtype=torch.bool),
             )
-            done_exp = _export_array(done_buf, self._framework, self._torch_device)
-            steps_exp = _export_array(steps_buf, self._framework, self._torch_device)
-
-        obs_exported = None
-        win_exported = None
-        if self._obs_mode == "vec":
-            obs_exported = _export_array(obs_buf, self._framework, self._torch_device)
-        elif self._obs_mode == "state_window":
-            win_exported = StateWindow(
-                hist_vals=_export_array(win_vals, self._framework, self._torch_device),
-                hist_valid=_export_array(win_valid, self._framework, self._torch_device),
-                win_start=ws_exp,
-                timestep=ts_exp,
-            )
-        return StepBatch(
-            obs=obs_exported,
-            state_window=win_exported,
-            done=done_exp,
-            steps=steps_exp,
-            timestep=ts_exp,
-            batch_size=self._batch_size,
-            step_index=self._step_idx,
+        return self._export_step_batch(
+            obs_buf, win_vals, win_valid, win_start, done_buf, steps_buf, self._cuda_meta_view,
         )
 
     def _ensure_fallback_fns(self, eff_win: int) -> None:
@@ -1559,27 +1277,7 @@ class BatchedEvalSession:
         steps_arr: jax.Array,
         timestep_arr: jax.Array,
     ) -> StepBatch:
-        ts_exported = _export_array(timestep_arr, self._framework, self._torch_device)
-        obs_exported = None
-        win_exported = None
-        if self._obs_mode == "vec":
-            obs_exported = _export_array(obs_arr, self._framework, self._torch_device)
-        elif self._obs_mode == "state_window":
-            win_exported = StateWindow(
-                hist_vals=_export_array(wv, self._framework, self._torch_device),
-                hist_valid=_export_array(wm, self._framework, self._torch_device),
-                win_start=_export_array(ws, self._framework, self._torch_device),
-                timestep=ts_exported,
-            )
-        return StepBatch(
-            obs=obs_exported,
-            state_window=win_exported,
-            done=_export_array(done_arr, self._framework, self._torch_device),
-            steps=_export_array(steps_arr, self._framework, self._torch_device),
-            timestep=ts_exported,
-            batch_size=self._batch_size,
-            step_index=self._step_idx,
-        )
+        return self._export_step_batch(obs_arr, wv, wm, ws, done_arr, steps_arr, timestep_arr)
 
     def _prepare_cpu_step_layout(self) -> None:
         b_dim = self._batch_size
@@ -1617,7 +1315,6 @@ class BatchedEvalSession:
         obs_np, wv_np, wm_np, ws_np, done_np, steps_np, ts_np = views
         assert done_np is not None and steps_np is not None and ts_np is not None
         fw = self._framework
-        tdev = self._torch_device
         obs_m = self._cpu_obs_mode_int
 
         if fw == "jax":
@@ -1672,28 +1369,8 @@ class BatchedEvalSession:
                 step_index=self._step_idx,
             )
 
-        ts_exp = _export_cpu_leaf(ts_np, fw, tdev)
-        obs_exp = None
-        win_exp = None
-        if obs_m == 1:
-            assert obs_np is not None
-            obs_exp = _export_cpu_leaf(obs_np, fw, tdev)
-        elif obs_m == 2:
-            assert wv_np is not None and wm_np is not None and ws_np is not None
-            win_exp = StateWindow(
-                hist_vals=_export_cpu_leaf(wv_np, fw, tdev),
-                hist_valid=_export_cpu_leaf(wm_np, fw, tdev),
-                win_start=_export_cpu_leaf(ws_np, fw, tdev),
-                timestep=ts_exp,
-            )
-        return StepBatch(
-            obs=obs_exp,
-            state_window=win_exp,
-            done=_export_cpu_leaf(done_np, fw, tdev),
-            steps=_export_cpu_leaf(steps_np, fw, tdev),
-            timestep=ts_exp,
-            batch_size=self._batch_size,
-            step_index=self._step_idx,
+        return self._export_step_batch(
+            obs_np, wv_np, wm_np, ws_np, done_np, steps_np, ts_np, export_fn=_export_cpu_leaf,
         )
 
     def _try_reset_cpu(
@@ -2171,6 +1848,13 @@ def evaluate_policy(
     pbar = tqdm(desc="Evaluating custom policy", unit=" scenario") if progress else None
     pending: tuple[dict[str, jax.Array], jax.Array, int] | None = None
 
+    def _flush_pending(pending_item):
+        prev_ep, prev_steps, prev_valid = pending_item
+        updated = append_episode_metrics(prev_steps, eval_metrics, prev_ep, term_keys, prev_valid)
+        if pbar is not None:
+            pbar.update(prev_valid)
+        return updated
+
     try:
         for raw_item in data_generator:
             if isinstance(raw_item, tuple):
@@ -2195,21 +1879,11 @@ def evaluate_policy(
 
             ep_metrics, steps_done = session.finalize()
             if pending is not None:
-                prev_ep, prev_steps, prev_valid = pending
-                eval_metrics = append_episode_metrics(
-                    prev_steps, eval_metrics, prev_ep, term_keys, prev_valid,
-                )
-                if pbar is not None:
-                    pbar.update(prev_valid)
+                eval_metrics = _flush_pending(pending)
             pending = (ep_metrics, steps_done, valid_count)
 
         if pending is not None:
-            prev_ep, prev_steps, prev_valid = pending
-            eval_metrics = append_episode_metrics(
-                prev_steps, eval_metrics, prev_ep, term_keys, prev_valid,
-            )
-            if pbar is not None:
-                pbar.update(prev_valid)
+            eval_metrics = _flush_pending(pending)
     finally:
         session.close()
         if pbar is not None:

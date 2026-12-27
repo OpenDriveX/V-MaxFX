@@ -204,277 +204,137 @@ static __attribute__((target("avx2"))) void avx2_fill_rows_h11_f32(
   }
 }
 
-static __attribute__((target("avx2,fma"))) bool avx2_fma_rescore_prev_k(
-    const float* px, const float* py, const int32_t* pidx, int32_t K,
-    float rx, float ry, uint64_t* cand, uint32_t& out_max_u32) {
-  const __m256 vrx = _mm256_set1_ps(rx);
-  const __m256 vry = _mm256_set1_ps(ry);
-  const __m256 vinf = _mm256_set1_ps(INFINITY);
-  const __m256 vzero = _mm256_setzero_ps();
-  __m256 vmax = _mm256_setzero_ps();
-  __m256 vbad = _mm256_setzero_ps();
-  int32_t i = 0;
-  for (; i + 8 <= K; i += 8) {
-    __m256 dx = _mm256_sub_ps(vrx, _mm256_loadu_ps(px + i));
-    __m256 dy = _mm256_sub_ps(vry, _mm256_loadu_ps(py + i));
-    __m256 d2 = _mm256_add_ps(_mm256_fmadd_ps(dx, dx, _mm256_mul_ps(dy, dy)), vzero);
-    vbad = _mm256_or_ps(vbad, _mm256_cmp_ps(d2, vinf, _CMP_NLT_UQ));
-    vmax = _mm256_max_ps(vmax, d2);
-    alignas(32) uint32_t ubuf[8];
-    _mm256_store_si256(reinterpret_cast<__m256i*>(ubuf), _mm256_castps_si256(d2));
-    for (int bit = 0; bit < 8; ++bit) {
-      cand[i + bit] = (static_cast<uint64_t>(ubuf[bit]) << 32) | static_cast<uint32_t>(pidx[i + bit]);
-    }
+#define VM_DEF_RESCORE_PREV_K(NAME, TGT, D2_VEC, D2_SCALAR)                                              \
+  static __attribute__((target(TGT))) bool NAME(                                                           \
+      const float* px, const float* py, const int32_t* pidx, int32_t K, float rx, float ry,                \
+      uint64_t* cand, uint32_t& out_max_u32) {                                                             \
+    const __m256 vrx = _mm256_set1_ps(rx), vry = _mm256_set1_ps(ry);                                       \
+    const __m256 vinf = _mm256_set1_ps(INFINITY), vzero = _mm256_setzero_ps();                             \
+    __m256 vmax = _mm256_setzero_ps(), vbad = _mm256_setzero_ps();                                         \
+    int32_t i = 0;                                                                                         \
+    for (; i + 8 <= K; i += 8) {                                                                           \
+      __m256 dx = _mm256_sub_ps(vrx, _mm256_loadu_ps(px + i));                                             \
+      __m256 dy = _mm256_sub_ps(vry, _mm256_loadu_ps(py + i));                                             \
+      __m256 d2 = _mm256_add_ps(D2_VEC(dx, dy), vzero);                                                    \
+      vbad = _mm256_or_ps(vbad, _mm256_cmp_ps(d2, vinf, _CMP_NLT_UQ));                                     \
+      vmax = _mm256_max_ps(vmax, d2);                                                                      \
+      alignas(32) uint32_t ubuf[8];                                                                        \
+      _mm256_store_si256(reinterpret_cast<__m256i*>(ubuf), _mm256_castps_si256(d2));                       \
+      for (int bit = 0; bit < 8; ++bit)                                                                    \
+        cand[i + bit] = (static_cast<uint64_t>(ubuf[bit]) << 32) | static_cast<uint32_t>(pidx[i + bit]);   \
+    }                                                                                                      \
+    if (_mm256_movemask_ps(vbad) != 0) return false;                                                       \
+    alignas(32) float mbuf[8];                                                                             \
+    _mm256_store_ps(mbuf, vmax);                                                                           \
+    float mf = 0.0f;                                                                                       \
+    for (int b = 0; b < 8; ++b) if (mbuf[b] > mf) mf = mbuf[b];                                            \
+    for (; i < K; ++i) {                                                                                   \
+      const float dx = rx - px[i], dy = ry - py[i];                                                        \
+      const float d2 = D2_SCALAR(dx, dy) + 0.0f;                                                           \
+      if (!std::isfinite(d2)) return false;                                                                \
+      if (d2 > mf) mf = d2;                                                                                \
+      uint32_t k; std::memcpy(&k, &d2, 4);                                                                 \
+      cand[i] = (static_cast<uint64_t>(k) << 32) | static_cast<uint32_t>(pidx[i]);                         \
+    }                                                                                                      \
+    if (!std::isfinite(mf)) return false;                                                                  \
+    float mfp = mf + 0.0f; std::memcpy(&out_max_u32, &mfp, 4);                                             \
+    return true;                                                                                           \
   }
-  if (_mm256_movemask_ps(vbad) != 0) return false;
-  alignas(32) float mbuf[8];
-  _mm256_store_ps(mbuf, vmax);
-  float mf = 0.0f;
-  for (int b = 0; b < 8; ++b) if (mbuf[b] > mf) mf = mbuf[b];
-  for (; i < K; ++i) {
-    const float dx = rx - px[i], dy = ry - py[i];
-    const float d2 = std::fmaf(dx, dx, dy * dy) + 0.0f;
-    if (!std::isfinite(d2)) return false;
-    if (d2 > mf) mf = d2;
-    uint32_t k;
-    std::memcpy(&k, &d2, 4);
-    cand[i] = (static_cast<uint64_t>(k) << 32) | static_cast<uint32_t>(pidx[i]);
-  }
-  if (!std::isfinite(mf)) return false;
-  float mfp = mf + 0.0f;
-  std::memcpy(&out_max_u32, &mfp, 4);
-  return true;
-}
 
-static __attribute__((target("avx2"))) bool avx2_rescore_prev_k(
-    const float* px, const float* py, const int32_t* pidx, int32_t K,
-    float rx, float ry, uint64_t* cand, uint32_t& out_max_u32) {
-  const __m256 vrx = _mm256_set1_ps(rx);
-  const __m256 vry = _mm256_set1_ps(ry);
-  const __m256 vinf = _mm256_set1_ps(INFINITY);
-  const __m256 vzero = _mm256_setzero_ps();
-  __m256 vmax = _mm256_setzero_ps();
-  __m256 vbad = _mm256_setzero_ps();
-  int32_t i = 0;
-  for (; i + 8 <= K; i += 8) {
-    __m256 dx = _mm256_sub_ps(vrx, _mm256_loadu_ps(px + i));
-    __m256 dy = _mm256_sub_ps(vry, _mm256_loadu_ps(py + i));
-    __m256 d2 = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)), vzero);
-    vbad = _mm256_or_ps(vbad, _mm256_cmp_ps(d2, vinf, _CMP_NLT_UQ));
-    vmax = _mm256_max_ps(vmax, d2);
-    alignas(32) uint32_t ubuf[8];
-    _mm256_store_si256(reinterpret_cast<__m256i*>(ubuf), _mm256_castps_si256(d2));
-    for (int bit = 0; bit < 8; ++bit) {
-      cand[i + bit] = (static_cast<uint64_t>(ubuf[bit]) << 32) | static_cast<uint32_t>(pidx[i + bit]);
-    }
+#define VM_DEF_SCAN_TOPK_ANNULUS(NAME, TGT, D2_VEC, D2_SCALAR)                                             \
+  static __attribute__((target(TGT))) void NAME(                                                           \
+      const float* px, const float* py, const int32_t* pidx, int32_t s0, int32_t s1,                       \
+      float rx, float ry, float tau_f, uint32_t tau_u32, float pqx, float pqy, float prev_tau_f,           \
+      const uint64_t* prev_bits, std::vector<uint64_t>& cand) {                                            \
+    const __m256 vrx = _mm256_set1_ps(rx), vry = _mm256_set1_ps(ry), vtau = _mm256_set1_ps(tau_f);         \
+    const __m256 vpqx = _mm256_set1_ps(pqx), vpqy = _mm256_set1_ps(pqy), vptau = _mm256_set1_ps(prev_tau_f); \
+    int32_t i = s0;                                                                                        \
+    for (; i + 8 <= s1; i += 8) {                                                                          \
+      const __m256 vx = _mm256_loadu_ps(px + i), vy = _mm256_loadu_ps(py + i);                             \
+      const __m256 dx = _mm256_sub_ps(vrx, vx), dy = _mm256_sub_ps(vry, vy);                               \
+      const __m256 d2 = D2_VEC(dx, dy);                                                                    \
+      const __m256 m_new = _mm256_cmp_ps(d2, vtau, _CMP_LE_OQ);                                            \
+      const __m256 dxp = _mm256_sub_ps(vpqx, vx), dyp = _mm256_sub_ps(vpqy, vy);                           \
+      const __m256 m_out = _mm256_cmp_ps(D2_VEC(dxp, dyp), vptau, _CMP_GE_OQ);                             \
+      int mask = _mm256_movemask_ps(_mm256_and_ps(m_new, m_out));                                          \
+      if (mask == 0) continue;                                                                             \
+      alignas(32) float buf[8]; _mm256_store_ps(buf, d2);                                                  \
+      while (mask != 0) {                                                                                  \
+        const int bit = __builtin_ctz(static_cast<uint32_t>(mask)); mask &= mask - 1;                      \
+        const int32_t idx = pidx[i + bit];                                                                 \
+        if ((prev_bits[idx >> 6] >> (idx & 63)) & 1ULL) continue;                                          \
+        const float v = buf[bit];                                                                          \
+        if (std::isfinite(v)) {                                                                            \
+          uint32_t k; float vp = v + 0.0f; std::memcpy(&k, &vp, 4);                                        \
+          if (k <= tau_u32) cand.push_back((static_cast<uint64_t>(k) << 32) | static_cast<uint32_t>(idx)); \
+        }                                                                                                  \
+      }                                                                                                    \
+    }                                                                                                      \
+    for (; i < s1; ++i) {                                                                                  \
+      const float vx = px[i], vy = py[i], dx = rx - vx, dy = ry - vy, d2 = D2_SCALAR(dx, dy);             \
+      if (d2 <= tau_f && std::isfinite(d2)) {                                                              \
+        const float dxp = pqx - vx, dyp = pqy - vy;                                                        \
+        if (D2_SCALAR(dxp, dyp) < prev_tau_f) continue;                                                    \
+        const int32_t idx = pidx[i];                                                                       \
+        if ((prev_bits[idx >> 6] >> (idx & 63)) & 1ULL) continue;                                          \
+        uint32_t k; float vp = d2 + 0.0f; std::memcpy(&k, &vp, 4);                                         \
+        if (k <= tau_u32) cand.push_back((static_cast<uint64_t>(k) << 32) | static_cast<uint32_t>(idx));   \
+      }                                                                                                    \
+    }                                                                                                      \
   }
-  if (_mm256_movemask_ps(vbad) != 0) return false;
-  alignas(32) float mbuf[8];
-  _mm256_store_ps(mbuf, vmax);
-  float mf = 0.0f;
-  for (int b = 0; b < 8; ++b) if (mbuf[b] > mf) mf = mbuf[b];
-  for (; i < K; ++i) {
-    const float dx = rx - px[i], dy = ry - py[i];
-    const float d2 = (dx * dx + dy * dy) + 0.0f;
-    if (!std::isfinite(d2)) return false;
-    if (d2 > mf) mf = d2;
-    uint32_t k;
-    std::memcpy(&k, &d2, 4);
-    cand[i] = (static_cast<uint64_t>(k) << 32) | static_cast<uint32_t>(pidx[i]);
-  }
-  if (!std::isfinite(mf)) return false;
-  float mfp = mf + 0.0f;
-  std::memcpy(&out_max_u32, &mfp, 4);
-  return true;
-}
 
-static __attribute__((target("avx2,fma"))) void avx2_fma_scan_topk_cell_annulus(
-    const float* px, const float* py, const int32_t* pidx,
-    int32_t s0, int32_t s1,
-    float rx, float ry, float tau_f, uint32_t tau_u32,
-    float pqx, float pqy, float prev_tau_f,
-    const uint64_t* prev_bits, std::vector<uint64_t>& cand) {
-  const __m256 vrx = _mm256_set1_ps(rx);
-  const __m256 vry = _mm256_set1_ps(ry);
-  const __m256 vtau = _mm256_set1_ps(tau_f);
-  const __m256 vpqx = _mm256_set1_ps(pqx);
-  const __m256 vpqy = _mm256_set1_ps(pqy);
-  const __m256 vptau = _mm256_set1_ps(prev_tau_f);
-  int32_t i = s0;
-  for (; i + 8 <= s1; i += 8) {
-    const __m256 vx = _mm256_loadu_ps(px + i);
-    const __m256 vy = _mm256_loadu_ps(py + i);
-    const __m256 dx = _mm256_sub_ps(vrx, vx);
-    const __m256 dy = _mm256_sub_ps(vry, vy);
-    const __m256 d2 = _mm256_fmadd_ps(dx, dx, _mm256_mul_ps(dy, dy));
-    const __m256 m_new = _mm256_cmp_ps(d2, vtau, _CMP_LE_OQ);
-    const __m256 dxp = _mm256_sub_ps(vpqx, vx);
-    const __m256 dyp = _mm256_sub_ps(vpqy, vy);
-    const __m256 d2p = _mm256_fmadd_ps(dxp, dxp, _mm256_mul_ps(dyp, dyp));
-    const __m256 m_out = _mm256_cmp_ps(d2p, vptau, _CMP_GE_OQ);
-    int mask = _mm256_movemask_ps(_mm256_and_ps(m_new, m_out));
-    if (mask == 0) continue;
-    alignas(32) float buf[8];
-    _mm256_store_ps(buf, d2);
-    while (mask != 0) {
-      const int bit = __builtin_ctz(static_cast<uint32_t>(mask));
-      mask &= mask - 1;
-      const int32_t idx = pidx[i + bit];
-      if ((prev_bits[idx >> 6] >> (idx & 63)) & 1ULL) continue;
-      const float v = buf[bit];
-      if (std::isfinite(v)) {
-        uint32_t k;
-        float vp = v + 0.0f;
-        std::memcpy(&k, &vp, 4);
-        if (k <= tau_u32) {
-          cand.push_back((static_cast<uint64_t>(k) << 32) | static_cast<uint32_t>(idx));
-        }
-      }
-    }
+#define VM_DEF_SCAN_TOPK_CELL(NAME, TGT, D2_VEC, D2_SCALAR)                                                \
+  static __attribute__((target(TGT))) void NAME(                                                           \
+      const float* px, const float* py, const int32_t* pidx, int32_t s0, int32_t s1,                       \
+      float rx, float ry, float tau_f, uint32_t tau_u32, std::vector<uint64_t>& cand) {                    \
+    const __m256 vrx = _mm256_set1_ps(rx), vry = _mm256_set1_ps(ry), vtau = _mm256_set1_ps(tau_f);         \
+    const bool finite_tau = std::isfinite(tau_f);                                                          \
+    int32_t i = s0;                                                                                        \
+    for (; i + 8 <= s1; i += 8) {                                                                          \
+      const __m256 dx = _mm256_sub_ps(vrx, _mm256_loadu_ps(px + i));                                       \
+      const __m256 dy = _mm256_sub_ps(vry, _mm256_loadu_ps(py + i));                                       \
+      const __m256 d2 = D2_VEC(dx, dy);                                                                    \
+      int mask = finite_tau ? _mm256_movemask_ps(_mm256_cmp_ps(d2, vtau, _CMP_LE_OQ)) : 0xFF;              \
+      if (mask == 0) continue;                                                                             \
+      alignas(32) float buf[8]; _mm256_store_ps(buf, d2);                                                  \
+      while (mask != 0) {                                                                                  \
+        const int bit = __builtin_ctz(static_cast<uint32_t>(mask)); mask &= mask - 1;                      \
+        const float v = buf[bit];                                                                          \
+        if (std::isfinite(v)) {                                                                            \
+          uint32_t k; float vp = v + 0.0f; std::memcpy(&k, &vp, 4);                                        \
+          if (!finite_tau || k <= tau_u32)                                                                 \
+            cand.push_back((static_cast<uint64_t>(k) << 32) | static_cast<uint32_t>(pidx[i + bit]));       \
+        }                                                                                                  \
+      }                                                                                                    \
+    }                                                                                                      \
+    for (; i < s1; ++i) {                                                                                  \
+      const float dx = rx - px[i], dy = ry - py[i], d2 = D2_SCALAR(dx, dy);                                \
+      if (std::isfinite(d2) && (!finite_tau || d2 <= tau_f)) {                                             \
+        uint32_t k; float vp = d2 + 0.0f; std::memcpy(&k, &vp, 4);                                         \
+        if (k <= tau_u32) cand.push_back((static_cast<uint64_t>(k) << 32) | static_cast<uint32_t>(pidx[i])); \
+      }                                                                                                    \
+    }                                                                                                      \
   }
-  for (; i < s1; ++i) {
-    const float vx = px[i], vy = py[i];
-    const float dx = rx - vx, dy = ry - vy;
-    const float d2 = std::fmaf(dx, dx, dy * dy);
-    if (d2 <= tau_f && std::isfinite(d2)) {
-      const float dxp = pqx - vx, dyp = pqy - vy;
-      if (std::fmaf(dxp, dxp, dyp * dyp) < prev_tau_f) continue;
-      const int32_t idx = pidx[i];
-      if ((prev_bits[idx >> 6] >> (idx & 63)) & 1ULL) continue;
-      uint32_t k;
-      float vp = d2 + 0.0f;
-      std::memcpy(&k, &vp, 4);
-      if (k <= tau_u32) {
-        cand.push_back((static_cast<uint64_t>(k) << 32) | static_cast<uint32_t>(idx));
-      }
-    }
-  }
-}
 
-static __attribute__((target("avx2"))) void avx2_scan_topk_cell_annulus(
-    const float* px, const float* py, const int32_t* pidx,
-    int32_t s0, int32_t s1,
-    float rx, float ry, float tau_f, uint32_t tau_u32,
-    float pqx, float pqy, float prev_tau_f,
-    const uint64_t* prev_bits, std::vector<uint64_t>& cand) {
-  const __m256 vrx = _mm256_set1_ps(rx);
-  const __m256 vry = _mm256_set1_ps(ry);
-  const __m256 vtau = _mm256_set1_ps(tau_f);
-  const __m256 vpqx = _mm256_set1_ps(pqx);
-  const __m256 vpqy = _mm256_set1_ps(pqy);
-  const __m256 vptau = _mm256_set1_ps(prev_tau_f);
-  int32_t i = s0;
-  for (; i + 8 <= s1; i += 8) {
-    const __m256 vx = _mm256_loadu_ps(px + i);
-    const __m256 vy = _mm256_loadu_ps(py + i);
-    const __m256 dx = _mm256_sub_ps(vrx, vx);
-    const __m256 dy = _mm256_sub_ps(vry, vy);
-    const __m256 d2 = _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy));
-    const __m256 m_new = _mm256_cmp_ps(d2, vtau, _CMP_LE_OQ);
-    const __m256 dxp = _mm256_sub_ps(vpqx, vx);
-    const __m256 dyp = _mm256_sub_ps(vpqy, vy);
-    const __m256 d2p = _mm256_add_ps(_mm256_mul_ps(dxp, dxp), _mm256_mul_ps(dyp, dyp));
-    const __m256 m_out = _mm256_cmp_ps(d2p, vptau, _CMP_GE_OQ);
-    int mask = _mm256_movemask_ps(_mm256_and_ps(m_new, m_out));
-    if (mask == 0) continue;
-    alignas(32) float buf[8];
-    _mm256_store_ps(buf, d2);
-    while (mask != 0) {
-      const int bit = __builtin_ctz(static_cast<uint32_t>(mask));
-      mask &= mask - 1;
-      const int32_t idx = pidx[i + bit];
-      if ((prev_bits[idx >> 6] >> (idx & 63)) & 1ULL) continue;
-      const float v = buf[bit];
-      if (std::isfinite(v)) {
-        uint32_t k;
-        float vp = v + 0.0f;
-        std::memcpy(&k, &vp, 4);
-        if (k <= tau_u32) {
-          cand.push_back((static_cast<uint64_t>(k) << 32) | static_cast<uint32_t>(idx));
-        }
-      }
-    }
-  }
-  for (; i < s1; ++i) {
-    const float vx = px[i], vy = py[i];
-    const float dx = rx - vx, dy = ry - vy;
-    const float d2 = dx * dx + dy * dy;
-    if (d2 <= tau_f && std::isfinite(d2)) {
-      const float dxp = pqx - vx, dyp = pqy - vy;
-      if (dxp * dxp + dyp * dyp < prev_tau_f) continue;
-      const int32_t idx = pidx[i];
-      if ((prev_bits[idx >> 6] >> (idx & 63)) & 1ULL) continue;
-      uint32_t k;
-      float vp = d2 + 0.0f;
-      std::memcpy(&k, &vp, 4);
-      if (k <= tau_u32) {
-        cand.push_back((static_cast<uint64_t>(k) << 32) | static_cast<uint32_t>(idx));
-      }
-    }
-  }
-}
+#define VM_D2_VEC_FMA(dx, dy) _mm256_fmadd_ps((dx), (dx), _mm256_mul_ps((dy), (dy)))
+#define VM_D2_VEC_NOFMA(dx, dy) _mm256_add_ps(_mm256_mul_ps((dx), (dx)), _mm256_mul_ps((dy), (dy)))
+#define VM_D2_SC_FMA(dx, dy) std::fmaf((dx), (dx), (dy) * (dy))
+#define VM_D2_SC_NOFMA(dx, dy) ((dx) * (dx) + (dy) * (dy))
 
-static __attribute__((target("avx2,fma"))) void avx2_fma_scan_topk_cell(
-    const float* px, const float* py, const int32_t* pidx,
-    int32_t s0, int32_t s1,
-    float rx, float ry, float tau_f, uint32_t tau_u32,
-    std::vector<uint64_t>& cand) {
-  const __m256 vrx = _mm256_set1_ps(rx);
-  const __m256 vry = _mm256_set1_ps(ry);
-  const __m256 vtau = _mm256_set1_ps(tau_f);
-  const bool finite_tau = std::isfinite(tau_f);
-  int32_t i = s0;
-  for (; i + 8 <= s1; i += 8) {
-    __m256 vx = _mm256_loadu_ps(px + i);
-    __m256 vy = _mm256_loadu_ps(py + i);
-    __m256 dx = _mm256_sub_ps(vrx, vx);
-    __m256 dy = _mm256_sub_ps(vry, vy);
-    __m256 d2 = _mm256_fmadd_ps(dx, dx, _mm256_mul_ps(dy, dy));
-    if (finite_tau) {
-      int mask = _mm256_movemask_ps(_mm256_cmp_ps(d2, vtau, _CMP_LE_OQ));
-      if (mask == 0) continue;
-      alignas(32) float buf[8];
-      _mm256_store_ps(buf, d2);
-      while (mask != 0) {
-        int bit = __builtin_ctz(static_cast<uint32_t>(mask));
-        mask &= mask - 1;
-        float v = buf[bit];
-        if (std::isfinite(v)) {
-          uint32_t k;
-          float vp = v + 0.0f;
-          std::memcpy(&k, &vp, 4);
-          if (k <= tau_u32) {
-            cand.push_back((static_cast<uint64_t>(k) << 32) | static_cast<uint32_t>(pidx[i + bit]));
-          }
-        }
-      }
-    } else {
-      alignas(32) float buf[8];
-      _mm256_store_ps(buf, d2);
-      for (int bit = 0; bit < 8; ++bit) {
-        float v = buf[bit];
-        if (std::isfinite(v)) {
-          uint32_t k;
-          float vp = v + 0.0f;
-          std::memcpy(&k, &vp, 4);
-          cand.push_back((static_cast<uint64_t>(k) << 32) | static_cast<uint32_t>(pidx[i + bit]));
-        }
-      }
-    }
-  }
-  for (; i < s1; ++i) {
-    float dx = rx - px[i], dy = ry - py[i];
-    float d2 = std::fmaf(dx, dx, dy * dy);
-    if (std::isfinite(d2) && (!finite_tau || d2 <= tau_f)) {
-      uint32_t k;
-      float vp = d2 + 0.0f;
-      std::memcpy(&k, &vp, 4);
-      if (k <= tau_u32) {
-        cand.push_back((static_cast<uint64_t>(k) << 32) | static_cast<uint32_t>(pidx[i]));
-      }
-    }
-  }
-}
+VM_DEF_RESCORE_PREV_K(avx2_fma_rescore_prev_k, "avx2,fma", VM_D2_VEC_FMA, VM_D2_SC_FMA)
+VM_DEF_RESCORE_PREV_K(avx2_rescore_prev_k, "avx2", VM_D2_VEC_NOFMA, VM_D2_SC_NOFMA)
+VM_DEF_SCAN_TOPK_ANNULUS(avx2_fma_scan_topk_cell_annulus, "avx2,fma", VM_D2_VEC_FMA, VM_D2_SC_FMA)
+VM_DEF_SCAN_TOPK_ANNULUS(avx2_scan_topk_cell_annulus, "avx2", VM_D2_VEC_NOFMA, VM_D2_SC_NOFMA)
+VM_DEF_SCAN_TOPK_CELL(avx2_fma_scan_topk_cell, "avx2,fma", VM_D2_VEC_FMA, VM_D2_SC_FMA)
+VM_DEF_SCAN_TOPK_CELL(avx2_scan_topk_cell, "avx2", VM_D2_VEC_NOFMA, VM_D2_SC_NOFMA)
+
+#undef VM_D2_VEC_FMA
+#undef VM_D2_VEC_NOFMA
+#undef VM_D2_SC_FMA
+#undef VM_D2_SC_NOFMA
+#undef VM_DEF_RESCORE_PREV_K
+#undef VM_DEF_SCAN_TOPK_ANNULUS
+#undef VM_DEF_SCAN_TOPK_CELL
 
 static __attribute__((target("avx2"))) void avx2_scan_ed_cell_4corners(
     const float* px_p, const float* py_p, const float* pz_p, const int32_t* pi_p,
@@ -656,82 +516,17 @@ static __attribute__((target("avx2"))) void avx2_scan_lc_cell(
     }
     if (do_al || do_mi) {
       const bool dot_ge = (pdx_p[i] * edx + pdy_p[i] * edy) >= 0.0f;
-      if (dot_ge && do_al) {
+      const int off = dot_ge ? (do_al ? 1 : 0) : (do_mi ? 5 : 0);
+      if (off != 0) {
         for (int c = 0; c < 4; ++c) {
           const float dx = px - cx[c], dy = py - cy[c];
           const float raw = dx * dx + dy * dy + dz2;
           const float d = std::isnan(raw) ? -INFINITY : raw;
-          if ((d < bd[1 + c]) | ((d == bd[1 + c]) & (pi < bi[1 + c]))) { bd[1 + c] = d; bi[1 + c] = pi; }
-        }
-      } else if (!dot_ge && do_mi) {
-        for (int c = 0; c < 4; ++c) {
-          const float dx = px - cx[c], dy = py - cy[c];
-          const float raw = dx * dx + dy * dy + dz2;
-          const float d = std::isnan(raw) ? -INFINITY : raw;
-          if ((d < bd[5 + c]) | ((d == bd[5 + c]) & (pi < bi[5 + c]))) { bd[5 + c] = d; bi[5 + c] = pi; }
-        }
-      }
-    }
-  }
-}
-
-static __attribute__((target("avx2"))) void avx2_scan_topk_cell(
-    const float* px, const float* py, const int32_t* pidx,
-    int32_t s0, int32_t s1,
-    float rx, float ry, float tau_f, uint32_t tau_u32,
-    std::vector<uint64_t>& cand) {
-  const __m256 vrx = _mm256_set1_ps(rx);
-  const __m256 vry = _mm256_set1_ps(ry);
-  const __m256 vtau = _mm256_set1_ps(tau_f);
-  const bool finite_tau = std::isfinite(tau_f);
-  int32_t i = s0;
-  for (; i + 8 <= s1; i += 8) {
-    __m256 vx = _mm256_loadu_ps(px + i);
-    __m256 vy = _mm256_loadu_ps(py + i);
-    __m256 dx = _mm256_sub_ps(vrx, vx);
-    __m256 dy = _mm256_sub_ps(vry, vy);
-    __m256 d2 = _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy));
-    if (finite_tau) {
-      int mask = _mm256_movemask_ps(_mm256_cmp_ps(d2, vtau, _CMP_LE_OQ));
-      if (mask == 0) continue;
-      alignas(32) float buf[8];
-      _mm256_store_ps(buf, d2);
-      while (mask != 0) {
-        int bit = __builtin_ctz(static_cast<uint32_t>(mask));
-        mask &= mask - 1;
-        float v = buf[bit];
-        if (std::isfinite(v)) {
-          uint32_t k;
-          float vp = v + 0.0f;
-          std::memcpy(&k, &vp, 4);
-          if (k <= tau_u32) {
-            cand.push_back((static_cast<uint64_t>(k) << 32) | static_cast<uint32_t>(pidx[i + bit]));
+          if ((d < bd[off + c]) | ((d == bd[off + c]) & (pi < bi[off + c]))) {
+            bd[off + c] = d;
+            bi[off + c] = pi;
           }
         }
-      }
-    } else {
-      alignas(32) float buf[8];
-      _mm256_store_ps(buf, d2);
-      for (int bit = 0; bit < 8; ++bit) {
-        float v = buf[bit];
-        if (std::isfinite(v)) {
-          uint32_t k;
-          float vp = v + 0.0f;
-          std::memcpy(&k, &vp, 4);
-          cand.push_back((static_cast<uint64_t>(k) << 32) | static_cast<uint32_t>(pidx[i + bit]));
-        }
-      }
-    }
-  }
-  for (; i < s1; ++i) {
-    float dx = rx - px[i], dy = ry - py[i];
-    float d2 = dx * dx + dy * dy;
-    if (std::isfinite(d2) && (!finite_tau || d2 <= tau_f)) {
-      uint32_t k;
-      float vp = d2 + 0.0f;
-      std::memcpy(&k, &vp, 4);
-      if (k <= tau_u32) {
-        cand.push_back((static_cast<uint64_t>(k) << 32) | static_cast<uint32_t>(pidx[i]));
       }
     }
   }
@@ -946,15 +741,15 @@ static inline int32_t classify_rg_cell(float px, float py, float pz, float ox, f
   return kCellOverflow;
 }
 
-static inline float box_cell_min_sq_2d(
-    float qx_min, float qx_max, float qy_min, float qy_max,
-    float ox, float oy, int32_t gx, int32_t gy) {
+template <typename T>
+static inline T box_cell_min_sq_2d_t(
+    T qx_min, T qx_max, T qy_min, T qy_max, float ox, float oy, int32_t gx, int32_t gy) {
   const double rx_min = static_cast<double>(qx_min) - static_cast<double>(ox);
   const double rx_max = static_cast<double>(qx_max) - static_cast<double>(ox);
   const double ry_min = static_cast<double>(qy_min) - static_cast<double>(oy);
   const double ry_max = static_cast<double>(qy_max) - static_cast<double>(oy);
   if (!std::isfinite(rx_min) || !std::isfinite(rx_max) ||
-      !std::isfinite(ry_min) || !std::isfinite(ry_max)) return 0.0f;
+      !std::isfinite(ry_min) || !std::isfinite(ry_max)) return static_cast<T>(0.0);
   const double x_lo = static_cast<double>(gx) * static_cast<double>(kGridCellSize);
   const double x_hi = x_lo + static_cast<double>(kGridCellSize);
   const double y_lo = static_cast<double>(gy) * static_cast<double>(kGridCellSize);
@@ -965,18 +760,18 @@ static inline float box_cell_min_sq_2d(
   const double dy_raw = (ry_max < y_lo) ? (y_lo - ry_max) : ((ry_min > y_hi) ? (ry_min - y_hi) : 0.0);
   const double dx = std::max(0.0, dx_raw - mx);
   const double dy = std::max(0.0, dy_raw - my);
-  return static_cast<float>((dx * dx + dy * dy) * 0.9995);
+  return static_cast<T>((dx * dx + dy * dy) * 0.9995);
 }
 
-static inline float box_ring_lb_sq_2d(
-    float qx_min, float qx_max, float qy_min, float qy_max,
-    float ox, float oy, int32_t gcx, int32_t gcy, int32_t r_next) {
+template <typename T>
+static inline T box_ring_lb_sq_2d_t(
+    T qx_min, T qx_max, T qy_min, T qy_max, float ox, float oy, int32_t gcx, int32_t gcy, int32_t r_next) {
   const double rx_min = static_cast<double>(qx_min) - static_cast<double>(ox);
   const double rx_max = static_cast<double>(qx_max) - static_cast<double>(ox);
   const double ry_min = static_cast<double>(qy_min) - static_cast<double>(oy);
   const double ry_max = static_cast<double>(qy_max) - static_cast<double>(oy);
   if (!std::isfinite(rx_min) || !std::isfinite(rx_max) ||
-      !std::isfinite(ry_min) || !std::isfinite(ry_max)) return 0.0f;
+      !std::isfinite(ry_min) || !std::isfinite(ry_max)) return static_cast<T>(0.0);
   const int32_t lo_x = std::max(0, gcx - (r_next - 1));
   const int32_t hi_x = std::min(kGridG, gcx + r_next);
   const int32_t lo_y = std::max(0, gcy - (r_next - 1));
@@ -990,91 +785,33 @@ static inline float box_ring_lb_sq_2d(
   const double dx = std::min(rx_min - bx_lo, bx_hi - rx_max) - mx;
   const double dy = std::min(ry_min - by_lo, by_hi - ry_max) - my;
   const double d = std::min(dx, dy);
-  if (!(d > 0.0)) return 0.0f;
-  return static_cast<float>(d * d * 0.9995);
+  if (!(d > 0.0)) return static_cast<T>(0.0);
+  return static_cast<T>(d * d * 0.9995);
 }
 
-static inline float box_overflow_lb_sq_2d(
-    float qx_min, float qx_max, float qy_min, float qy_max, float ox, float oy) {
+template <typename T>
+static inline T box_overflow_lb_sq_2d_t(T qx_min, T qx_max, T qy_min, T qy_max, float ox, float oy) {
   const double rx_min = static_cast<double>(qx_min) - static_cast<double>(ox);
   const double rx_max = static_cast<double>(qx_max) - static_cast<double>(ox);
   const double ry_min = static_cast<double>(qy_min) - static_cast<double>(oy);
   const double ry_max = static_cast<double>(qy_max) - static_cast<double>(oy);
   if (!std::isfinite(rx_min) || !std::isfinite(rx_max) ||
-      !std::isfinite(ry_min) || !std::isfinite(ry_max)) return 0.0f;
+      !std::isfinite(ry_min) || !std::isfinite(ry_max)) return static_cast<T>(0.0);
   const double mx = 1e-4 + 1e-6 * std::max(std::fabs(rx_min), std::fabs(rx_max));
   const double my = 1e-4 + 1e-6 * std::max(std::fabs(ry_min), std::fabs(ry_max));
   const double dx = std::min(rx_min, static_cast<double>(kGridFullSpan) - rx_max) - mx;
   const double dy = std::min(ry_min, static_cast<double>(kGridFullSpan) - ry_max) - my;
   const double d = std::min(dx, dy);
-  if (!(d > 0.0)) return 0.0f;
-  return static_cast<float>(d * d * 0.9995);
+  if (!(d > 0.0)) return static_cast<T>(0.0);
+  return static_cast<T>(d * d * 0.9995);
 }
 
-static inline double box_cell_min_sq_2d_f64(
-    double qx_min, double qx_max, double qy_min, double qy_max,
-    float ox, float oy, int32_t gx, int32_t gy) {
-  const double rx_min = qx_min - static_cast<double>(ox);
-  const double rx_max = qx_max - static_cast<double>(ox);
-  const double ry_min = qy_min - static_cast<double>(oy);
-  const double ry_max = qy_max - static_cast<double>(oy);
-  if (!std::isfinite(rx_min) || !std::isfinite(rx_max) ||
-      !std::isfinite(ry_min) || !std::isfinite(ry_max)) return 0.0;
-  const double x_lo = static_cast<double>(gx) * static_cast<double>(kGridCellSize);
-  const double x_hi = x_lo + static_cast<double>(kGridCellSize);
-  const double y_lo = static_cast<double>(gy) * static_cast<double>(kGridCellSize);
-  const double y_hi = y_lo + static_cast<double>(kGridCellSize);
-  const double mx = 1e-4 + 1e-6 * std::max(std::fabs(rx_min), std::fabs(rx_max));
-  const double my = 1e-4 + 1e-6 * std::max(std::fabs(ry_min), std::fabs(ry_max));
-  const double dx_raw = (rx_max < x_lo) ? (x_lo - rx_max) : ((rx_min > x_hi) ? (rx_min - x_hi) : 0.0);
-  const double dy_raw = (ry_max < y_lo) ? (y_lo - ry_max) : ((ry_min > y_hi) ? (ry_min - y_hi) : 0.0);
-  const double dx = std::max(0.0, dx_raw - mx);
-  const double dy = std::max(0.0, dy_raw - my);
-  return (dx * dx + dy * dy) * 0.9995;
-}
-
-static inline double box_ring_lb_sq_2d_f64(
-    double qx_min, double qx_max, double qy_min, double qy_max,
-    float ox, float oy, int32_t gcx, int32_t gcy, int32_t r_next) {
-  const double rx_min = qx_min - static_cast<double>(ox);
-  const double rx_max = qx_max - static_cast<double>(ox);
-  const double ry_min = qy_min - static_cast<double>(oy);
-  const double ry_max = qy_max - static_cast<double>(oy);
-  if (!std::isfinite(rx_min) || !std::isfinite(rx_max) ||
-      !std::isfinite(ry_min) || !std::isfinite(ry_max)) return 0.0;
-  const int32_t lo_x = std::max(0, gcx - (r_next - 1));
-  const int32_t hi_x = std::min(kGridG, gcx + r_next);
-  const int32_t lo_y = std::max(0, gcy - (r_next - 1));
-  const int32_t hi_y = std::min(kGridG, gcy + r_next);
-  const double bx_lo = static_cast<double>(lo_x) * static_cast<double>(kGridCellSize);
-  const double bx_hi = static_cast<double>(hi_x) * static_cast<double>(kGridCellSize);
-  const double by_lo = static_cast<double>(lo_y) * static_cast<double>(kGridCellSize);
-  const double by_hi = static_cast<double>(hi_y) * static_cast<double>(kGridCellSize);
-  const double mx = 1e-4 + 1e-6 * std::max(std::fabs(rx_min), std::fabs(rx_max));
-  const double my = 1e-4 + 1e-6 * std::max(std::fabs(ry_min), std::fabs(ry_max));
-  const double dx = std::min(rx_min - bx_lo, bx_hi - rx_max) - mx;
-  const double dy = std::min(ry_min - by_lo, by_hi - ry_max) - my;
-  const double d = std::min(dx, dy);
-  if (!(d > 0.0)) return 0.0;
-  return d * d * 0.9995;
-}
-
-static inline double box_overflow_lb_sq_2d_f64(
-    double qx_min, double qx_max, double qy_min, double qy_max, float ox, float oy) {
-  const double rx_min = qx_min - static_cast<double>(ox);
-  const double rx_max = qx_max - static_cast<double>(ox);
-  const double ry_min = qy_min - static_cast<double>(oy);
-  const double ry_max = qy_max - static_cast<double>(oy);
-  if (!std::isfinite(rx_min) || !std::isfinite(rx_max) ||
-      !std::isfinite(ry_min) || !std::isfinite(ry_max)) return 0.0;
-  const double mx = 1e-4 + 1e-6 * std::max(std::fabs(rx_min), std::fabs(rx_max));
-  const double my = 1e-4 + 1e-6 * std::max(std::fabs(ry_min), std::fabs(ry_max));
-  const double dx = std::min(rx_min, static_cast<double>(kGridFullSpan) - rx_max) - mx;
-  const double dy = std::min(ry_min, static_cast<double>(kGridFullSpan) - ry_max) - my;
-  const double d = std::min(dx, dy);
-  if (!(d > 0.0)) return 0.0;
-  return d * d * 0.9995;
-}
+#define box_cell_min_sq_2d box_cell_min_sq_2d_t<float>
+#define box_ring_lb_sq_2d box_ring_lb_sq_2d_t<float>
+#define box_overflow_lb_sq_2d box_overflow_lb_sq_2d_t<float>
+#define box_cell_min_sq_2d_f64 box_cell_min_sq_2d_t<double>
+#define box_ring_lb_sq_2d_f64 box_ring_lb_sq_2d_t<double>
+#define box_overflow_lb_sq_2d_f64 box_overflow_lb_sq_2d_t<double>
 
 /* ---------------- 64-Byte Aligned Recycled Buffer Pool (Zero-Copy DLPack) ---------------- */
 
@@ -4696,34 +4433,28 @@ static PyObject* VmaxCpuSession_reset(VmaxCpuSessionObject* self, PyObject* args
     cfg.obj_feat_packed = static_cast<int64_t>(obj_p);
   }
 
-  if (!get_buf_seq(log_seq, 9, d->log_b, false)) return nullptr;
-  if (PyObject_GetBuffer(is_sdc_o, &d->is_sdc_b, PyBUF_C_CONTIGUOUS) != 0) {
-    for (int i = 0; i < 9; ++i) PyBuffer_Release(&d->log_b[i]);
+  int n_log = 0, n_rg = 0, n_sp = 0, n_tl = 0, has_sdc = 0, has_ot = 0;
+  auto fail_bufs = [&]() -> PyObject* {
+    for (int i = 0; i < n_log; ++i) PyBuffer_Release(&d->log_b[i]);
+    for (int i = 0; i < n_rg; ++i) PyBuffer_Release(&d->rg_b[i]);
+    for (int i = 0; i < n_sp; ++i) PyBuffer_Release(&d->sp_b[i]);
+    for (int i = 0; i < n_tl; ++i) PyBuffer_Release(&d->tl_b[i]);
+    if (has_sdc) PyBuffer_Release(&d->is_sdc_b);
+    if (has_ot) PyBuffer_Release(&d->obj_types_b);
     return nullptr;
-  }
-  if (PyObject_GetBuffer(obj_types_o, &d->obj_types_b, PyBUF_C_CONTIGUOUS) != 0) {
-    for (int i = 0; i < 9; ++i) PyBuffer_Release(&d->log_b[i]);
-    PyBuffer_Release(&d->is_sdc_b);
-    return nullptr;
-  }
-  if (!get_buf_seq(rg_seq, 8, d->rg_b, false)) {
-    for (int i = 0; i < 9; ++i) PyBuffer_Release(&d->log_b[i]);
-    PyBuffer_Release(&d->is_sdc_b); PyBuffer_Release(&d->obj_types_b);
-    return nullptr;
-  }
-  if (!get_buf_seq(sp_seq, 6, d->sp_b, false)) {
-    for (int i = 0; i < 9; ++i) PyBuffer_Release(&d->log_b[i]);
-    PyBuffer_Release(&d->is_sdc_b); PyBuffer_Release(&d->obj_types_b);
-    for (int i = 0; i < 8; ++i) PyBuffer_Release(&d->rg_b[i]);
-    return nullptr;
-  }
-  if (!get_buf_seq(tl_seq, 5, d->tl_b, false)) {
-    for (int i = 0; i < 9; ++i) PyBuffer_Release(&d->log_b[i]);
-    PyBuffer_Release(&d->is_sdc_b); PyBuffer_Release(&d->obj_types_b);
-    for (int i = 0; i < 8; ++i) PyBuffer_Release(&d->rg_b[i]);
-    for (int i = 0; i < 6; ++i) PyBuffer_Release(&d->sp_b[i]);
-    return nullptr;
-  }
+  };
+  if (!get_buf_seq(log_seq, 9, d->log_b, false)) return fail_bufs();
+  n_log = 9;
+  if (PyObject_GetBuffer(is_sdc_o, &d->is_sdc_b, PyBUF_C_CONTIGUOUS) != 0) return fail_bufs();
+  has_sdc = 1;
+  if (PyObject_GetBuffer(obj_types_o, &d->obj_types_b, PyBUF_C_CONTIGUOUS) != 0) return fail_bufs();
+  has_ot = 1;
+  if (!get_buf_seq(rg_seq, 8, d->rg_b, false)) return fail_bufs();
+  n_rg = 8;
+  if (!get_buf_seq(sp_seq, 6, d->sp_b, false)) return fail_bufs();
+  n_sp = 6;
+  if (!get_buf_seq(tl_seq, 5, d->tl_b, false)) return fail_bufs();
+  n_tl = 5;
   d->pinned = true;
 
   Py_buffer out_b[7];
@@ -5378,6 +5109,25 @@ static inline void rollout_expert_sdc_one(
   }
 }
 
+static inline float eval_progress_ratio_norm(
+    double run_max, const VmaxScenarioStatic& st, size_t tot_idx, bool is_math) {
+  if (is_math && !st.has_sdc) return 0.0f;
+  if (is_math) {
+    const double tot = st.exp_cum_f64[tot_idx];
+    return (tot < 0.5) ? 1.0f : static_cast<float>(run_max / tot);
+  }
+  const float tot = st.exp_cum[tot_idx];
+  return (tot < 0.5f) ? 1.0f : (static_cast<float>(run_max) / tot);
+}
+
+static inline void pad_terminated_ep_metrics(float* out_ep, int32_t* out_steps, int32_t b, int32_t B, int32_t S, int32_t term_s) {
+  out_steps[b] = term_s + 1;
+  for (int m = 0; m < 14; ++m) {
+    float* row = out_ep + (static_cast<int64_t>(m) * B + b) * S;
+    for (int32_t s = term_s + 1; s < S; ++s) row[s] = -2.0f;
+  }
+}
+
 static void run_vmax_expert_episode_core(const VmaxExpertCoreArgs& a) {
   const int32_t B = a.B, T = a.T, S = a.num_steps;
   if (B <= 0 || S <= 0) return;
@@ -5442,15 +5192,7 @@ static void run_vmax_expert_episode_core(const VmaxExpertCoreArgs& a) {
               a.tl_valid, a.allow_inj);
           prev_rl = mo.cur_rl_id;
           run_max = fmaxd_nan(run_max, mo.step_proj);
-          if (is_math && !tl_st.has_sdc) {
-            mo.m[13] = 0.0f;
-          } else if (is_math) {
-            double tot = tl_st.exp_cum_f64[tot_idx];
-            mo.m[13] = (tot < 0.5) ? 1.0f : static_cast<float>(run_max / tot);
-          } else {
-            float tot = tl_st.exp_cum[tot_idx];
-            mo.m[13] = (tot < 0.5f) ? 1.0f : (static_cast<float>(run_max) / tot);
-          }
+          mo.m[13] = eval_progress_ratio_norm(run_max, tl_st, tot_idx, is_math);
           float tsum = 0.0f;
           for (int m = 0; m < 14; ++m) {
             a.out_ep[(static_cast<int64_t>(m) * a.B + b) * S + s] = mo.m[m];
@@ -5458,11 +5200,7 @@ static void run_vmax_expert_episode_core(const VmaxExpertCoreArgs& a) {
           }
           if (tsum > 0.0f) { term_s = s; break; }
         }
-        a.out_steps[b] = term_s + 1;
-        for (int m = 0; m < 14; ++m) {
-          float* row = a.out_ep + (static_cast<int64_t>(m) * a.B + b) * S;
-          for (int32_t s = term_s + 1; s < S; ++s) row[s] = -2.0f;
-        }
+        pad_terminated_ep_metrics(a.out_ep, a.out_steps, b, a.B, S, term_s);
       }
     }, &fctx);
     return;
@@ -5562,28 +5300,14 @@ static void run_vmax_expert_episode_core(const VmaxExpertCoreArgs& a) {
     int32_t term_s = S - 1;
     for (int32_t s = 0; s < S; ++s) {
       run_max = fmaxd_nan(run_max, g_vmax_ffi_scratch.step_proj[static_cast<size_t>(b) * (S + 1) + s]);
-      float pr;
-      if (is_math && !st.has_sdc) {
-        pr = 0.0f;
-      } else if (is_math) {
-        double tot = st.exp_cum_f64[tot_idx];
-        pr = (tot < 0.5) ? 1.0f : static_cast<float>(run_max / tot);
-      } else {
-        float tot = st.exp_cum[tot_idx];
-        pr = (tot < 0.5f) ? 1.0f : (static_cast<float>(run_max) / tot);
-      }
-      a.out_ep[(13LL * B + b) * S + s] = pr;
+      a.out_ep[(13LL * B + b) * S + s] = eval_progress_ratio_norm(run_max, st, tot_idx, is_math);
       float tsum = 0.0f;
       for (int m = 0; m < 14; ++m) {
         if (a.term_mask & (1 << m)) tsum += a.out_ep[(static_cast<int64_t>(m) * B + b) * S + s];
       }
       if (tsum > 0.0f) { term_s = s; break; }
     }
-    a.out_steps[b] = term_s + 1;
-    for (int m = 0; m < 14; ++m) {
-      float* row = a.out_ep + (static_cast<int64_t>(m) * B + b) * S;
-      for (int32_t s = term_s + 1; s < S; ++s) row[s] = -2.0f;
-    }
+    pad_terminated_ep_metrics(a.out_ep, a.out_steps, b, B, S, term_s);
   }
 #if VM_CPU_HAVE_POSIX
   pthread_mutex_unlock(&g_vmax_ffi_scratch.mu);

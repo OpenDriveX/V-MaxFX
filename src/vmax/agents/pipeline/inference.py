@@ -75,6 +75,50 @@ def generate_unroll(
     return env_transition, metrics, data
 
 
+def _step_and_build_transition(
+    env_transition: wrappers.EnvTransition,
+    env: wrappers.BraxWrapper,
+    action_data: jax.Array,
+    *,
+    use_partial_transition: bool = False,
+    policy_extras: dict[str, Any] | None = None,
+    extra_fields: Sequence[str] = (),
+) -> tuple[wrappers.EnvTransition, datatypes.RLTransition | datatypes.RLPartialTransition]:
+    """Validate and apply action, then construct full or partial RLTransition."""
+    action = _create_valid_action(action_data)
+    next_env_transition = env.step(env_transition, action)
+    common: dict[str, Any] = {
+        "observation": env_transition.observation,
+        "action": action.data,
+        "reward": next_env_transition.reward,
+        "flag": next_env_transition.flag,
+        "done": next_env_transition.done,
+    }
+    if policy_extras is not None:
+        common["extras"] = {
+            "policy_extras": policy_extras,
+            "state_extras": {field: next_env_transition.info[field] for field in extra_fields},
+        }
+    if use_partial_transition:
+        return next_env_transition, datatypes.RLPartialTransition(**common)
+    return next_env_transition, datatypes.RLTransition(next_observation=next_env_transition.observation, **common)
+
+
+def _rule_based_step(
+    env_transition: wrappers.EnvTransition,
+    env: wrappers.BraxWrapper,
+    select_action_fn: Callable,
+) -> tuple[wrappers.EnvTransition, datatypes.RLTransition]:
+    """Execute a batched/single rule-based policy step."""
+    first_leaf = jax.tree.leaves(env_transition.observation)[0]
+    if first_leaf.ndim >= 1 and first_leaf.shape[0] > 1:
+        action_sdc = jax.vmap(select_action_fn)(env_transition.observation)
+    else:
+        observation = jax.tree.map(lambda x: x[0], env_transition.observation)
+        action_sdc = jnp.expand_dims(select_action_fn(observation), axis=0)
+    return _step_and_build_transition(env_transition, env, action_sdc)
+
+
 def policy_step(
     env_transition: wrappers.EnvTransition,
     env: wrappers.BraxWrapper,
@@ -83,48 +127,16 @@ def policy_step(
     extra_fields: Sequence[str] = (),
     use_partial_transition: bool = False,
 ) -> tuple[wrappers.EnvTransition, datatypes.RLTransition | datatypes.RLPartialTransition]:
-    """Perform a policy step by selecting an action and applying it to the environment.
-
-    Args:
-        env_transition: Initial environment transition.
-        env: Brax environment wrapper.
-        policy_fn: Policy function to generate actions.
-        key: Random key for generating actions.
-        extra_fields: Additional fields to include in the RL transition.
-        use_partial_transition: Whether to use a partial transition.
-
-    Returns:
-        Tuple containing the next environment transition and the generated RL transition.
-    """
+    """Perform a policy step by selecting an action and applying it to the environment."""
     actions, policy_extras = policy_fn(env_transition.observation, key)
-    actions = _create_valid_action(actions)
-
-    # Apply the actions to the environment and get the resulting slice of the episode
-    next_env_transition = env.step(env_transition, actions)
-
-    state_extras = {field: next_env_transition.info[field] for field in extra_fields}
-
-    if use_partial_transition:
-        rl_transition = datatypes.RLPartialTransition(
-            observation=env_transition.observation,
-            action=actions.data,
-            reward=next_env_transition.reward,
-            flag=next_env_transition.flag,
-            done=next_env_transition.done,
-            extras={"policy_extras": policy_extras, "state_extras": state_extras},
-        )
-    else:
-        rl_transition = datatypes.RLTransition(
-            observation=env_transition.observation,
-            action=actions.data,
-            reward=next_env_transition.reward,
-            flag=next_env_transition.flag,
-            next_observation=next_env_transition.observation,
-            done=next_env_transition.done,
-            extras={"policy_extras": policy_extras, "state_extras": state_extras},
-        )
-
-    return next_env_transition, rl_transition
+    return _step_and_build_transition(
+        env_transition,
+        env,
+        actions,
+        use_partial_transition=use_partial_transition,
+        policy_extras=policy_extras,
+        extra_fields=extra_fields,
+    )
 
 
 def random_step(
@@ -135,37 +147,11 @@ def random_step(
     action_shape: tuple = (2,),
     action_bounds: tuple[float, float] = (-1.0, 1.0),
 ) -> tuple[wrappers.EnvTransition, datatypes.RLPartialTransition]:
-    """Execute a random action step within the specified bounds.
-
-    Args:
-        env_transition: Initial environment transition.
-        env: Brax environment wrapper.
-        policy_fn: Not used, included for API consistency.
-        key: Random key for generating actions. Must be provided.
-        action_shape: Shape of the action to generate.
-        action_bounds: Bounds for the action values.
-
-    Returns:
-        Tuple containing the next environment transition and the generated RL transition.
-    """
+    """Execute a random action step within the specified bounds."""
     if key is None:
         raise ValueError("Random key must be provided for random_step")
-
-    # Generating actions within the specified bounds
     actions = jax.random.uniform(key=key, shape=action_shape, minval=action_bounds[0], maxval=action_bounds[1])
-    actions = _create_valid_action(actions)
-
-    next_env_transition = env.step(env_transition, actions)
-
-    rl_transition = datatypes.RLPartialTransition(
-        observation=env_transition.observation,
-        action=actions.data,
-        reward=next_env_transition.reward,
-        flag=next_env_transition.flag,
-        done=next_env_transition.done,
-    )
-
-    return next_env_transition, rl_transition
+    return _step_and_build_transition(env_transition, env, actions, use_partial_transition=True)
 
 
 def _infer_sdc_expert_action_data(
@@ -191,42 +177,11 @@ def expert_step(
     key: jax.Array | None = None,
     use_partial_transition: bool = False,
 ) -> tuple[wrappers.EnvTransition, datatypes.RLTransition | datatypes.RLPartialTransition]:
-    """Execute a step using an expert policy based on the SDC's logged trajectory.
-
-    Args:
-        env_transition: Initial environment transition.
-        env: Brax environment wrapper.
-        policy_fn: Not used, included for API consistency.
-        key: Not used, included for API consistency.
-        use_partial_transition: Whether to use a partial transition.
-
-    Returns:
-        Tuple containing the next environment transition and the generated RL transition.
-    """
+    """Execute a step using an expert policy based on the SDC's logged trajectory."""
     action_sdc = _infer_sdc_expert_action_data(env_transition.state, env.dynamics_model)
-
-    action_sdc = _create_valid_action(action_sdc)
-    next_env_transition = env.step(env_transition, action_sdc)
-
-    if use_partial_transition:
-        rl_transition = datatypes.RLPartialTransition(
-            observation=env_transition.observation,
-            action=action_sdc.data,
-            reward=next_env_transition.reward,
-            flag=next_env_transition.flag,
-            done=next_env_transition.done,
-        )
-    else:
-        rl_transition = datatypes.RLTransition(
-            observation=env_transition.observation,
-            action=action_sdc.data,
-            reward=next_env_transition.reward,
-            flag=next_env_transition.flag,
-            next_observation=next_env_transition.observation,
-            done=next_env_transition.done,
-        )
-
-    return next_env_transition, rl_transition
+    return _step_and_build_transition(
+        env_transition, env, action_sdc, use_partial_transition=use_partial_transition,
+    )
 
 
 def idm_step(
@@ -235,37 +190,8 @@ def idm_step(
     policy_fn: Callable | None = None,
     key: jax.Array | None = None,
 ) -> tuple[wrappers.EnvTransition, datatypes.RLTransition]:
-    """Execute a single step using the IDM policy.
-
-    Args:
-        env_transition: Initial environment transition.
-        env: Brax environment wrapper.
-        policy_fn: Not used, included for API consistency.
-        key: Not used, included for API consistency.
-
-    Returns:
-        Tuple containing the next environment transition and the generated RL transition.
-    """
-    first_leaf = jax.tree.leaves(env_transition.observation)[0]
-    if first_leaf.ndim >= 1 and first_leaf.shape[0] > 1:
-        action_sdc = jax.vmap(idm.select_action)(env_transition.observation)
-    else:
-        observation = jax.tree.map(lambda x: x[0], env_transition.observation)
-        action_sdc = jnp.expand_dims(idm.select_action(observation), axis=0)
-
-    action_sdc = _create_valid_action(action_sdc)
-    next_env_transition = env.step(env_transition, action_sdc)
-
-    rl_transition = datatypes.RLTransition(
-        observation=env_transition.observation,
-        action=action_sdc.data,
-        reward=next_env_transition.reward,
-        flag=next_env_transition.flag,
-        next_observation=next_env_transition.observation,
-        done=next_env_transition.done,
-    )
-
-    return next_env_transition, rl_transition
+    """Execute a single step using the IDM policy."""
+    return _rule_based_step(env_transition, env, idm.select_action)
 
 
 def pdm_step(
@@ -274,37 +200,8 @@ def pdm_step(
     policy_fn: Callable | None = None,
     key: jax.Array | None = None,
 ) -> tuple[wrappers.EnvTransition, datatypes.RLTransition]:
-    """Execute a single step using the PDM policy.
-
-    Args:
-        env_transition: Initial environment transition.
-        env: Brax environment wrapper.
-        policy_fn: Not used, included for API consistency.
-        key: Not used, included for API consistency.
-
-    Returns:
-        Tuple containing the next environment transition and the generated RL transition.
-    """
-    first_leaf = jax.tree.leaves(env_transition.observation)[0]
-    if first_leaf.ndim >= 1 and first_leaf.shape[0] > 1:
-        action_sdc = jax.vmap(pdm.select_action)(env_transition.observation)
-    else:
-        observation = jax.tree.map(lambda x: x[0], env_transition.observation)
-        action_sdc = jnp.expand_dims(pdm.select_action(observation), axis=0)
-    action_sdc = _create_valid_action(action_sdc)
-
-    next_env_transition = env.step(env_transition, action_sdc)
-
-    rl_transition = datatypes.RLTransition(
-        observation=env_transition.observation,
-        action=action_sdc.data,
-        reward=next_env_transition.reward,
-        flag=next_env_transition.flag,
-        next_observation=next_env_transition.observation,
-        done=next_env_transition.done,
-    )
-
-    return next_env_transition, rl_transition
+    """Execute a single step using the PDM policy."""
+    return _rule_based_step(env_transition, env, pdm.select_action)
 
 
 def constant_step(
@@ -313,32 +210,8 @@ def constant_step(
     policy_fn: Callable | None = None,
     key: jax.Array | None = None,
 ) -> tuple[wrappers.EnvTransition, datatypes.RLTransition]:
-    """Execute a constant step that applies zero actions to the environment.
-
-    Args:
-        env_transition: Initial environment transition.
-        env: Brax environment wrapper.
-        policy_fn: Not used, included for API consistency.
-        key: Not used, included for API consistency.
-
-    Returns:
-        Tuple containing the next environment transition and the generated RL transition.
-    """
-    # Generating actions within the specified bounds for the full batch
+    """Execute a constant step that applies zero actions to the environment."""
     batch_shape = env_transition.state.shape
     act_dim = env.action_spec().data.shape[-1] if hasattr(env, "action_spec") else 2
     actions = jnp.zeros((*batch_shape, act_dim), dtype=jnp.float32)
-    actions = _create_valid_action(actions)
-
-    next_env_transition = env.step(env_transition, actions)
-
-    rl_transition = datatypes.RLTransition(
-        observation=env_transition.observation,
-        action=actions.data,
-        reward=next_env_transition.reward,
-        flag=next_env_transition.flag,
-        next_observation=next_env_transition.observation,
-        done=next_env_transition.done,
-    )
-
-    return next_env_transition, rl_transition
+    return _step_and_build_transition(env_transition, env, actions)

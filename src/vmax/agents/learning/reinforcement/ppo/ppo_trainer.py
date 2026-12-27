@@ -5,21 +5,16 @@
 
 from __future__ import annotations
 
-import os
 import typing
 from collections.abc import Callable
 from functools import partial
-from time import perf_counter
 
 import jax
-from tqdm import tqdm
 
-from vmax import mode as _mode
 from vmax.agents import datatypes, pipeline
+from vmax.agents.learning._common import make_unroll_and_eval, run_training_loop
 from vmax.agents.learning.reinforcement import ppo
 from vmax.agents.pipeline import inference, pmap
-from vmax.scripts.training import train_utils
-from vmax.simulator import metrics as _metrics
 
 
 if typing.TYPE_CHECKING:
@@ -132,13 +127,17 @@ def train(
     step_fn = partial(inference.policy_step, extra_fields=("truncation", "steps", "rewards"))
     print("-> Initializing networks... Done.")
 
-    unroll_fn = partial(
-        inference.generate_unroll,
-        unroll_length=unroll_length,
-        env=env,
-        step_fn=step_fn,
+    unroll_fn, run_evaluation = make_unroll_and_eval(
+        pipeline,
+        inference,
+        env,
+        policy_fn,
+        step_fn,
+        unroll_length,
+        scenario_length,
+        num_scenario_per_eval,
+        num_devices,
     )
-
     run_training = partial(
         pipeline.run_training_on_policy,
         env=env,
@@ -148,95 +147,31 @@ def train(
         scan_length=batch_size * num_minibatches // num_envs,
         grad_updates_per_step=grad_updates_per_step,
     )
-    run_evaluation = partial(
-        pipeline.run_evaluation,
-        env=env,
-        policy_fn=policy_fn,
-        step_fn=step_fn,
-        scan_length=scenario_length * num_scenario_per_eval,
-    )
-
     run_training = pmap.compile_data_parallel(
         run_training,
         axis_name="batch",
         donate_argnums=(1,),
         num_devices=num_devices,
     )
-    run_evaluation = pmap.compile_data_parallel(run_evaluation, axis_name="batch", num_devices=num_devices)
 
-    time_training = perf_counter()
-
-    current_step = 0
-
-    print("-> Ground Control to Major Tom...")
-    for iter in tqdm(range(total_iters), desc="Training", total=total_iters, dynamic_ncols=True, disable=disable_tqdm):
-        rng, iter_key = jax.random.split(rng)
-        iter_keys = jax.random.split(iter_key, num_devices)
-
-        # Batch data generation
-        t = perf_counter()
-        batch_scenarios = next(data_generator)
-        epoch_data_time = perf_counter() - t
-
-        # Training step
-        t = perf_counter()
-        training_state, training_metrics = run_training(batch_scenarios, training_state, iter_keys)
-        jax.block_until_ready(training_metrics)
-
-        epoch_training_time = perf_counter() - t
-
-        #  Log training metrics
-        t = perf_counter()
-        training_metrics = pmap.flatten_tree(training_metrics)
-        training_metrics = jax.device_get(training_metrics)
-        training_metrics = _metrics.collect(training_metrics, "ep_len_mean")
-
-        current_step = int(pmap.unpmap(training_state.env_steps))
-
-        metrics = {
-            "runtime/sps": int(env_step_per_training_step / epoch_training_time),
-            **{f"{name}": value for name, value in training_metrics.items()},
-        }
-
-        if do_save and not iter % save_freq:
-            path = os.path.join(checkpoint_logdir, f"model_{current_step}.safetensors")
-            train_utils.save_params(path, pmap.unpmap(training_state.params))
-
-        epoch_log_time = perf_counter() - t
-
-        # Evaluation
-        t = perf_counter()
-        if do_evaluation and not iter % eval_freq:
-            with _mode.compute_dtype("float32"):
-                eval_metrics = run_evaluation(eval_scenario, training_state)
-            jax.block_until_ready(eval_metrics)
-            eval_metrics = pmap.flatten_tree(eval_metrics)
-            eval_metrics = _metrics.collect(eval_metrics, "ep_len_mean")
-            progress_fn(current_step, eval_metrics)
-
-        epoch_eval_time = perf_counter() - t
-
-        if not iter % log_freq:
-            metrics["runtime/data_time"] = epoch_data_time
-            metrics["runtime/training_time"] = epoch_training_time
-            metrics["runtime/log_time"] = epoch_log_time
-            metrics["runtime/eval_time"] = epoch_eval_time
-            metrics["runtime/iter_time"] = epoch_data_time + epoch_training_time + epoch_log_time + epoch_eval_time
-            metrics["runtime/wall_time"] = perf_counter() - time_training
-            metrics["train/rl_gradient_steps"] = int(pmap.unpmap(training_state.rl_gradient_steps))
-            metrics["train/env_steps"] = current_step
-
-            progress_fn(current_step, metrics, total_timesteps)
-
-            if disable_tqdm:
-                print(f"-> Step {current_step}/{total_timesteps} - {(current_step / total_timesteps) * 100:.2f}%")
-
-    print(f"-> Training took {perf_counter() - time_training:.2f}s")
-    assert current_step >= total_timesteps
-
-    if checkpoint_logdir:
-        path = os.path.join(checkpoint_logdir, "model_final.safetensors")
-        train_utils.save_params(path, pmap.unpmap(training_state.params))
-
-    pmap.assert_is_replicated(training_state)
-    pmap.synchronize_hosts()
+    run_training_loop(
+        total_iters=total_iters,
+        total_timesteps=total_timesteps,
+        env_steps_per_iter=env_step_per_training_step,
+        num_devices=num_devices,
+        rng=rng,
+        data_generator=data_generator,
+        training_state=training_state,
+        train_step_fn=lambda _iter_idx, batch_scenarios, ts, iter_keys: run_training(batch_scenarios, ts, iter_keys),
+        run_evaluation=run_evaluation,
+        eval_scenario=eval_scenario,
+        grad_step_keys=("rl_gradient_steps",),
+        checkpoint_logdir=checkpoint_logdir,
+        save_freq=save_freq,
+        eval_freq=eval_freq,
+        log_freq=log_freq,
+        do_save=do_save,
+        do_evaluation=do_evaluation,
+        disable_tqdm=disable_tqdm,
+        progress_fn=progress_fn,
+    )

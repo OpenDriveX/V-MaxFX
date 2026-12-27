@@ -4,6 +4,7 @@
 """Utility functions for evaluation script."""
 
 import dataclasses
+import importlib
 import inspect
 import json
 import math
@@ -230,6 +231,13 @@ def _find_obs_wrapper_for_rg_ball(inner_env: Any) -> _ObsWrapper | None:
     return None
 
 
+def _get_meters_box_rad(fe: Any) -> float:
+    return math.hypot(
+        max(float(fe._meters_box["front"]), float(fe._meters_box["back"])),
+        max(float(fe._meters_box["left"]), float(fe._meters_box["right"])),
+    )
+
+
 def _resolve_rg_ball_config(env: Any, need_obs: bool, num_rg_points: int) -> tuple[bool, float]:
     """Return ``(use_ball, refresh_margin)`` when the certified lazy roadgraph ball is 0-ULP exact."""
     env_pm = _mode.resolve_env_precision_mode(env)
@@ -258,11 +266,7 @@ def _resolve_rg_ball_config(env: Any, need_obs: bool, num_rg_points: int) -> tup
     ):
         return False, 0.0
     if fe._meters_box is not None:
-        box_rad = math.hypot(
-            max(float(fe._meters_box["front"]), float(fe._meters_box["back"])),
-            max(float(fe._meters_box["left"]), float(fe._meters_box["right"])),
-        )
-        return True, box_rad + 2.0
+        return True, _get_meters_box_rad(fe) + 2.0
     return True, 26.0
 
 
@@ -277,10 +281,7 @@ def _resolve_meters_box_rad(env: Any, need_obs: bool) -> float:
     obs_wrapper = _find_obs_wrapper_for_rg_ball(env.env.env)
     fe = obs_wrapper.features_extractor if obs_wrapper is not None else None
     if type(fe) is VecFeaturesExtractor and fe._meters_box is not None:
-        return math.hypot(
-            max(float(fe._meters_box["front"]), float(fe._meters_box["back"])),
-            max(float(fe._meters_box["left"]), float(fe._meters_box["right"])),
-        )
+        return _get_meters_box_rad(fe)
     return 0.0
 
 
@@ -324,54 +325,8 @@ def _build_rg_ball_batched(
 
     bad_2d_b, all_fit_b = jax.vmap(_check_2d_meta)(full_rg, cx, cy)
 
-    if _can_use_rg_ball_cuda(full_rg, cx, cy, k_ep):
-        sub_idx_b, kth_sq_b = _ck.rg_topk_sorted_cuda(
-            full_rg.x,
-            full_rg.y,
-            full_rg.z,
-            full_rg.valid,
-            cx,
-            cy,
-            k=k_ep,
-            pull_z_nan=True,
-            return_kplus1=True,
-        )
-        r_cert_b = jnp.where(
-            bad_2d_b,
-            jnp.float32(-1.0),
-            jnp.where(
-                all_fit_b,
-                jnp.float32(jnp.inf),
-                jnp.where(
-                    jnp.isfinite(kth_sq_b) & (kth_sq_b >= 0.0),
-                    jnp.sqrt(jnp.maximum(0.0, kth_sq_b)),
-                    jnp.float32(-1.0),
-                ),
-            ),
-        )
-
-        def _gather_one(rg, sub_idx):
-            sub_rg = jax.tree.map(lambda a: a[sub_idx], rg)
-            prior_orig = jnp.maximum(0, sub_idx - 1)
-            rg_prior = (
-                rg.dir_x[prior_orig],
-                rg.dir_y[prior_orig],
-                rg.ids[sub_idx] == rg.ids[prior_orig],
-            )
-            return sub_rg, rg_prior
-
-        sub_rg_b, rg_prior_b = jax.vmap(_gather_one)(full_rg, sub_idx_b)
-        return sub_rg_b, rg_prior_b, cx, cy, r_cert_b
-
-    def _build_one(rg, x, y, bad_2d, all_fit):
-        dx = rg.x - x
-        dy = rg.y - y
-        sq_raw = jnp.where(rg.valid, dx * dx + dy * dy, jnp.inf)
-        # Map valid NaNs (including NaN z) to -inf so any valid NaN point is always included in the ball.
-        sq = jnp.where(jnp.isnan(sq_raw) | (rg.valid & jnp.isnan(rg.z)), -jnp.inf, sq_raw)
-        vals, idx = jax.lax.top_k(-sq, k_ep + 1)
-        kth_sq = -vals[k_ep]
-        r_cert = jnp.where(
+    def _compute_r_cert(bad_2d, all_fit, kth_sq):
+        return jnp.where(
             bad_2d,
             jnp.float32(-1.0),
             jnp.where(
@@ -384,14 +339,37 @@ def _build_rg_ball_batched(
                 ),
             ),
         )
-        sub_idx = jnp.sort(idx[:k_ep])
+
+    def _gather_one(rg, sub_idx):
         sub_rg = jax.tree.map(lambda a: a[sub_idx], rg)
         prior_orig = jnp.maximum(0, sub_idx - 1)
-        rg_prior = (
-            rg.dir_x[prior_orig],
-            rg.dir_y[prior_orig],
-            rg.ids[sub_idx] == rg.ids[prior_orig],
+        return sub_rg, (rg.dir_x[prior_orig], rg.dir_y[prior_orig], rg.ids[sub_idx] == rg.ids[prior_orig])
+
+    if _can_use_rg_ball_cuda(full_rg, cx, cy, k_ep):
+        sub_idx_b, kth_sq_b = _ck.rg_topk_sorted_cuda(
+            full_rg.x,
+            full_rg.y,
+            full_rg.z,
+            full_rg.valid,
+            cx,
+            cy,
+            k=k_ep,
+            pull_z_nan=True,
+            return_kplus1=True,
         )
+        r_cert_b = _compute_r_cert(bad_2d_b, all_fit_b, kth_sq_b)
+        sub_rg_b, rg_prior_b = jax.vmap(_gather_one)(full_rg, sub_idx_b)
+        return sub_rg_b, rg_prior_b, cx, cy, r_cert_b
+
+    def _build_one(rg, x, y, bad_2d, all_fit):
+        dx = rg.x - x
+        dy = rg.y - y
+        sq_raw = jnp.where(rg.valid, dx * dx + dy * dy, jnp.inf)
+        # Map valid NaNs (including NaN z) to -inf so any valid NaN point is always included in the ball.
+        sq = jnp.where(jnp.isnan(sq_raw) | (rg.valid & jnp.isnan(rg.z)), -jnp.inf, sq_raw)
+        vals, idx = jax.lax.top_k(-sq, k_ep + 1)
+        r_cert = _compute_r_cert(bad_2d, all_fit, -vals[k_ep])
+        sub_rg, rg_prior = _gather_one(rg, jnp.sort(idx[:k_ep]))
         return sub_rg, rg_prior, x, y, r_cert
 
     return jax.vmap(_build_one)(full_rg, cx, cy, bad_2d_b, all_fit_b)
@@ -417,6 +395,29 @@ def _lean_batched_reset(env: Any, sc: wm_datatypes.SimulatorState, reset_keys: j
                 ),
             )(sc, reset_keys)
     return env.reset(sc, reset_keys)
+
+
+def _split_batched_rng(c_rng: jax.Array, need_rng: bool) -> tuple[jax.Array, jax.Array]:
+    if not need_rng:
+        return c_rng, c_rng
+    step_splits = jax.vmap(lambda k: jax.random.split(k, 2))(c_rng)
+    return step_splits[:, 0], step_splits[:, 1]
+
+
+def _step_carry_and_metrics(
+    tr_next, c_ts, c_obs, c_steps, c_rew, c_done, c_ep, active, b_idx, max_t: int, buf_len: int, need_obs: bool,
+):
+    n_done = jnp.logical_or(c_done, tr_next.done)
+    n_ts = jnp.where(n_done, jnp.minimum(c_ts, max_t - 1), tr_next.state.timestep)
+    n_steps = jnp.where(active, tr_next.info["steps"], c_steps)
+    n_rew = jnp.where(active, tr_next.info["rewards"], c_rew)
+    n_obs = tr_next.observation if need_obs else c_obs
+    step_idx = jnp.minimum(c_steps, buf_len - 1) if buf_len else c_steps
+    n_ep = {
+        key: c_ep[key].at[b_idx, step_idx].set(jnp.where(active, value, c_ep[key][b_idx, step_idx]))
+        for key, value in tr_next.metrics.items()
+    }
+    return tr_next.state.sim_trajectory, n_ts, n_obs, n_steps, n_rew, n_done, n_ep
 
 
 def _run_batched_full_loop(
@@ -446,6 +447,7 @@ def _run_batched_full_loop(
         if can_skip_obs
         else env.step
     )
+    buf_len = episode_metrics[next(iter(episode_metrics))].shape[1] if episode_metrics else 0
 
     def cond_fn(carry):
         return jnp.any(jnp.logical_not(carry[5]))
@@ -453,11 +455,7 @@ def _run_batched_full_loop(
     def body_fn(carry):
         c_sim_traj, c_ts, c_obs, c_steps, c_rew, c_done, c_rng, c_ep = carry
         active = jnp.logical_not(c_done)
-        if need_rng:
-            step_splits = jax.vmap(lambda k: jax.random.split(k, 2))(c_rng)
-            next_rng, step_keys = step_splits[:, 0], step_splits[:, 1]
-        else:
-            next_rng, step_keys = c_rng, c_rng
+        next_rng, step_keys = _split_batched_rng(c_rng, need_rng)
 
         state_now = tr0.state.replace(
             sim_trajectory=c_sim_traj,
@@ -482,21 +480,10 @@ def _run_batched_full_loop(
             },
         )
         tr_next = step_call(tr_in, actions)
-
-        # Avoid full (B, N, 91) sim_trajectory jnp.where copy; clamp timestep for done envs.
-        n_done = jnp.logical_or(c_done, tr_next.done)
-        n_ts = jnp.where(n_done, jnp.minimum(c_ts, max_t - 1), tr_next.state.timestep)
-        n_steps = jnp.where(active, tr_next.info["steps"], c_steps)
-        n_rew = jnp.where(active, tr_next.info["rewards"], c_rew)
-        n_obs = tr_next.observation if need_obs else c_obs
-
-        step_idx = jnp.minimum(c_steps, c_ep[next(iter(c_ep))].shape[1] - 1) if c_ep else c_steps
-        n_ep = {}
-        for key, value in tr_next.metrics.items():
-            old_val = c_ep[key][b_idx, step_idx]
-            n_ep[key] = c_ep[key].at[b_idx, step_idx].set(jnp.where(active, value, old_val))
-
-        return (tr_next.state.sim_trajectory, n_ts, n_obs, n_steps, n_rew, n_done, next_rng, n_ep)
+        n_sim, n_ts, n_obs, n_steps, n_rew, n_done, n_ep = _step_carry_and_metrics(
+            tr_next, c_ts, c_obs, c_steps, c_rew, c_done, c_ep, active, b_idx, max_t, buf_len, need_obs,
+        )
+        return (n_sim, n_ts, n_obs, n_steps, n_rew, n_done, next_rng, n_ep)
 
     out = jax.lax.while_loop(
         cond_fn,
@@ -567,11 +554,7 @@ def _run_batched_rg_ball_loop(
         def inner_body(ic):
             i_sim, i_ts, i_obs, i_steps, i_rew, i_done, i_rng, i_ep, i_uncert = ic
             active = jnp.logical_not(i_done)
-            if need_rng:
-                step_splits = jax.vmap(lambda k: jax.random.split(k, 2))(i_rng)
-                next_rng, step_keys = step_splits[:, 0], step_splits[:, 1]
-            else:
-                next_rng, step_keys = i_rng, i_rng
+            next_rng, step_keys = _split_batched_rng(i_rng, need_rng)
 
             state_ball = tr0.state.replace(
                 sim_trajectory=i_sim,
@@ -632,30 +615,10 @@ def _run_batched_rg_ball_loop(
                 )
             )
             n_uncert = i_uncert | jnp.any(active & (~cert_ok))
-
-            n_done = jnp.logical_or(i_done, tr_next_ball.done)
-            n_ts = jnp.where(n_done, jnp.minimum(i_ts, max_t - 1), tr_next_ball.state.timestep)
-            n_steps = jnp.where(active, tr_next_ball.info["steps"], i_steps)
-            n_rew = jnp.where(active, tr_next_ball.info["rewards"], i_rew)
-            n_obs = tr_next_ball.observation if need_obs else i_obs
-
-            step_idx = jnp.minimum(i_steps, buf_len - 1)
-            n_ep = {}
-            for key, value in tr_next_ball.metrics.items():
-                old_val = i_ep[key][b_idx, step_idx]
-                n_ep[key] = i_ep[key].at[b_idx, step_idx].set(jnp.where(active, value, old_val))
-
-            return (
-                tr_next_ball.state.sim_trajectory,
-                n_ts,
-                n_obs,
-                n_steps,
-                n_rew,
-                n_done,
-                next_rng,
-                n_ep,
-                n_uncert,
+            n_sim, n_ts, n_obs, n_steps, n_rew, n_done, n_ep = _step_carry_and_metrics(
+                tr_next_ball, i_ts, i_obs, i_steps, i_rew, i_done, i_ep, active, b_idx, max_t, buf_len, need_obs,
             )
+            return (n_sim, n_ts, n_obs, n_steps, n_rew, n_done, next_rng, n_ep, n_uncert)
 
         return jax.lax.while_loop(
             inner_cond,
@@ -822,25 +785,37 @@ def run_scenario_render(scenario, rng_key: jax.Array, env, step_fn, reset_fn, re
     return episode_images, env_transition.info["steps"]
 
 
+_ALG_FACTORY_MODULES = {
+    "sac": "vmax.agents.learning.reinforcement.sac.sac_factory",
+    "bc": "vmax.agents.learning.imitation.bc.bc_factory",
+    "bc_sac": "vmax.agents.learning.hybrid.bc_sac.bc_sac_factory",
+    "ppo": "vmax.agents.learning.reinforcement.ppo.ppo_factory",
+}
+
+_STEP_FN_MAP = {
+    "ai": pipeline.policy_step,
+    "expert": pipeline.expert_step,
+    "random": pipeline.random_step,
+    "constant": pipeline.constant_step,
+    "idm": pipeline.idm_step,
+    "pdm": pipeline.pdm_step,
+}
+
+_PARAMS_CLS_MODULES = {
+    "BCNetworkParams": "vmax.agents.learning.imitation.bc.bc_factory",
+    "PPONetworkParams": "vmax.agents.learning.reinforcement.ppo.ppo_factory",
+    "SACNetworkParams": "vmax.agents.learning.reinforcement.sac.sac_factory",
+    "BCSACNetworkParams": "vmax.agents.learning.hybrid.bc_sac.bc_sac_factory",
+}
+
+
 def get_algorithm_modules(algorithm: str):
     """Get algorithm-specific modules with caching for performance."""
-    algorithm = algorithm.lower()
-    if algorithm == "sac":
-        from vmax.agents.learning.reinforcement.sac.sac_factory import make_inference_fn
-        from vmax.agents.learning.reinforcement.sac.sac_factory import make_networks as build_network
-    elif algorithm == "bc":
-        from vmax.agents.learning.imitation.bc.bc_factory import make_inference_fn
-        from vmax.agents.learning.imitation.bc.bc_factory import make_networks as build_network
-    elif algorithm == "bc_sac":
-        from vmax.agents.learning.hybrid.bc_sac.bc_sac_factory import make_inference_fn
-        from vmax.agents.learning.hybrid.bc_sac.bc_sac_factory import make_networks as build_network
-    elif algorithm == "ppo":
-        from vmax.agents.learning.reinforcement.ppo.ppo_factory import make_inference_fn
-        from vmax.agents.learning.reinforcement.ppo.ppo_factory import make_networks as build_network
-    else:
+    mod_path = _ALG_FACTORY_MODULES.get(algorithm.lower())
+    if mod_path is None:
         raise ValueError(f"Invalid algorithm: {algorithm}")
-
-    return make_inference_fn, build_network
+    mod = importlib.import_module(mod_path)
+    return mod.make_inference_fn, mod.make_networks
 
 
 def setup_evaluation(
@@ -980,20 +955,10 @@ def load_model(env, algorithm, config, model_path):
 
 def make_step_fn(env, type_step: str, policy_fn=None) -> callable:
     """Return a step function based on the provided action type."""
-    if type_step == "ai":
-        return partial(pipeline.policy_step, env=env, policy_fn=policy_fn)
-    elif type_step == "expert":
-        return partial(pipeline.expert_step, env=env)
-    elif type_step == "random":
-        return partial(pipeline.random_step, env=env)
-    elif type_step == "constant":
-        return partial(pipeline.constant_step, env=env)
-    elif type_step == "idm":
-        return partial(pipeline.idm_step, env=env)
-    elif type_step == "pdm":
-        return partial(pipeline.pdm_step, env=env)
-    else:
+    fn = _STEP_FN_MAP.get(type_step)
+    if fn is None:
         raise ValueError(f"Invalid type step: {type_step}")
+    return partial(fn, env=env, policy_fn=policy_fn) if type_step == "ai" else partial(fn, env=env)
 
 
 def _reject_legacy_pickle(path: str | Path) -> Path:
@@ -1007,23 +972,8 @@ def _reject_legacy_pickle(path: str | Path) -> Path:
 
 
 def _resolve_params_cls(cls_name: str | None) -> type | None:
-    if cls_name == "BCNetworkParams":
-        from vmax.agents.learning.imitation.bc.bc_factory import BCNetworkParams
-
-        return BCNetworkParams
-    if cls_name == "PPONetworkParams":
-        from vmax.agents.learning.reinforcement.ppo.ppo_factory import PPONetworkParams
-
-        return PPONetworkParams
-    if cls_name == "SACNetworkParams":
-        from vmax.agents.learning.reinforcement.sac.sac_factory import SACNetworkParams
-
-        return SACNetworkParams
-    if cls_name == "BCSACNetworkParams":
-        from vmax.agents.learning.hybrid.bc_sac.bc_sac_factory import BCSACNetworkParams
-
-        return BCSACNetworkParams
-    return None
+    mod_path = _PARAMS_CLS_MODULES.get(cls_name)
+    return getattr(importlib.import_module(mod_path), cls_name) if mod_path is not None else None
 
 
 def _load_policy_tree_from_handle(handle: Any, path: str | Path) -> Any:

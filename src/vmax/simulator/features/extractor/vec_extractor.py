@@ -282,6 +282,37 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
         dummy_xy = jnp.zeros((self._num_target_path_points, 2), dtype=jnp.float32)
         return features.PathTargetFeatures(xy=extractor.normalize_path(dummy_xy, self._max_meters))
 
+    def _populate_normalized_features(
+        self,
+        container: Any,
+        keys: list[str],
+        getter: Any,
+        expand_ndim: int,
+    ) -> Any:
+        for key in keys:
+            feature = extractor.normalize_by_feature(getter(key), key, self._max_meters, self._dict_mapping)
+            if feature.ndim == expand_ndim:
+                feature = jnp.expand_dims(feature, axis=-1)
+            setattr(container, key, feature)
+        return container
+
+    def _closest_temporal_subset(
+        self,
+        seq: Any,
+        timestep: jax.Array,
+        pose2d: _wm_obs.ObjectPose2D,
+        k: int,
+    ) -> tuple[Any, jax.Array]:
+        start_t = timestep - self._obs_past_num_steps + 1
+        sliced = jax.tree.map(lambda x: _wm_ops.dynamic_slice(x, start_t, self._obs_past_num_steps, axis=-1), seq)
+        cur_xy = jnp.stack([sliced.x[:, -1], sliced.y[:, -1]], axis=-1)
+        local_xy = _wm_geometry.transform_points(pose_matrix=pose2d.matrix, pts=cur_xy)
+        sq_dists = local_xy[:, 0] ** 2 + local_xy[:, 1] ** 2
+        closest_idxs = operations.get_index(
+            -jnp.where(sliced.valid[:, -1] & pose2d.valid, sq_dists, jnp.inf), k=k, squeeze=False,
+        )
+        return jax.tree.map(lambda x: x[closest_idxs], sliced), closest_idxs
+
     def _build_objects_features_direct(
         self,
         state: datatypes.SimulatorState,
@@ -290,35 +321,18 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
         object_features = features.ObjectFeatures(field_names=self._object_features_key)
         if not self._object_features_key:
             return object_features
-
-        start_t = state.timestep - self._obs_past_num_steps + 1
-        traj = jax.tree.map(
-            lambda x: _wm_ops.dynamic_slice(x, start_t, self._obs_past_num_steps, axis=-1),
-            state.sim_trajectory,
+        sub_traj, closest_idxs = self._closest_temporal_subset(
+            state.sim_trajectory, state.timestep, pose2d, self._num_closest_objects + 1,
         )
-        # Transform only the current timestep XY to select closest K+1 objects bit-exact.
-        cur_xy = jnp.stack([traj.x[:, -1], traj.y[:, -1]], axis=-1)
-        local_cur_xy = _wm_geometry.transform_points(pose_matrix=pose2d.matrix, pts=cur_xy)
-        sq_dists = local_cur_xy[:, 0] ** 2 + local_cur_xy[:, 1] ** 2
-        cur_valid = traj.valid[:, -1] & pose2d.valid
-        closest_idxs = operations.get_index(
-            -jnp.where(cur_valid, sq_dists, jnp.inf),
-            k=self._num_closest_objects + 1,
-            squeeze=False,
-        )
-
-        sub_traj = jax.tree.map(lambda x: x[closest_idxs], traj)
         sub_traj = _wm_obs.transform_trajectory(sub_traj, pose2d)
-        for key in self._object_features_key:
-            if key == "object_types":
-                feature = state.object_metadata.object_types[closest_idxs]
-            else:
-                feature = getattr(sub_traj, key)
-            feature = extractor.normalize_by_feature(feature, key, self._max_meters, self._dict_mapping)
-            if feature.ndim == 2:
-                feature = jnp.expand_dims(feature, axis=-1)
-            setattr(object_features, key, feature)
-        return object_features
+        return self._populate_normalized_features(
+            object_features,
+            self._object_features_key,
+            lambda key: (
+                state.object_metadata.object_types[closest_idxs] if key == "object_types" else getattr(sub_traj, key)
+            ),
+            expand_ndim=2,
+        )
 
     def _build_traffic_lights_features_direct(
         self,
@@ -328,31 +342,13 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
         tl_features = features.TrafficLightFeatures(field_names=self._traffic_lights_features_key)
         if not self._traffic_lights_features_key:
             return tl_features
-
-        start_t = state.timestep - self._obs_past_num_steps + 1
-        tls = jax.tree.map(
-            lambda x: _wm_ops.dynamic_slice(x, start_t, self._obs_past_num_steps, axis=-1),
-            state.log_traffic_light,
+        sub_tls, _ = self._closest_temporal_subset(
+            state.log_traffic_light, state.timestep, pose2d, self._num_closest_traffic_lights,
         )
-        cur_xy = jnp.stack([tls.x[:, -1], tls.y[:, -1]], axis=-1)
-        local_cur_xy = _wm_geometry.transform_points(pose_matrix=pose2d.matrix, pts=cur_xy)
-        sq_dists = local_cur_xy[:, 0] ** 2 + local_cur_xy[:, 1] ** 2
-        cur_valid = tls.valid[:, -1] & pose2d.valid
-        closest_idxs = operations.get_index(
-            -jnp.where(cur_valid, sq_dists, jnp.inf),
-            k=self._num_closest_traffic_lights,
-            squeeze=False,
-        )
-
-        sub_tls = jax.tree.map(lambda x: x[closest_idxs], tls)
         sub_tls = _wm_obs.transform_traffic_lights(sub_tls, pose2d)
-        for key in self._traffic_lights_features_key:
-            feature = getattr(sub_tls, key)
-            feature = extractor.normalize_by_feature(feature, key, self._max_meters, self._dict_mapping)
-            if feature.ndim == 2:
-                feature = jnp.expand_dims(feature, axis=-1)
-            setattr(tl_features, key, feature)
-        return tl_features
+        return self._populate_normalized_features(
+            tl_features, self._traffic_lights_features_key, lambda key: getattr(sub_tls, key), expand_ndim=2,
+        )
 
     def _prefilter_roadgraph_indices(
         self,
@@ -508,59 +504,30 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
         flatten_size = vectorized_obs.shape[-1]
         unflatten_size = 0
 
-        object_features_size = self.get_features_size(self._object_features_key)
-        roadgraph_features_size = self.get_features_size(self._roadgraph_features_key)
-        traffic_lights_features_size = self.get_features_size(self._traffic_lights_features_key)
-        path_target_feature_size = self.get_features_size(self._path_target_features_key)
+        obj_sz = self.get_features_size(self._object_features_key)
+        rg_sz = self.get_features_size(self._roadgraph_features_key)
+        tl_sz = self.get_features_size(self._traffic_lights_features_key)
+        pt_sz = self.get_features_size(self._path_target_features_key)
 
-        sdc_object_size = 1 * self._obs_past_num_steps * object_features_size
-        sdc_object_features = vectorized_obs[..., unflatten_size : unflatten_size + sdc_object_size]
-        sdc_object_features = sdc_object_features.reshape(
-            *batch_dims,
-            1,
-            self._obs_past_num_steps,
-            object_features_size,
+        specs = (
+            (1, self._obs_past_num_steps, obj_sz),
+            (self._num_closest_objects, self._obs_past_num_steps, obj_sz),
+            (self._roadgraph_top_k, rg_sz),
+            (self._num_closest_traffic_lights, self._obs_past_num_steps, tl_sz),
+            (self._num_target_path_points, pt_sz),
         )
-        unflatten_size += sdc_object_size
-
-        other_objects_size = self._num_closest_objects * self._obs_past_num_steps * object_features_size
-        other_objects_features = vectorized_obs[..., unflatten_size : unflatten_size + other_objects_size]
-        other_objects_features = other_objects_features.reshape(
-            *batch_dims,
-            self._num_closest_objects,
-            self._obs_past_num_steps,
-            object_features_size,
-        )
-        unflatten_size += other_objects_size
-
-        roadgraph_size = self._roadgraph_top_k * roadgraph_features_size
-        roadgraphs_features = vectorized_obs[..., unflatten_size : unflatten_size + roadgraph_size]
-        roadgraphs_features = roadgraphs_features.reshape(
-            *batch_dims,
-            self._roadgraph_top_k,
-            roadgraph_features_size,
-        )
-        unflatten_size += roadgraph_size
-
-        traffic_lights_size = self._num_closest_traffic_lights * self._obs_past_num_steps * traffic_lights_features_size
-        traffic_lights_features = vectorized_obs[..., unflatten_size : unflatten_size + traffic_lights_size]
-        traffic_lights_features = traffic_lights_features.reshape(
-            *batch_dims,
-            self._num_closest_traffic_lights,
-            self._obs_past_num_steps,
-            traffic_lights_features_size,
-        )
-        unflatten_size += traffic_lights_size
-
-        path_target_size = self._num_target_path_points * path_target_feature_size
-        path_target_features = vectorized_obs[..., unflatten_size : unflatten_size + path_target_size]
-        path_target_features = path_target_features.reshape(
-            *batch_dims,
-            self._num_target_path_points,
-            path_target_feature_size,
-        )
-        unflatten_size += path_target_size
-
+        sliced = []
+        for dims in specs:
+            sz = math.prod(dims)
+            sliced.append(vectorized_obs[..., unflatten_size : unflatten_size + sz].reshape(*batch_dims, *dims))
+            unflatten_size += sz
+        (
+            sdc_object_features,
+            other_objects_features,
+            roadgraphs_features,
+            traffic_lights_features,
+            path_target_features,
+        ) = sliced
         assert flatten_size == unflatten_size, f"Unflatten size {unflatten_size} does not match {flatten_size}"
 
         def _split_valid(arr: jax.Array, feat_keys: list[str]) -> tuple[jax.Array, jax.Array]:
@@ -640,103 +607,52 @@ class VecFeaturesExtractor(extractor.AbstractFeaturesExtractor):
             An instance of ObjectFeatures.
         """
         object_features = features.ObjectFeatures(field_names=self._object_features_key)
-
         if not self._object_features_key:
             return object_features
-
-        # Calculate squared distances and find closest objects (exact same top_k order, no sqrt)
         obj_xy = sdc_obs.trajectory.xy[:, -1, :]
         sq_dists = obj_xy[:, 0] ** 2 + obj_xy[:, 1] ** 2
-        distances_ego_valid_objects = jnp.where(sdc_obs.trajectory.valid[:, -1], sq_dists, jnp.inf)
-
-        # Get indices of closest objects
         closest_object_idxs = operations.get_index(
-            -distances_ego_valid_objects,
+            -jnp.where(sdc_obs.trajectory.valid[:, -1], sq_dists, jnp.inf),
             k=self._num_closest_objects + 1,
             squeeze=False,
         )
-
-        object_features = features.ObjectFeatures(field_names=self._object_features_key)
-        for key in self._object_features_key:
-            feature = getattr(sdc_obs.metadata, key) if key == "object_types" else getattr(sdc_obs.trajectory, key)
-            feature = feature[closest_object_idxs]
-            feature = extractor.normalize_by_feature(feature, key, self._max_meters, self._dict_mapping)
-
-            if feature.ndim == 2:
-                feature = jnp.expand_dims(feature, axis=-1)
-
-            setattr(object_features, key, feature)
-
-        return object_features
+        return self._populate_normalized_features(
+            object_features,
+            self._object_features_key,
+            lambda key: (
+                getattr(sdc_obs.metadata, key) if key == "object_types" else getattr(sdc_obs.trajectory, key)
+            )[closest_object_idxs],
+            expand_ndim=2,
+        )
 
     def _build_roadgraph_features(self, sdc_obs: datatypes.Observation) -> features.RoadgraphFeatures:
-        """Create roadgraph features from the SDC observation.
-
-        Args:
-            sdc_obs: The SDC observation.
-
-        Returns:
-            An instance of RoadgraphFeatures.
-
-        """
+        """Create roadgraph features from the SDC observation."""
         roadgraph_features = features.RoadgraphFeatures(field_names=self._roadgraph_features_key)
-
-        if len(self._roadgraph_features_key) == 0:
+        if not self._roadgraph_features_key:
             return roadgraph_features
-
         roadgraph_points = self._reduce_and_filter_roadgraph_points(sdc_obs.roadgraph_static_points)
-
-        for key in self._roadgraph_features_key:
-            feature = getattr(roadgraph_points, key)
-            feature = extractor.normalize_by_feature(feature, key, self._max_meters, self._dict_mapping)
-
-            if feature.ndim == 1:
-                feature = jnp.expand_dims(feature, axis=-1)
-
-            setattr(roadgraph_features, key, feature)
-
-        return roadgraph_features
+        return self._populate_normalized_features(
+            roadgraph_features, self._roadgraph_features_key, lambda key: getattr(roadgraph_points, key), expand_ndim=1,
+        )
 
     def _build_traffic_lights_features(self, sdc_obs: datatypes.Observation) -> features.TrafficLightFeatures:
-        """Create traffic light features from the SDC observation.
-
-        Args:
-            sdc_obs: The SDC observation.
-
-        Returns:
-            An instance of TrafficLightFeatures.
-
-        """
+        """Create traffic light features from the SDC observation."""
         traffic_light_features = features.TrafficLightFeatures(field_names=self._traffic_lights_features_key)
-
-        if len(self._traffic_lights_features_key) == 0:
+        if not self._traffic_lights_features_key:
             return traffic_light_features
-
         tl_xy = sdc_obs.traffic_lights.xy[:, -1, :]
-        distances_traffic_lights = tl_xy[:, 0] ** 2 + tl_xy[:, 1] ** 2
-        # (num_agents,)
-        distances_traffic_lights_valid = jnp.where(
-            sdc_obs.traffic_lights.valid[:, -1],
-            distances_traffic_lights,
-            jnp.inf,
-        )
-        # (num_closest_agents + 1,)
+        sq_dists = tl_xy[:, 0] ** 2 + tl_xy[:, 1] ** 2
         closest_tl_idxs = operations.get_index(
-            -distances_traffic_lights_valid,
+            -jnp.where(sdc_obs.traffic_lights.valid[:, -1], sq_dists, jnp.inf),
             k=self._num_closest_traffic_lights,
             squeeze=False,
         )
-
-        for key in self._traffic_lights_features_key:
-            feature = getattr(sdc_obs.traffic_lights, key)[closest_tl_idxs]
-            feature = extractor.normalize_by_feature(feature, key, self._max_meters, self._dict_mapping)
-
-            if feature.ndim == 2:
-                feature = jnp.expand_dims(feature, axis=-1)
-
-            setattr(traffic_light_features, key, feature)
-
-        return traffic_light_features
+        return self._populate_normalized_features(
+            traffic_light_features,
+            self._traffic_lights_features_key,
+            lambda key: getattr(sdc_obs.traffic_lights, key)[closest_tl_idxs],
+            expand_ndim=2,
+        )
 
     def _build_target_features(self, sdc_obs: datatypes.Observation) -> features.PathTargetFeatures:
         """Build path target features from the SDC observation.

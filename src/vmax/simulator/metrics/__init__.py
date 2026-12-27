@@ -653,25 +653,29 @@ def _compute_all14_metrics_cuda(
         cmf_rew, prev_prog, max_rg_sq,
     ) = outs
     true_b = jnp.bool_(True)
-    true_f = jnp.float32(1.0)
-    all_res = {
-        "log_divergence": abstract_metric.MetricResult.create_and_validate(ld_v, ld_m),
-        "overlap": abstract_metric.MetricResult.create_and_validate(ov_v, ov_m),
-        "offroad": abstract_metric.MetricResult.create_and_validate(off_v, true_b),
-        "sdc_wrongway": abstract_metric.MetricResult.create_and_validate(ww_v, ww_m),
-        "sdc_progression": abstract_metric.MetricResult.create_and_validate(pr_v, pr_m),
-        "sdc_off_route": abstract_metric.MetricResult.create_and_validate(or_v, or_m),
-        "run_red_light": abstract_metric.MetricResult.create_and_validate(rl_v, true_b),
-        "ttc": abstract_metric.MetricResult.create_and_validate(ttc_v, true_b),
-        "at_fault_collision": abstract_metric.MetricResult.create_and_validate(afc_v, true_b),
-        "comfort": abstract_metric.MetricResult.create_and_validate(cmf_v, cmf_m),
-        "speed_limit": abstract_metric.MetricResult.create_and_validate(sl_v, true_b),
-        "on_multiple_lanes": abstract_metric.MetricResult.create_and_validate(oml_v, true_b),
-        "driving_direction_compliance": abstract_metric.MetricResult(value=ddc_v, valid=true_f),
-        "progress_ratio_nuplan": abstract_metric.MetricResult.create_and_validate(prn_v, true_b),
-    }
+    raw_pairs = (
+        ("log_divergence", ld_v, ld_m),
+        ("overlap", ov_v, ov_m),
+        ("offroad", off_v, true_b),
+        ("sdc_wrongway", ww_v, ww_m),
+        ("sdc_progression", pr_v, pr_m),
+        ("sdc_off_route", or_v, or_m),
+        ("run_red_light", rl_v, true_b),
+        ("ttc", ttc_v, true_b),
+        ("at_fault_collision", afc_v, true_b),
+        ("comfort", cmf_v, cmf_m),
+        ("speed_limit", sl_v, true_b),
+        ("on_multiple_lanes", oml_v, true_b),
+        ("progress_ratio_nuplan", prn_v, true_b),
+    )
     wanted = set(metrics_to_run)
-    metric_dict = {k: v for k, v in all_res.items() if k in wanted}
+    metric_dict: dict[str, abstract_metric.MetricResult] = {
+        k: abstract_metric.MetricResult.create_and_validate(v, m)
+        for k, v, m in raw_pairs
+        if k in wanted
+    }
+    if "driving_direction_compliance" in wanted:
+        metric_dict["driving_direction_compliance"] = abstract_metric.MetricResult(value=ddc_v, valid=jnp.float32(1.0))
     extras: dict[str, jax.Array] = {}
     if need_comfort_reward:
         extras["comfort_reward"] = cmf_rew

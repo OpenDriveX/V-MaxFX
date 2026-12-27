@@ -7,14 +7,12 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from waymax import config as wm_config
 from waymax import datatypes as wm_datatypes
 from waymax import dynamics as wm_dynamics
@@ -27,9 +25,9 @@ from vmax import mode as _mode
 from vmax.agents.pipeline import inference as _inference
 from vmax.simulator import metrics as _vmax_metrics
 from vmax.simulator import wrappers
-from vmax.simulator.features.extractor.vec_extractor import VecFeaturesExtractor
 from vmax.simulator.wrappers.base import Wrapper as _BaseWrapper
 from vmax.simulator.wrappers.observation import ObservationWrapper as _ObsWrapper
+from vmax.simulator.wrappers.observation import pack_vec_obs_cuda_attrs
 
 
 _ALL14_ORDERED_KEYS = (
@@ -49,19 +47,6 @@ _ALL14_ORDERED_KEYS = (
     "progress_ratio_nuplan",
 )
 _ALL14_KEY_TO_IDX = {k: i for i, k in enumerate(_ALL14_ORDERED_KEYS)}
-
-_OBJ_FEAT_CODES = {
-    "xy": (1, 2),
-    "vel_xy": (2, 2),
-    "yaw": (3, 1),
-    "length": (4, 1),
-    "width": (5, 1),
-    "object_types": (6, 4),
-    "valid": (7, 1),
-}
-_RG_FEAT_CODES = {"xy": (1, 2), "dir_xy": (2, 2), "types": (3, 8), "ids": (4, 1), "valid": (5, 1)}
-_TL_FEAT_CODES = {"xy": (1, 2), "state": (2, 8), "ids": (3, 1), "valid": (4, 1)}
-
 
 @dataclass(frozen=True)
 class _CudaEpisodeSpec:
@@ -113,55 +98,23 @@ def _unwrap_cuda_planning_env(env: Any) -> wm_env.PlanningAgentEnvironment | Non
     return None
 
 
-def _pack_feature_codes(keys: list[str], table: dict[str, tuple[int, int]]) -> tuple[int, int] | None:
-    if len(keys) > 15:
-        return None
-    packed = 0
-    total_dim = 0
-    for i, key in enumerate(keys):
-        entry = table.get(key)
-        if entry is None:
-            return None
-        code, dim = entry
-        packed |= code << (4 * i)
-        total_dim += dim
-    return packed, total_dim
-
-
-def _check_base_env_for_cuda(env: Any) -> tuple[Any, Any, int, tuple[str, ...]] | None:
-    env_pm = _mode.resolve_env_precision_mode(env)
-    if _mode.is_math_exact() or _mode.is_math_exact(env_pm):
-        return None
-    if not (
-        isinstance(env, wrappers.VmapWrapper)
-        and type(env).step is wrappers.VmapWrapper.step
-        and type(env).reset is wrappers.VmapWrapper.reset
-        and isinstance(env.env, wrappers.BraxWrapper)
-        and type(env.env).step is wrappers.BraxWrapper.step
-        and type(env.env).reset is wrappers.BraxWrapper.reset
-        and type(env.env).termination is wrappers.BraxWrapper.termination
-        and type(env.env).metrics is wrappers.BraxWrapper.metrics
-        and type(env.env).truncation is _BaseWrapper.truncation
-    ):
-        return None
-    base_env = _unwrap_cuda_planning_env(env.env.env)
-    if (
-        base_env is None
-        or base_env._sim_agent_actors
-        or base_env.config.init_steps != 11
-        or base_env.config.controlled_object != wm_config.ObjectType.SDC
-        or not base_env.config.allow_new_objects_after_warmup
-    ):
-        return None
+def _resolve_dyn_cfg(
+    base_env: Any, allow_state_dynamics: bool,
+) -> tuple[Any, tuple[int, int, float, float, float, bool]] | None:
     pad = base_env._planning_agent_dynamics
     wdyn = getattr(pad, "wrapped_dynamics", None)
-    if not (
-        type(pad) is PlanningAgentDynamics
-        and type(wdyn) is wm_dynamics.InvertibleBicycleModel
-        and "compute_update" not in pad.__dict__
-        and "compute_update" not in wdyn.__dict__
-    ):
+    if type(pad) is not PlanningAgentDynamics or "compute_update" in pad.__dict__:
         return None
+    if type(wdyn) is wm_dynamics.InvertibleBicycleModel and "compute_update" not in wdyn.__dict__:
+        return wdyn, (
+            0, 2, float(wdyn._dt), float(wdyn._max_accel), float(wdyn._max_steering), bool(wdyn._normalize_actions),
+        )
+    if allow_state_dynamics and type(wdyn) is wm_dynamics.StateDynamics and "compute_update" not in wdyn.__dict__:
+        return wdyn, (1, 5, 0.1, 6.0, 0.3, False)
+    return None
+
+
+def _resolve_metric_term_mask(base_env: Any, brax_env: Any) -> tuple[int, tuple[str, ...]] | None:
     metric_keys = tuple(base_env.config.metrics.metrics_to_run)
     for name in metric_keys:
         exp_cls = _vmax_metrics._ALL14_METRIC_CLASSES.get(name)
@@ -169,57 +122,128 @@ def _check_base_env_for_cuda(env: Any) -> tuple[Any, Any, int, tuple[str, ...]] 
             return None
     term_mask = 0
     metric_set = set(metric_keys)
-    for tk in env.env._termination_keys:
+    for tk in brax_env._termination_keys:
         idx = _ALL14_KEY_TO_IDX.get(tk)
         if idx is None or tk not in metric_set:
             return None
         term_mask |= 1 << idx
+    return term_mask, metric_keys
+
+
+def _check_base_env_common(
+    env: Any,
+    *,
+    require_vmap: bool,
+    allow_math_exact: bool,
+    allow_state_dynamics: bool,
+) -> tuple[Any, Any, tuple[int, int, float, float, float, bool], int, tuple[str, ...], bool] | None:
+    env_pm = _mode.resolve_env_precision_mode(env)
+    is_math = _mode.is_math_exact(env_pm)
+    if not allow_math_exact and (_mode.is_math_exact() or is_math):
+        return None
+    brax_env = env.env if require_vmap and isinstance(env, wrappers.VmapWrapper) else (None if require_vmap else env)
+    if require_vmap and not (
+        isinstance(env, wrappers.VmapWrapper)
+        and type(env).step is wrappers.VmapWrapper.step
+        and type(env).reset is wrappers.VmapWrapper.reset
+    ):
+        return None
+    if not (
+        isinstance(brax_env, wrappers.BraxWrapper)
+        and type(brax_env).step is wrappers.BraxWrapper.step
+        and type(brax_env).reset is wrappers.BraxWrapper.reset
+        and type(brax_env).termination is wrappers.BraxWrapper.termination
+        and type(brax_env).metrics is wrappers.BraxWrapper.metrics
+        and type(brax_env).truncation is _BaseWrapper.truncation
+    ):
+        return None
+    base_env = _unwrap_cuda_planning_env(brax_env.env)
+    if (
+        base_env is None
+        or base_env._sim_agent_actors
+        or int(base_env.config.init_steps) != 11
+        or base_env.config.controlled_object != wm_config.ObjectType.SDC
+        or not base_env.config.allow_new_objects_after_warmup
+    ):
+        return None
+    dyn_res = _resolve_dyn_cfg(base_env, allow_state_dynamics)
+    mt_res = _resolve_metric_term_mask(base_env, brax_env)
+    if dyn_res is None or mt_res is None:
+        return None
+    wdyn, dyn_cfg = dyn_res
+    term_mask, metric_keys = mt_res
+    return base_env, wdyn, dyn_cfg, term_mask, metric_keys, is_math
+
+
+def _check_base_env_for_cuda(env: Any) -> tuple[Any, Any, int, tuple[str, ...]] | None:
+    checked = _check_base_env_common(
+        env, require_vmap=True, allow_math_exact=False, allow_state_dynamics=False,
+    )
+    if checked is None:
+        return None
+    base_env, wdyn, _, term_mask, metric_keys, _ = checked
     return base_env, wdyn, term_mask, metric_keys
 
 
-def _check_state_arrays_for_cuda(
+def _check_state_arrays_common(
     sc: wm_datatypes.SimulatorState,
     init_steps: int,
     max_num_objects: int,
+    *,
+    require_80_steps: bool,
+    squeeze_axis1: bool = False,
+    expand_axis0: bool = False,
+    check_batch_trace: bool = False,
+    array_check_fn: Any = None,
 ) -> int | None:
-    if _ck._has_active_batch_trace():
+    if check_batch_trace and _ck._has_active_batch_trace():
         return None
     if sc.sdc_paths is None or sc.log_traffic_light is None or sc.roadgraph_points is None:
         return None
     lt, rg, sp, tl = sc.log_trajectory, sc.roadgraph_points, sc.sdc_paths, sc.log_traffic_light
+    if squeeze_axis1:
+        def _sh(a: Any) -> tuple[int, ...]:
+            return (a.shape[0], *a.shape[2:])
+    elif expand_axis0:
+        def _sh(a: Any) -> tuple[int, ...]:
+            return (1, *a.shape)
+    else:
+        def _sh(a: Any) -> tuple[int, ...]:
+            return tuple(a.shape)
+
+    lt_shape, rg_shape, sp_shape, tl_shape = _sh(lt.x), _sh(rg.x), _sh(sp.x), _sh(tl.state)
     if (
-        lt.x.ndim != 3
-        or lt.x.shape[1] < 1
-        or lt.x.shape[1] != max_num_objects
-        or not (12 <= lt.x.shape[2] <= 128)
-        or (lt.x.shape[2] - init_steps) != 80
-        or rg.x.ndim != 2
-        or rg.x.shape[0] != lt.x.shape[0]
-        or rg.x.shape[1] < 1
-        or sp.x.ndim != 3
-        or sp.x.shape[0] != lt.x.shape[0]
-        or not (1 <= sp.x.shape[1] <= 128)
-        or sp.x.shape[2] < 1
-        or tl.state.ndim != 3
-        or tl.state.shape[0] != lt.x.shape[0]
-        or tl.state.shape[1] < 1
-        or tl.state.shape[2] != lt.x.shape[2]
+        len(lt_shape) != 3
+        or lt_shape[1] < 1
+        or lt_shape[1] != max_num_objects
+        or not (12 <= lt_shape[2] <= 128)
+        or (require_80_steps and (lt_shape[2] - init_steps) != 80)
+        or len(rg_shape) != 2
+        or rg_shape[0] != lt_shape[0]
+        or rg_shape[1] < 1
+        or len(sp_shape) != 3
+        or sp_shape[0] != lt_shape[0]
+        or not (1 <= sp_shape[1] <= 128)
+        or sp_shape[2] < 1
+        or len(tl_shape) != 3
+        or tl_shape[0] != lt_shape[0]
+        or tl_shape[1] < 1
+        or tl_shape[2] != lt_shape[2]
     ):
         return None
-    lt_shape = lt.x.shape
     bn_shape = (lt_shape[0], lt_shape[1])
-    rg_shape = rg.x.shape
-    sp_shape = sp.x.shape
-    tl_shape = tl.state.shape
-    sp_onr = _sp_on_route_2d(sp)
+    sp_onr_raw = sp.on_route
+    sp_onr_sh = _sh(sp_onr_raw)
+    if len(sp_onr_sh) == 3 and sp_onr_sh[2] == 1:
+        sp_onr_sh = (sp_onr_sh[0], sp_onr_sh[1])
     if (
-        any(a.shape != lt_shape for a in (lt.y, lt.z, lt.vel_x, lt.vel_y, lt.yaw, lt.length, lt.width, lt.valid))
-        or sc.object_metadata.is_sdc.shape != bn_shape
-        or sc.object_metadata.object_types.shape != bn_shape
-        or any(a.shape != rg_shape for a in (rg.y, rg.z, rg.dir_x, rg.dir_y, rg.ids, rg.types, rg.valid))
-        or any(a.shape != sp_shape for a in (sp.y, sp.arc_length, sp.ids, sp.valid))
-        or sp_onr.shape != (sp_shape[0], sp_shape[1])
-        or any(a.shape != tl_shape for a in (tl.x, tl.y, tl.lane_ids, tl.valid))
+        any(_sh(a) != lt_shape for a in (lt.y, lt.z, lt.vel_x, lt.vel_y, lt.yaw, lt.length, lt.width, lt.valid))
+        or _sh(sc.object_metadata.is_sdc) != bn_shape
+        or _sh(sc.object_metadata.object_types) != bn_shape
+        or any(_sh(a) != rg_shape for a in (rg.y, rg.z, rg.dir_x, rg.dir_y, rg.ids, rg.types, rg.valid))
+        or any(_sh(a) != sp_shape for a in (sp.y, sp.arc_length, sp.ids, sp.valid))
+        or sp_onr_sh != (sp_shape[0], sp_shape[1])
+        or any(_sh(a) != tl_shape for a in (tl.x, tl.y, tl.lane_ids, tl.valid))
     ):
         return None
     f32_arrs = (
@@ -228,17 +252,32 @@ def _check_state_arrays_for_cuda(
         sp.x, sp.y, sp.arc_length,
         tl.x, tl.y,
     )
-    if any(a.dtype != jnp.float32 for a in f32_arrs):
-        return None
     i32_arrs = (sc.object_metadata.object_types, rg.ids, rg.types, sp.ids, tl.state, tl.lane_ids)
-    if any(a.dtype != jnp.int32 for a in i32_arrs):
+    b8_arrs = (lt.valid, sc.object_metadata.is_sdc, rg.valid, sp.valid, sp_onr_raw, tl.valid)
+    all_arrs = (*f32_arrs, *i32_arrs, *b8_arrs)
+    if (
+        any(a.dtype != jnp.float32 for a in f32_arrs)
+        or any(a.dtype != jnp.int32 for a in i32_arrs)
+        or any(a.dtype != jnp.bool_ for a in b8_arrs)
+        or (array_check_fn is not None and not array_check_fn(*all_arrs))
+    ):
         return None
-    b8_arrs = (lt.valid, sc.object_metadata.is_sdc, rg.valid, sp.valid, sp_onr, tl.valid)
-    if any(a.dtype != jnp.bool_ for a in b8_arrs):
-        return None
-    if not _ck.can_use_cuda_ffi(*f32_arrs):
-        return None
-    return int(lt.x.shape[2] - init_steps)
+    return int(lt_shape[2] - init_steps)
+
+
+def _check_state_arrays_for_cuda(
+    sc: wm_datatypes.SimulatorState,
+    init_steps: int,
+    max_num_objects: int,
+) -> int | None:
+    return _check_state_arrays_common(
+        sc,
+        init_steps,
+        max_num_objects,
+        require_80_steps=True,
+        check_batch_trace=True,
+        array_check_fn=_ck.can_use_cuda_ffi,
+    )
 
 
 def _resolve_cuda_episode_spec(env: Any, sc: wm_datatypes.SimulatorState) -> _CudaEpisodeSpec | None:
@@ -269,77 +308,16 @@ def _resolve_cuda_obs_attrs(
     init_steps: int,
 ) -> dict[str, Any] | None:
     obs_wrapper = _find_obs_wrapper(env.env.env)
-    if obs_wrapper is None or not obs_wrapper._flatten_observation:
+    if obs_wrapper is None:
         return None
-    fe = obs_wrapper.features_extractor
-    if (
-        type(fe) is not VecFeaturesExtractor
-        or fe._meters_box is not None
-        or fe._roadgraph_interval != 1
-        or fe._roadgraph_element_types is not None
-    ):
-        return None
-    n_obj = int(sc.log_trajectory.x.shape[1])
-    p_rg = int(sc.roadgraph_points.x.shape[1])
-    l_pts = int(sc.sdc_paths.x.shape[2])
-    n_tl = int(sc.log_traffic_light.state.shape[1])
-    max_meters = float(fe._max_meters)
-    if (
-        n_obj > 256
-        or n_tl > 256
-        or not (math.isfinite(max_meters) and max_meters > 0.0)
-        or not (1 <= fe._obs_past_num_steps <= init_steps)
-        or fe._num_closest_objects < 0
-        or (fe._num_closest_objects + 1) > n_obj
-        or not (0 <= fe._roadgraph_top_k <= min(256, p_rg))
-        or fe._num_closest_traffic_lights < 0
-        or fe._num_closest_traffic_lights > n_tl
-        or fe._num_target_path_points < 0
-        or fe._points_gap < 0
-        or (fe._path_target_features_key and l_pts < 299)
-        or (
-            fe._path_target_features_key
-            and fe._num_target_path_points > 0
-            and (fe._points_gap < 1 or fe._points_gap * fe._num_target_path_points >= 299)
-        )
-    ):
-        return None
-    obj_pack = _pack_feature_codes(fe._object_features_key, _OBJ_FEAT_CODES)
-    rg_pack = _pack_feature_codes(fe._roadgraph_features_key, _RG_FEAT_CODES)
-    tl_pack = _pack_feature_codes(fe._traffic_lights_features_key, _TL_FEAT_CODES)
-    if obj_pack is None or rg_pack is None or tl_pack is None:
-        return None
-    has_pt = 0
-    if fe._path_target_features_key:
-        if fe._path_target_features_key != ["xy"]:
-            return None
-        has_pt = 1
-    obs_dim = int(obs_wrapper.observation_spec())
-    calc_dim = (
-        (fe._num_closest_objects + 1) * fe._obs_past_num_steps * obj_pack[1]
-        + fe._roadgraph_top_k * rg_pack[1]
-        + fe._num_closest_traffic_lights * fe._obs_past_num_steps * tl_pack[1]
-        + (fe._num_target_path_points * 2 if has_pt else 0)
+    return pack_vec_obs_cuda_attrs(
+        obs_wrapper,
+        n_obj=int(sc.log_trajectory.x.shape[1]),
+        max_past_steps=init_steps,
+        p_rg=int(sc.roadgraph_points.x.shape[1]),
+        l_pts=int(sc.sdc_paths.x.shape[2]),
+        n_tl=int(sc.log_traffic_light.state.shape[1]),
     )
-    if calc_dim != obs_dim or obs_dim <= 0:
-        return None
-    return {
-        "past_steps": np.int32(fe._obs_past_num_steps),
-        "num_closest_obj": np.int32(fe._num_closest_objects),
-        "rg_top_k": np.int32(fe._roadgraph_top_k),
-        "num_closest_tl": np.int32(fe._num_closest_traffic_lights),
-        "num_target_pts": np.int32(fe._num_target_path_points),
-        "points_gap": np.int32(fe._points_gap),
-        "max_meters": np.float32(fe._max_meters),
-        "obj_feat_packed": np.int64(obj_pack[0]),
-        "rg_feat_packed": np.int32(rg_pack[0]),
-        "tl_feat_packed": np.int32(tl_pack[0]),
-        "has_path_target": np.int32(has_pt),
-        "obj_feat_dim": np.int32(obj_pack[1]),
-        "rg_feat_dim": np.int32(rg_pack[1]),
-        "tl_feat_dim": np.int32(tl_pack[1]),
-        "obs_dim": np.int32(obs_dim),
-    }
 
 
 def _sp_on_route_2d(sp: wm_datatypes.Paths) -> jax.Array:

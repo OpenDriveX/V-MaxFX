@@ -5,23 +5,16 @@
 
 from __future__ import annotations
 
-import os
 import typing
 from collections.abc import Callable
 from functools import partial
-from time import perf_counter
 
 import jax
-import jax.numpy as jnp
-from tqdm import tqdm
 
-from vmax import mode as _mode
 from vmax.agents import datatypes, pipeline
+from vmax.agents.learning._common import make_replay_buffer, make_unroll_and_eval, run_training_loop
 from vmax.agents.learning.hybrid import bc_sac
-from vmax.agents.learning.replay_buffer import ReplayBuffer
 from vmax.agents.pipeline import inference, pmap
-from vmax.scripts.training import train_utils
-from vmax.simulator import metrics as _metrics
 
 
 if typing.TYPE_CHECKING:
@@ -131,40 +124,25 @@ def train(
     rl_step_fn = partial(inference.policy_step, use_partial_transition=True)
     imitation_step_fn = partial(inference.expert_step, use_partial_transition=True)
 
-    rl_replay_buffer = ReplayBuffer(
-        buffer_size=buffer_size // num_devices,
-        batch_size=batch_size * grad_updates_per_step // num_devices,
-        samples_size=num_envs,
-        dummy_data_sample=datatypes.RLPartialTransition(
-            observation=jnp.zeros((observation_size,)),
-            action=jnp.zeros((action_size,)),
-            reward=0.0,
-            flag=0,
-            done=0,
-        ),
+    rl_replay_buffer = make_replay_buffer(
+        buffer_size, batch_size, grad_updates_per_step, num_envs, num_devices, observation_size, action_size,
     )
-
-    imitation_replay_buffer = ReplayBuffer(
-        buffer_size=buffer_size // num_devices,
-        batch_size=batch_size * grad_updates_per_step // num_devices,
-        samples_size=num_envs,
-        dummy_data_sample=datatypes.RLPartialTransition(
-            observation=jnp.zeros((observation_size,)),
-            action=jnp.zeros((action_size,)),
-            reward=0.0,
-            flag=0,
-            done=0,
-        ),
+    imitation_replay_buffer = make_replay_buffer(
+        buffer_size, batch_size, grad_updates_per_step, num_envs, num_devices, observation_size, action_size,
     )
     print("-> Initializing networks... Done.")
 
-    rl_unroll_fn = partial(
-        inference.generate_unroll,
-        unroll_length=unroll_length,
-        env=env,
-        step_fn=rl_step_fn,
+    rl_unroll_fn, run_evaluation = make_unroll_and_eval(
+        pipeline,
+        inference,
+        env,
+        policy_fn,
+        rl_step_fn,
+        unroll_length,
+        scenario_length,
+        num_scenario_per_eval,
+        num_devices,
     )
-
     rl_run_training = partial(
         pipeline.run_training_off_policy,
         replay_buffer=rl_replay_buffer,
@@ -175,14 +153,12 @@ def train(
         grad_updates_per_step=grad_updates_per_step,
         scan_length=num_steps // unroll_length,
     )
-
     imitation_unroll_fn = partial(
         inference.generate_unroll,
         unroll_length=imitation_unroll_length,
         env=env,
         step_fn=imitation_step_fn,
     )
-
     imitation_run_training = partial(
         pipeline.run_training_off_policy,
         replay_buffer=imitation_replay_buffer,
@@ -192,13 +168,6 @@ def train(
         unroll_fn=imitation_unroll_fn,
         grad_updates_per_step=grad_updates_per_step,
         scan_length=num_steps // imitation_unroll_length,
-    )
-    run_evaluation = partial(
-        pipeline.run_evaluation,
-        env=env,
-        policy_fn=policy_fn,
-        step_fn=rl_step_fn,
-        scan_length=scenario_length * num_scenario_per_eval,
     )
 
     rl_run_training = pmap.compile_data_parallel(
@@ -213,148 +182,60 @@ def train(
         donate_argnums=(1, 2),
         num_devices=num_devices,
     )
-    run_evaluation = pmap.compile_data_parallel(run_evaluation, axis_name="batch", num_devices=num_devices)
 
     print("-> Prefilling replay buffer...")
-    # Prefill replay buffer RL
-    prefill_replay_buffer = pmap.compile_data_parallel(
-        partial(
-            pipeline.prefill_replay_buffer,
-            env=env,
-            replay_buffer=rl_replay_buffer,
-            action_shape=(num_envs, action_size),
-            learning_start=learning_start,
-        ),
-        axis_name="batch",
-        num_devices=num_devices,
-    )
-    rng, rb_key = jax.random.split(rng)
-    rl_buffer_state = jax.pmap(rl_replay_buffer.init)(jax.random.split(rb_key, num_devices))
+    def _prefill(buf, **kw):
+        nonlocal rng
+        fn = pmap.compile_data_parallel(
+            partial(
+                pipeline.prefill_replay_buffer,
+                env=env,
+                replay_buffer=buf,
+                action_shape=(num_envs, action_size),
+                learning_start=learning_start,
+                **kw,
+            ),
+            axis_name="batch",
+            num_devices=num_devices,
+        )
+        rng, rb_k, pf_k = jax.random.split(rng, 3)
+        st = jax.pmap(buf.init)(jax.random.split(rb_k, num_devices))
+        st = fn(next(data_generator), st, jax.random.split(pf_k, num_devices))
+        jax.block_until_ready(st)
+        return st
 
-    rng, prefill_key = jax.random.split(rng)
-    prefill_keys = jax.random.split(prefill_key, num_devices)
-
-    rl_buffer_state = prefill_replay_buffer(next(data_generator), rl_buffer_state, prefill_keys)
-    jax.block_until_ready(rl_buffer_state)
-
-    # Prefill replay buffer Imitation using expert demonstrations (not random noise)
-    prefill_imitation_replay_buffer = pmap.compile_data_parallel(
-        partial(
-            pipeline.prefill_replay_buffer,
-            env=env,
-            replay_buffer=imitation_replay_buffer,
-            action_shape=(num_envs, action_size),
-            learning_start=learning_start,
-            step_fn=imitation_step_fn,
-        ),
-        axis_name="batch",
-        num_devices=num_devices,
-    )
-    rng, rb_key, prefill_key = jax.random.split(rng, 3)
-    imitation_buffer_state = jax.pmap(imitation_replay_buffer.init)(jax.random.split(rb_key, num_devices))
-
-    prefill_keys = jax.random.split(prefill_key, num_devices)
-    imitation_buffer_state = prefill_imitation_replay_buffer(next(data_generator), imitation_buffer_state, prefill_keys)
-
-    jax.block_until_ready(imitation_buffer_state)
+    rl_buffer_state = _prefill(rl_replay_buffer)
+    imitation_buffer_state = _prefill(imitation_replay_buffer, step_fn=imitation_step_fn)
     print("-> Prefilling replay buffer... Done.")
 
-    time_training = perf_counter()
+    def _train_step(iter_idx, batch_scenarios, ts, iter_keys):
+        nonlocal rl_buffer_state, imitation_buffer_state
+        if not iter_idx % imitation_frequency:
+            ts, imitation_buffer_state, m = imitation_run_training(
+                batch_scenarios, ts, imitation_buffer_state, iter_keys,
+            )
+            return ts, m
+        ts, rl_buffer_state, m = rl_run_training(batch_scenarios, ts, rl_buffer_state, iter_keys)
+        return ts, m
 
-    current_step = 0
-
-    run_training = rl_run_training
-    buffer_state = rl_buffer_state
-
-    print("-> Ground Control to Major Tom...")
-    for iter in tqdm(range(total_iters), desc="Training", total=total_iters, dynamic_ncols=True, disable=disable_tqdm):
-        rng, iter_key = jax.random.split(rng)
-        iter_keys = jax.random.split(iter_key, num_devices)
-
-        # Batch data generation
-        t = perf_counter()
-        batch_scenarios = next(data_generator)
-        epoch_data_time = perf_counter() - t
-
-        # Select Imitation or RL functions and params
-        if not iter % imitation_frequency:
-            run_training = imitation_run_training
-            buffer_state = imitation_buffer_state
-        else:
-            run_training = rl_run_training
-            buffer_state = rl_buffer_state
-
-        # Training step
-        t = perf_counter()
-        training_state, buffer_state, training_metrics = run_training(
-            batch_scenarios,
-            training_state,
-            buffer_state,
-            iter_keys,
-        )
-        jax.block_until_ready(training_metrics)
-
-        epoch_training_time = perf_counter() - t
-
-        # Update rl or imitation buffer states
-        if not iter % imitation_frequency:
-            imitation_buffer_state = buffer_state
-        else:
-            rl_buffer_state = buffer_state
-
-        #  Log training metrics
-        t = perf_counter()
-        training_metrics = pmap.flatten_tree(training_metrics)
-        training_metrics = jax.device_get(training_metrics)
-        training_metrics = _metrics.collect(training_metrics, "ep_len_mean")
-
-        current_step = int(pmap.unpmap(training_state.env_steps))
-
-        metrics = {
-            "runtime/sps": int(env_steps_per_iter / epoch_training_time),
-            **{f"{name}": value for name, value in training_metrics.items()},
-        }
-
-        if do_save and not iter % save_freq:
-            path = os.path.join(checkpoint_logdir, f"model_{current_step}.safetensors")
-            train_utils.save_params(path, pmap.unpmap(training_state.params))
-
-        epoch_log_time = perf_counter() - t
-
-        # Evaluation
-        t = perf_counter()
-        if do_evaluation and not iter % eval_freq:
-            with _mode.compute_dtype("float32"):
-                eval_metrics = run_evaluation(eval_scenario, training_state)
-            jax.block_until_ready(eval_metrics)
-            eval_metrics = pmap.flatten_tree(eval_metrics)
-            eval_metrics = _metrics.collect(eval_metrics, "ep_len_mean")
-            progress_fn(current_step, eval_metrics)
-
-        epoch_eval_time = perf_counter() - t
-
-        if not iter % log_freq:
-            metrics["runtime/data_time"] = epoch_data_time
-            metrics["runtime/training_time"] = epoch_training_time
-            metrics["runtime/log_time"] = epoch_log_time
-            metrics["runtime/eval_time"] = epoch_eval_time
-            metrics["runtime/iter_time"] = epoch_data_time + epoch_training_time + epoch_log_time + epoch_eval_time
-            metrics["runtime/wall_time"] = perf_counter() - time_training
-            metrics["train/rl_gradient_steps"] = int(pmap.unpmap(training_state.rl_gradient_steps))
-            metrics["train/il_gradient_steps"] = int(pmap.unpmap(training_state.il_gradient_steps))
-            metrics["train/env_steps"] = current_step
-
-            progress_fn(current_step, metrics, total_timesteps)
-
-            if disable_tqdm:
-                print(f"-> Step {current_step}/{total_timesteps} - {(current_step / total_timesteps) * 100:.2f}%")
-
-    print(f"-> Training took {perf_counter() - time_training:.2f}s")
-    assert current_step >= total_timesteps
-
-    if checkpoint_logdir:
-        path = os.path.join(checkpoint_logdir, "model_final.safetensors")
-        train_utils.save_params(path, pmap.unpmap(training_state.params))
-
-    pmap.assert_is_replicated(training_state)
-    pmap.synchronize_hosts()
+    run_training_loop(
+        total_iters=total_iters,
+        total_timesteps=total_timesteps,
+        env_steps_per_iter=env_steps_per_iter,
+        num_devices=num_devices,
+        rng=rng,
+        data_generator=data_generator,
+        training_state=training_state,
+        train_step_fn=_train_step,
+        run_evaluation=run_evaluation,
+        eval_scenario=eval_scenario,
+        grad_step_keys=("rl_gradient_steps", "il_gradient_steps"),
+        checkpoint_logdir=checkpoint_logdir,
+        save_freq=save_freq,
+        eval_freq=eval_freq,
+        log_freq=log_freq,
+        do_save=do_save,
+        do_evaluation=do_evaluation,
+        disable_tqdm=disable_tqdm,
+        progress_fn=progress_fn,
+    )

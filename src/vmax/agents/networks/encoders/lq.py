@@ -16,6 +16,7 @@ from flax import linen as nn
 from vmax import mode as _mode
 from vmax.agents import datatypes
 from vmax.agents.networks import encoders
+from vmax.agents.networks.encoders.embedding_utils import encode_five_modalities
 
 
 class LQAttention(nn.Module):
@@ -82,29 +83,23 @@ class LQAttention(nn.Module):
         )
         ff = partial(encoders.FeedForward, mult=self.ff_mult, dropout=self.ff_dropout)
 
-        # weights optionnaly shared between repeats - Page 2 paper Perceiver
+        # Optionally share weights across repeats - Page 2 paper Perceiver
         if self.tie_layer_weights:
             ca = cross_attn(name="cross_attn")
             sa = self_attn(name="self_attn")
             cf = ff(name="cross_ff")
             lf = ff(name="self_ff")
-            for i in range(self.depth):
-                # Single ReZero at each loop (or ReZero for CA and for SA)
-                rz = encoders.ReZero(name=f"rezero_cross_{i}")
-                latent += rz(ca(latent, x, mask_k=mask))
-                latent += rz(cf(latent))
-                rz = encoders.ReZero(name=f"rezero_self_{i}")
-                latent += rz(sa(latent))
-                latent += rz(lf(latent))
-        else:
-            # different weights for each attn block in the lq
-            for i in range(self.depth):
-                rz = encoders.ReZero(name=f"rezero_cross{i}")
-                latent += rz(cross_attn(name=f"cross_attn_{i}")(latent, x, mask_k=mask))
-                latent += rz(ff(name=f"cross_ff_{i}")(latent))
-                rz = encoders.ReZero(name=f"rezero_self_{i}")
-                latent += rz(self_attn(name=f"latent_attn_{i}")(latent))
-                latent += rz(ff(name=f"latent_ff_{i}")(latent))
+        for i in range(self.depth):
+            rz_c = encoders.ReZero(name=f"rezero_cross_{i}" if self.tie_layer_weights else f"rezero_cross{i}")
+            rz_s = encoders.ReZero(name=f"rezero_self_{i}")
+            ca_layer = ca if self.tie_layer_weights else cross_attn(name=f"cross_attn_{i}")
+            cf_layer = cf if self.tie_layer_weights else ff(name=f"cross_ff_{i}")
+            sa_layer = sa if self.tie_layer_weights else self_attn(name=f"latent_attn_{i}")
+            lf_layer = lf if self.tie_layer_weights else ff(name=f"latent_ff_{i}")
+            latent += rz_c(ca_layer(latent, x, mask_k=mask))
+            latent += rz_c(cf_layer(latent))
+            latent += rz_s(sa_layer(latent))
+            latent += rz_s(lf_layer(latent))
 
         return latent
 
@@ -149,117 +144,15 @@ class LQEncoder(nn.Module):
 
     @nn.compact
     def __call__(self, obs: jax.Array) -> jax.Array:
-        """Forward pass of the LQ encoder.
-
-        Args:
-            obs: Input observation tensor.
-
-        Returns:
-            Encoded output tensor.
-
-        """
-        # Get features and masks
-        features, masks = self.unflatten_fn(obs)
-        sdc_traj_features, other_traj_features, rg_features, tl_features, gps_path_features = features
-        sdc_traj_valid_mask, other_traj_valid_mask, rg_valid_mask, tl_valid_mask = masks
-
-        # Embeddings for all sub features
-        num_objects, timestep_agent = other_traj_features.shape[-3:-1]
-        num_roadgraph = rg_features.shape[-2]
-        target_len = gps_path_features.shape[-2]
-        num_light, timestep_tl = tl_features.shape[-3:-1]
-
-        # Latent encoding
-        sdc_traj_encoding = encoders.build_mlp_embedding(
-            sdc_traj_features,
+        """Forward pass of the LQ encoder."""
+        encs, masks = encode_five_modalities(
+            self,
+            obs,
+            self.unflatten_fn,
             self.dk,
             self.embedding_layer_sizes,
             self.embedding_activation,
-            "sdc_traj_enc",
         )
-        other_traj_encoding = encoders.build_mlp_embedding(
-            other_traj_features,
-            self.dk,
-            self.embedding_layer_sizes,
-            self.embedding_activation,
-            "other_traj_enc",
-        )
-        rg_encoding = encoders.build_mlp_embedding(
-            rg_features,
-            self.dk,
-            self.embedding_layer_sizes,
-            self.embedding_activation,
-            "rg_enc",
-        )
-        tl_encoding = encoders.build_mlp_embedding(
-            tl_features,
-            self.dk,
-            self.embedding_layer_sizes,
-            self.embedding_activation,
-            "tl_enc",
-        )
-        gps_path_encoding = encoders.build_mlp_embedding(
-            gps_path_features,
-            self.dk,
-            self.embedding_layer_sizes,
-            self.embedding_activation,
-            "gps_path_enc",
-        )
-
-        # Positional Encoding
-        compute_dtype = _mode.get_compute_dtype()
-        sdc_traj_encoding += jnp.expand_dims(
-            self.param("sdc_traj_pe", init.normal(), (1, timestep_agent, self.dk)).astype(compute_dtype),
-            0,
-        )
-        other_traj_encoding += jnp.expand_dims(
-            self.param("other_traj_pe", init.normal(), (num_objects, timestep_agent, self.dk)).astype(compute_dtype),
-            0,
-        )
-        rg_encoding += jnp.expand_dims(
-            self.param("rg_pe", init.normal(), (num_roadgraph, self.dk)).astype(compute_dtype),
-            0,
-        )
-        tl_encoding += jnp.expand_dims(
-            self.param("tj_pe", init.normal(), (num_light, timestep_tl, self.dk)).astype(compute_dtype),
-            0,
-        )
-        gps_path_encoding += jnp.expand_dims(
-            self.param("gps_path_pe", init.normal(), (target_len, self.dk)).astype(compute_dtype),
-            0,
-        )
-
-        # # Flatten by NumAgent NumObsTS , Feature_dim
-        sdc_traj_encoding = sdc_traj_encoding.reshape(sdc_traj_encoding.shape[0], -1, sdc_traj_encoding.shape[-1])
-        other_traj_encoding = other_traj_encoding.reshape(
-            other_traj_encoding.shape[0],
-            -1,
-            other_traj_encoding.shape[-1],
-        )
-        tl_encoding = tl_encoding.reshape(tl_encoding.shape[0], -1, tl_encoding.shape[-1])
-
-        # Masks
-        sdc_traj_valid_mask = sdc_traj_valid_mask.reshape(sdc_traj_valid_mask.shape[0], -1)
-        other_traj_valid_mask = other_traj_valid_mask.reshape(other_traj_valid_mask.shape[0], -1)
-        tl_valid_mask = tl_valid_mask.reshape(tl_valid_mask.shape[0], -1)
-        gps_path_mask = jnp.ones(gps_path_encoding.shape[:-1])
-
-        # [B, N, D]
-        input = jnp.concatenate(
-            [sdc_traj_encoding, other_traj_encoding, rg_encoding, tl_encoding, gps_path_encoding],
-            axis=1,
-        )
-        mask = jnp.concatenate(
-            [
-                sdc_traj_valid_mask,
-                other_traj_valid_mask,
-                rg_valid_mask,
-                tl_valid_mask,
-                gps_path_mask,
-            ],
-            axis=1,
-        )  # [B, N]
-
         output = LQAttention(
             depth=self.encoder_depth,
             num_latents=self.num_latents,
@@ -272,8 +165,5 @@ class LQEncoder(nn.Module):
             ff_dropout=self.ff_dropout,
             tie_layer_weights=self.tie_layer_weights,
             name="lq_attention",
-        )(input, mask)
-
-        output = output.mean(axis=1)
-
-        return output
+        )(jnp.concatenate(encs, axis=1), jnp.concatenate(masks, axis=1))
+        return output.mean(axis=1)

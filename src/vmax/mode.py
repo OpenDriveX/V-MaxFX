@@ -22,7 +22,6 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import functools
-import inspect
 import os
 import weakref
 from collections.abc import Callable, Iterator
@@ -30,6 +29,10 @@ from typing import TYPE_CHECKING, Any
 
 from waymax.mode import (
     PrecisionMode,
+    _bound_signature,
+    _lazy_jax_jit,
+    _lazy_jax_pmap,
+    _shift_bound_compiler_kwargs,
     get_precision_mode,
     is_math_exact,
     normalize_precision_mode,
@@ -59,15 +62,16 @@ _DEFAULT_FLOAT32_DTYPE: jnp.dtype | None = None
 def _parse_dtype(dtype: Any) -> jnp.dtype:
     import jax.numpy as jnp
 
+    aliases = {
+        "fp32": jnp.float32, "float32": jnp.float32, "f32": jnp.float32,
+        "bf16": jnp.bfloat16, "bfloat16": jnp.bfloat16,
+        "fp16": jnp.float16, "float16": jnp.float16, "f16": jnp.float16,
+    }
     if isinstance(dtype, str):
-        key = dtype.strip().lower()
-        if key in ("fp32", "float32", "f32"):
-            return jnp.dtype(jnp.float32)
-        if key in ("bf16", "bfloat16"):
-            return jnp.dtype(jnp.bfloat16)
-        if key in ("fp16", "float16", "f16"):
-            return jnp.dtype(jnp.float16)
-        raise ValueError(f"Unsupported compute dtype {dtype!r}; expected 'float32', 'bfloat16', or 'float16'.")
+        resolved = aliases.get(dtype.strip().lower())
+        if resolved is None:
+            raise ValueError(f"Unsupported compute dtype {dtype!r}; expected 'float32', 'bfloat16', or 'float16'.")
+        return jnp.dtype(resolved)
     dt = jnp.dtype(dtype)
     if dt not in (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16)):
         raise ValueError(f"Unsupported compute dtype {dt}; expected float32, bfloat16, or float16.")
@@ -112,40 +116,6 @@ def compute_dtype(dtype: str | Any) -> Iterator[jnp.dtype]:
 
 def _cache_key() -> tuple[PrecisionMode, jnp.dtype]:
     return (get_precision_mode(), get_compute_dtype())
-
-
-def _bound_signature(fun: Callable[..., Any]) -> inspect.Signature | None:
-    """Return ``fun``'s signature with the leading bound ``self`` parameter removed."""
-    try:
-        sig = inspect.signature(fun)
-    except (TypeError, ValueError):
-        return None
-    params = list(sig.parameters.values())
-    return sig.replace(parameters=params[1:]) if params else sig
-
-
-def _shift_bound_compiler_kwargs(compiler_kwargs: dict[str, Any]) -> dict[str, Any]:
-    """Adjust compiler kwargs when binding an unbound method (dropping leading ``self``)."""
-    kwargs = dict(compiler_kwargs)
-    if "static_argnames" in kwargs:
-        sa = kwargs["static_argnames"]
-        if isinstance(sa, str):
-            sa = (sa,)
-        filtered = tuple(name for name in sa if name != "self")
-        if filtered:
-            kwargs["static_argnames"] = filtered
-        else:
-            kwargs.pop("static_argnames", None)
-    for key in ("static_argnums", "donate_argnums"):
-        if key in kwargs and kwargs[key] is not None:
-            raw = kwargs[key]
-            nums = (raw,) if isinstance(raw, int) else tuple(raw)
-            shifted = tuple(n - 1 if n > 0 else n for n in nums if n != 0)
-            if shifted:
-                kwargs[key] = shifted[0] if isinstance(raw, int) else shifted
-            else:
-                kwargs.pop(key, None)
-    return kwargs
 
 
 class _BoundModeDtypeDispatch:
@@ -257,18 +227,6 @@ class _ModeDtypeIsolatedCompiled:
     @property
     def cached_keys(self) -> tuple[tuple[PrecisionMode, jnp.dtype], ...]:
         return tuple(self._compiled_by_key.keys())
-
-
-def _lazy_jax_jit(fun: Callable[..., Any], **jit_kwargs: Any) -> Any:
-    import jax
-
-    return jax.jit(fun, **jit_kwargs)
-
-
-def _lazy_jax_pmap(fun: Callable[..., Any], **pmap_kwargs: Any) -> Any:
-    import jax
-
-    return jax.pmap(fun, **pmap_kwargs)
 
 
 def mode_aware_jit(fun: Callable[..., Any] | None = None, **jit_kwargs: Any):

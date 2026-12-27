@@ -6,11 +6,10 @@ from typing import Any
 
 import flax
 import jax
-import jax.numpy as jnp
 import optax
-from jax import flatten_util
 
 from vmax.agents import datatypes, networks
+from vmax.agents.learning._common import compute_imitation_action_loss, make_il_sgd_step
 from vmax.agents.pipeline import pmap
 
 
@@ -140,123 +139,17 @@ def make_networks(
 
 
 def make_sgd_step(bc_network: BCNetwork, loss_type: str) -> datatypes.LearningFunction:
-    """Create the SGD step function for BC training.
-
-    Args:
-        bc_network: Instance of BCNetwork.
-        loss_type: Identifier for the loss type.
-
-    Returns:
-        A function that executes an SGD step.
-
-    """
+    """Create the SGD step function for BC training."""
     policy_loss = _make_loss_fn(bc_network, loss_type)
-    policy_update = networks.gradient_update_fn(policy_loss, bc_network.optimizer, pmap_axis_name="batch")
-
-    opt = bc_network.optimizer
-
-    def _can_flat(training_state: BCTrainingState) -> bool:
-        return networks.can_use_flat_adam(opt, training_state.optimizer_state, training_state.params.policy)
-
-    def _make_flat_core(un_p):
-        p_vg = jax.value_and_grad(lambda f_p, tr: policy_loss(un_p(f_p), tr))
-
-        def _core(flat_carry, transitions):
-            fpp, opt_st, _key = flat_carry
-            loss_val, fpg = p_vg(fpp, transitions)
-            fpg = networks.flat_pmean(fpg, "batch")
-            new_fpp, new_opt_st = networks.flat_adam_step(
-                fpp, fpg, opt_st, opt.learning_rate, opt.b1, opt.b2, opt.eps,
-            )
-            return (new_fpp, new_opt_st, _key), {"imitation_loss": loss_val}
-
-        return _core
-
-    def sgd_step(
-        carry: tuple[BCTrainingState, jax.Array],
-        transitions: datatypes.RLTransition,
-    ) -> tuple[tuple[BCTrainingState, jax.Array], datatypes.Metrics]:
-        training_state, _key = carry
-
-        if _can_flat(training_state):
-            fpp, un_p = flatten_util.ravel_pytree(training_state.params.policy)
-            core = _make_flat_core(un_p)
-            (new_fpp, opt_st, _key), sgd_metrics = core((fpp, training_state.optimizer_state, _key), transitions)
-            training_state = training_state.replace(
-                params=BCNetworkParams(policy=un_p(new_fpp)),
-                optimizer_state=opt_st,
-                il_gradient_steps=training_state.il_gradient_steps + 1,
-            )
-            return (training_state, _key), sgd_metrics
-
-        policy_loss_val, policy_params, optimizer_state = policy_update(
-            training_state.params.policy,
-            transitions,
-            optimizer_state=training_state.optimizer_state,
-        )
-
-        sgd_metrics = {"imitation_loss": policy_loss_val}
-
-        params = BCNetworkParams(policy=policy_params)
-
-        training_state = training_state.replace(
-            params=params,
-            optimizer_state=optimizer_state,
-            il_gradient_steps=training_state.il_gradient_steps + 1,
-        )
-
-        return (training_state, _key), sgd_metrics
-
-    def _scan_sgd_steps(
-        carry: tuple[BCTrainingState, jax.Array],
-        transitions: datatypes.RLTransition,
-    ) -> tuple[tuple[BCTrainingState, jax.Array], datatypes.Metrics]:
-        training_state, _key = carry
-        if not _can_flat(training_state):
-            return jax.lax.scan(sgd_step, carry, transitions)
-
-        fpp, un_p = flatten_util.ravel_pytree(training_state.params.policy)
-        core = _make_flat_core(un_p)
-        (new_fpp, opt_st, _key), sgd_metrics = jax.lax.scan(
-            core,
-            (fpp, training_state.optimizer_state, _key),
-            transitions,
-        )
-        num_steps = jax.tree.leaves(transitions)[0].shape[0]
-        training_state = training_state.replace(
-            params=BCNetworkParams(policy=un_p(new_fpp)),
-            optimizer_state=opt_st,
-            il_gradient_steps=training_state.il_gradient_steps + num_steps,
-        )
-        return (training_state, _key), sgd_metrics
-
-    sgd_step._scan_sgd_steps = _scan_sgd_steps
-    return sgd_step
+    return make_il_sgd_step(policy_loss, bc_network.optimizer, "optimizer_state", loss_has_key=False)
 
 
 def _make_loss_fn(bc_network: BCNetwork, loss_type: str):
-    """Generate the loss function for BC training.
-
-    Args:
-        bc_network: Instance of BCNetwork.
-        loss_type: Identifier for the loss type.
-
-    Returns:
-        A function that computes the loss given network parameters and transitions.
-
-    """
+    """Generate the loss function for BC training."""
     policy_network = bc_network.policy_network
 
     def compute_policy_loss(policy_params: datatypes.Params, transitions: datatypes.RLTransition) -> jax.Array:
         action = policy_network.apply(policy_params, transitions.observation)
-
-        if loss_type == "mse":
-            policy_loss = ((action - transitions.action) ** 2).mean()
-        elif loss_type == "mae":
-            policy_loss = (abs(action - transitions.action)).mean()
-        else:
-            raise ValueError(f"Loss type {loss_type} not supported.")
-
-        return jnp.mean(policy_loss)
+        return compute_imitation_action_loss(action, transitions.action, loss_type)
 
     return compute_policy_loss
