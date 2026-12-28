@@ -1087,6 +1087,9 @@ class BatchedEvalSession:
         self._cpu_jax_const_i32: dict[tuple[int, int], jax.Array] = {}
 
         # Fallback pure-JAX buffers & JIT caches (keyed by (eff_win, donate_fb))
+        self._fb_has_noisy_init = _find_wrapper_of_type(self._single_env, wrappers.NoisyInitWrapper) is not None
+        _fb_planning_env = _find_planning_env_in_chain(self._single_env)
+        self._fb_cfg_init_steps = int(_fb_planning_env.config.init_steps) if _fb_planning_env is not None else 11
         self._fb_tr: Any = None
         self._fb_ep_metrics: dict[str, jax.Array] | None = None
         self._fb_done: jax.Array | None = None
@@ -1749,11 +1752,9 @@ class BatchedEvalSession:
         obs_mode = self._obs_mode
         need_obs = obs_mode == "vec"
         is_plain_brax = type(single_env) is wrappers.BraxWrapper
-        has_noisy_init = _find_wrapper_of_type(single_env, wrappers.NoisyInitWrapper) is not None
         planning_env = _find_planning_env_in_chain(single_env)
         metric_keys = tuple(planning_env.config.metrics.metrics_to_run) if planning_env is not None else None
-        cfg_init_steps = int(planning_env.config.init_steps) if planning_env is not None else 11
-        eff_init_steps = 11 if has_noisy_init else cfg_init_steps
+        cfg_init_steps = self._fb_cfg_init_steps
 
         reset_one = (
             partial(
@@ -1772,8 +1773,11 @@ class BatchedEvalSession:
             tr = jax.vmap(reset_one)(sc, reset_keys)
             b_dim = sc.shape[0]
             t_len = int(tr.state.sim_trajectory.x.shape[-1])
-            num_steps = max(1, t_len - eff_init_steps)
-            ep_metrics = {k: jnp.full((b_dim, num_steps), -2.0, dtype=jnp.float32) for k in tr.metrics}
+            # Keep the full unperturbed cfg_init_steps horizon (do not subtract
+            # NoisyInitWrapper's 10 steps): when all noisy attempts terminate, reset
+            # falls back to t = cfg_init_steps - 1 (matching utils._resolve_eval_buf_len).
+            buf_len = max(1, t_len - cfg_init_steps)
+            ep_metrics = {k: jnp.full((b_dim, buf_len), -2.0, dtype=jnp.float32) for k in tr.metrics}
             done = tr.done.astype(jnp.bool_)
             steps = jnp.zeros((b_dim,), dtype=jnp.int32)
             if obs_mode == "state_window":
@@ -2218,9 +2222,23 @@ class BatchedEvalSession:
         self._fb_done = done
         self._fb_steps = steps
         self._cache_target_device(done)
-        first_ep = next(iter(ep_metrics.values()))
-        self._num_steps = int(first_ep.shape[1])
-        self._init_steps = t_len - self._num_steps
+        first_ep = next(iter(ep_metrics.values()), None)
+        buf_len = int(first_ep.shape[1]) if first_ep is not None else max(1, t_len - self._fb_cfg_init_steps)
+        if self._fb_has_noisy_init:
+            ts_np, done_np = jax.device_get((tr.state.timestep, done))
+            ts_arr = np.asarray(ts_np)
+            done_arr = np.asarray(done_np, dtype=np.bool_)
+            active_ts = ts_arr[~done_arr]
+            if active_ts.size > 0:
+                min_ts = int(np.min(active_ts))
+                self._num_steps = max(1, min(buf_len, (t_len - 1) - min_ts))
+                self._init_steps = min_ts + 1
+            else:
+                self._num_steps = 1
+                self._init_steps = max(1, t_len - 1)
+        else:
+            self._num_steps = buf_len
+            self._init_steps = t_len - self._num_steps
         self._step_scalars = self._get_step_scalars(self._num_steps)
         try:
             act_shape = self._brax_env.action_spec().data.shape

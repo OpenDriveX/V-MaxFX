@@ -1883,3 +1883,134 @@ def test_direct_host_mid_finalize_and_multigpu_reuse():
             sess_mg.step(a1)
             sess_mg.finalize()
             sess_mg.close()
+        try:
+            import torch
+        except ImportError:
+            torch = None
+        if torch is not None and torch.cuda.is_available() and torch.cuda.device_count() >= 2:
+            sess_t = BatchedEvalSession(env_vec, obs_mode="vec", framework="torch")
+            sb0 = sess_t.reset(sc0)
+            assert sess_t.using_direct_cuda is True and sb0.done.device == torch.device("cuda:0")
+            sess_t.step(torch.zeros((2, 2), dtype=torch.float32, device="cuda:0"))
+            r0 = sess_t._try_finalize_reduced()
+            assert r0 is not None and sess_t.sdc_trajectory.device == torch.device("cuda:0")
+            sb1 = sess_t.reset(sc1)
+            assert sess_t.using_direct_cuda is True and sb1.done.device == torch.device("cuda:1")
+            sess_t.step(torch.zeros((2, 2), dtype=torch.float32, device="cuda:1"))
+            r1 = sess_t._try_finalize_reduced()
+            assert r1 is not None and sess_t.sdc_trajectory.device == torch.device("cuda:1")
+            np.testing.assert_allclose(r0[1], r1[1], rtol=0, atol=0, equal_nan=True)
+            sess_t.close()
+
+
+def test_noisy_init_fallback_horizon_parity_with_run_scenario_jit():
+    """Verifies NoisyInitWrapper fallback scenarios run full unperturbed horizon matching run_scenario_jit."""
+    import functools
+
+    from vmax.scripts.evaluate import utils as eval_utils
+
+    env = make_env_for_evaluation(
+        max_num_objects=8,
+        dynamics_model=dynamics.InvertibleBicycleModel(normalize_actions=True),
+        noisy_init=True,
+        sdc_paths_from_data=True,
+        observation_type=None,
+        termination_keys=("offroad", "overlap"),
+    )
+    reset_fn = jax.jit(env.reset)
+    step_fn = functools.partial(eval_utils._inference.constant_step, env=env)
+    zero_pol = lambda sb: jnp.zeros((sb.batch_size, 2), dtype=jnp.float32)  # noqa: E731
+
+    # 1. Normal on-road batch without fallback keeps tight 14-step horizon (no extra no-op steps)
+    s_ok = _make_synthetic_scenario(seed=1, num_timesteps=25)
+    sc_ok = _stack_scenarios([s_ok], with_extra_dim=False)
+    sess = BatchedEvalSession(env, obs_mode="none", framework="jax")
+    sb_ok = sess.reset(sc_ok, rng_key=jax.random.PRNGKey(0))
+    assert np.asarray(sb_ok.timestep).tolist() == [10]
+    assert sess.num_steps == 14
+
+    # 2. Narrow-corridor scenario fails all 8 steered noisy rollouts (falls back to t=0)
+    #    yet survives all 24 straight zero-action steps to t=24; mixed batch [s_corridor, s_ok]
+    #    must match run_scenario_jit bit-for-bit on both episodes.
+    st = s_ok.log_trajectory
+    sdc_i = int(np.argmax(np.asarray(s_ok.object_metadata.is_sdc)))
+    x_arr = np.asarray(st.x).copy()
+    y_arr = np.asarray(st.y).copy()
+    l_arr = np.asarray(st.length).copy()
+    w_arr = np.asarray(st.width).copy()
+    v_arr = np.asarray(st.valid).copy()
+    vx_arr = np.asarray(st.vel_x).copy()
+    vy_arr = np.asarray(st.vel_y).copy()
+    yaw_arr = np.asarray(st.yaw).copy()
+    sdc_x0, sdc_y0 = float(x_arr[sdc_i, 0]), float(y_arr[sdc_i, 0])
+    other_idxs = [i for i in range(st.x.shape[0]) if i != sdc_i]
+    for oi, side in zip(other_idxs[:2], (+1.0, -1.0)):
+        x_arr[oi, :] = sdc_x0 + 8.0
+        y_arr[oi, :] = sdc_y0 + side * 2.5
+        l_arr[oi, :] = 18.0
+        w_arr[oi, :] = 2.4
+        vx_arr[oi, :] = 0.0
+        vy_arr[oi, :] = 0.0
+        yaw_arr[oi, :] = 0.0
+        v_arr[oi, :] = True
+    s_corridor = s_ok.replace(
+        log_trajectory=st.replace(
+            x=jnp.asarray(x_arr), y=jnp.asarray(y_arr),
+            length=jnp.asarray(l_arr), width=jnp.asarray(w_arr),
+            vel_x=jnp.asarray(vx_arr), vel_y=jnp.asarray(vy_arr),
+            yaw=jnp.asarray(yaw_arr), valid=jnp.asarray(v_arr),
+        ),
+    )
+    sc_mix = _stack_scenarios([s_corridor, s_ok], with_extra_dim=False)
+    sb_mix = sess.reset(sc_mix, rng_key=jax.random.PRNGKey(0))
+    assert np.asarray(sb_mix.timestep).tolist() == [0, 10]
+    assert sess.num_steps == 24
+
+    m_ext = evaluate_policy(zero_pol, env, [sc_mix], obs_mode="none", framework="jax", seed=0)
+    # Match exact per-batch RNG key split used by evaluate_policy(seed=0) -> split(PRNGKey(0))[1] -> split(..., 2)
+    _, batch_key = jax.random.split(jax.random.PRNGKey(0))
+    per_sc_keys = jax.random.split(batch_key, 2)
+
+    @jax.jit
+    def _run_ref_with_key(sc_1, reset_key):
+        def _fixed_reset(s, _rk):
+            return env.reset(s, reset_key[None, :])
+
+        _fixed_reset.env = env  # type: ignore[attr-defined]
+        return eval_utils.run_scenario_jit(sc_1, jax.random.PRNGKey(0), step_fn, _fixed_reset)
+
+    m_ref: dict[str, list] = {"episode_length": [], "accuracy": []}
+    for sc_single, sk in zip([s_corridor, s_ok], per_sc_keys):
+        sc_1 = _stack_scenarios([sc_single], with_extra_dim=False)
+        ep_1, st_1 = _run_ref_with_key(sc_1, sk)
+        m_ref = append_episode_metrics(
+            st_1[None, :], m_ref, {k: v[None, :] for k, v in ep_1.items()}, ["offroad", "overlap"], 1,
+        )
+    assert m_ext["episode_length"][0] == 24
+    assert 1 <= m_ext["episode_length"][1] <= 14
+    assert m_ext["episode_length"] == m_ref["episode_length"]
+    for k in m_ref:
+        np.testing.assert_allclose(
+            np.asarray(m_ext[k], dtype=np.float64),
+            np.asarray(m_ref[k], dtype=np.float64),
+            rtol=1e-6, atol=1e-6, equal_nan=True,
+        )
+
+    # 3. Short horizon T=11: all noisy attempts reach t=10 (done=True), fallback to t=0 needs 10 steps
+    s_short = _make_synthetic_scenario(seed=1, num_timesteps=11)
+    sc_short = _stack_scenarios([s_short], with_extra_dim=False)
+    ep_s, st_s = eval_utils.run_scenario_jit(sc_short, jax.random.PRNGKey(0), step_fn, reset_fn)
+    m_s_ref = append_episode_metrics(
+        st_s[None, :], {"episode_length": [], "accuracy": []},
+        {k: v[None, :] for k, v in ep_s.items()}, ["offroad", "overlap"], 1,
+    )
+    m_s_ext = evaluate_policy(zero_pol, env, [sc_short], obs_mode="none", framework="jax", seed=0)
+    assert m_s_ext["episode_length"] == [10]
+    assert m_s_ext["episode_length"] == m_s_ref["episode_length"]
+    for k in m_s_ref:
+        np.testing.assert_allclose(
+            np.asarray(m_s_ext[k], dtype=np.float64),
+            np.asarray(m_s_ref[k], dtype=np.float64),
+            rtol=1e-6, atol=1e-6, equal_nan=True,
+        )
+    sess.close()
