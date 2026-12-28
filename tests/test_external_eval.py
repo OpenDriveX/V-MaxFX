@@ -1143,9 +1143,19 @@ def test_torch_dlpack_interop_and_donate_outputs_safety():
     )
     fb_sb0 = sess_fb_t.reset(sc_b, rng_key=jax.random.PRNGKey(0))
     assert sess_fb_t.backend == "jax_fallback"
+    fb_hv0_snap = fb_sb0.state_window.hist_vals.detach().cpu().numpy().copy()
     fb_sb1 = sess_fb_t.step(torch.zeros((2, 2), dtype=torch.float32, device=dev))
-    assert fb_sb0.timestep.cpu().tolist() == [10, 10]
+    # Under NoisyInitWrapper (init_steps=1): s_off terminates on every noisy rollout and falls back
+    # to the unperturbed reset at t=0 (done=False, steps=0), while s_ok completes 10 noisy steps to t=10.
+    # Prior DLPack views must remain intact despite donate_outputs=True.
+    np.testing.assert_array_equal(fb_sb0.state_window.hist_vals.detach().cpu().numpy(), fb_hv0_snap)
+    assert fb_sb0.timestep.cpu().tolist() == [0, 10]
+    assert fb_sb0.done.cpu().tolist() == [False, False]
+    assert fb_sb0.steps.cpu().tolist() == [0, 0]
     assert fb_sb1.step_index == 1
+    assert fb_sb1.timestep.cpu().tolist() == [1, 11]
+    assert fb_sb1.done.cpu().tolist() == [True, False]
+    assert fb_sb1.steps.cpu().tolist() == [1, 1]
     assert fb_sb1.state_window.hist_vals.device.type == dev
 
 
