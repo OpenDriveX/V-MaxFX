@@ -15,7 +15,6 @@ transparent pure-JAX CPU / ``math_exact`` fallback.
 
 from __future__ import annotations
 
-import contextlib
 import copy
 import ctypes
 import dataclasses
@@ -1060,6 +1059,7 @@ class BatchedEvalSession:
         self._host_dummy_dev: int = 0
         self._host_dummy_dev_cap: int = 0
         self._host_dummy_dev_dev: int = -1
+        self._host_dummy_stride: int = 64
         self._host_red_dev: int = 0
         self._host_red_dev_cap: int = 0
         self._host_red_dev_dev: int = -1
@@ -1112,14 +1112,17 @@ class BatchedEvalSession:
             return "cpu_ext"
         return self._backend
 
-    def _free_host_cuda_resources(self) -> None:
+    def _free_host_cuda_resources(self, _c_void_p: Any = ctypes.c_void_p) -> None:
         lib = self._direct_lib
-        if lib is None:
+        if lib is None or _c_void_p is None:
             return
+        # Avoid contextlib.suppress here because module globals can be None during interpreter shutdown.
         for idx in (0, 1):
             if self._host_dev_slabs[idx]:
-                with contextlib.suppress(Exception):
-                    lib.VmaxDirectFreeDevice(int(self._host_dev_slab_dev), ctypes.c_void_p(self._host_dev_slabs[idx]))
+                try:  # noqa: SIM105
+                    lib.VmaxDirectFreeDevice(int(self._host_dev_slab_dev), _c_void_p(self._host_dev_slabs[idx]))
+                except Exception:
+                    pass
                 self._host_dev_slabs[idx] = 0
         self._host_dev_slab_cap = 0
         self._host_dev_slab_dev = -1
@@ -1130,29 +1133,37 @@ class BatchedEvalSession:
         ):
             ptr = getattr(self, ptr_attr)
             if ptr:
-                with contextlib.suppress(Exception):
-                    lib.VmaxDirectFreeDevice(int(getattr(self, dev_attr)), ctypes.c_void_p(ptr))
+                try:  # noqa: SIM105
+                    lib.VmaxDirectFreeDevice(int(getattr(self, dev_attr)), _c_void_p(ptr))
+                except Exception:
+                    pass
                 setattr(self, ptr_attr, 0)
                 setattr(self, cap_attr, 0)
                 setattr(self, dev_attr, -1)
         if self._host_stream:
-            with contextlib.suppress(Exception):
-                lib.VmaxDirectDestroyStream(int(self._host_stream_dev), ctypes.c_void_p(self._host_stream))
+            try:  # noqa: SIM105
+                lib.VmaxDirectDestroyStream(int(self._host_stream_dev), _c_void_p(self._host_stream))
+            except Exception:
+                pass
             self._host_stream = 0
             self._host_stream_dev = -1
         self._host_act_pinned = None
 
     def __del__(self) -> None:
-        with contextlib.suppress(Exception):
+        try:  # noqa: SIM105
             self._free_host_cuda_resources()
+        except Exception:
+            pass
 
     def close(self) -> None:
         """Release any pinned native CPU or direct CUDA session buffers."""
         self._clear_direct_state()
         self._free_host_cuda_resources()
         if self._cpu_sess is not None:
-            with contextlib.suppress(Exception):
+            try:  # noqa: SIM105
                 self._cpu_sess.close()
+            except Exception:
+                pass
         self._cpu_active = False
         self._cpu_pinned_refs = ()
 
@@ -1425,7 +1436,11 @@ class BatchedEvalSession:
         self._ensure_host_dev_buf("_host_act_dev", "_host_act_dev_cap", "_host_act_dev_dev", act_bytes)
         if self._host_act_pinned is None or self._host_act_pinned.nbytes < act_bytes:
             self._host_act_pinned = _acquire_pinned_or_empty(max(64, act_bytes))
-        self._ensure_host_dev_buf("_host_dummy_dev", "_host_dummy_dev_cap", "_host_dummy_dev_dev", b_dim * 4)
+        # Allocate 4 disjoint 64B-aligned dummy regions (obs, wv, wm, ws) so
+        # concurrent blocks never race on mixed 4-byte/1-byte dummy writes.
+        dummy_stride = max(64, (b_dim * 4 + 63) & ~63)
+        self._host_dummy_stride = dummy_stride
+        self._ensure_host_dev_buf("_host_dummy_dev", "_host_dummy_dev_cap", "_host_dummy_dev_dev", dummy_stride * 4)
 
         self._direct_args = args
         self._direct_obs_mode_int = obs_mode_int
@@ -1454,15 +1469,16 @@ class BatchedEvalSession:
         offs = self._host_offs
         dst_slab = self._host_dev_slabs[self._host_ping]
         dummy = self._host_dummy_dev
+        d_stride = self._host_dummy_stride
         in_obs, in_wv, in_wm, in_ws, in_done, in_steps = self._host_in_ptrs
 
         out_done = dst_slab + offs["done"]
         out_steps = dst_slab + offs["steps"]
         out_ts = dst_slab + offs["ts"]
-        out_obs = (dst_slab + offs["obs"]) if obs_m == 1 else dummy
-        out_ws = (dst_slab + offs["ws"]) if obs_m == 2 else dummy
-        out_wv = (dst_slab + offs["wv"]) if obs_m == 2 else dummy
-        out_wm = (dst_slab + offs["wm"]) if obs_m == 2 else dummy
+        out_obs = (dst_slab + offs["obs"]) if obs_m == 1 else (dummy + 0 * d_stride)
+        out_wv = (dst_slab + offs["wv"]) if obs_m == 2 else (dummy + 1 * d_stride)
+        out_wm = (dst_slab + offs["wm"]) if obs_m == 2 else (dummy + 2 * d_stride)
+        out_ws = (dst_slab + offs["ws"]) if obs_m == 2 else (dummy + 3 * d_stride)
 
         args.stream_ptr = self._host_stream
         args.step_s_val = int(self._step_idx)
@@ -2594,7 +2610,8 @@ def _get_jax_scan_runner_cached(
     try:
         if entry is None:
             def _evict(_ref: Any, _pid: int = pid) -> None:
-                _SCAN_RUNNER_CACHE.pop(_pid, None)
+                if _SCAN_RUNNER_CACHE.get(_pid, (None,))[0] is _ref:
+                    _SCAN_RUNNER_CACHE.pop(_pid, None)
 
             wref = weakref.ref(policy_fn, _evict)
             by_skey: dict[tuple[Any, ...], Any] = {}

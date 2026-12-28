@@ -1679,3 +1679,197 @@ def test_lazy_rng_key_fallback_determinism():
             np.asarray(r2[k], dtype=np.float64),
             rtol=0, atol=0, equal_nan=True,
         )
+
+
+def test_direct_metric_reducer_adversarial_nans_and_boundaries():
+    """Adversarially tests VmaxDirectReduceEpisodeMetrics on NaN/+inf/-inf/steps=1/32/33/80."""
+    import ctypes
+
+    from vmax.scripts.evaluate._cuda_episode import _ALL14_ORDERED_KEYS
+    from vmax.scripts.evaluate.reporting import _finalize_gpu_reduced_metrics, append_episode_metrics
+
+    if not (jax.default_backend() == "gpu" and _ck.is_available()):
+        pytest.skip("Requires CUDA GPU FFI")
+    lib = _ck.get_direct_lib()
+    if lib is None or getattr(lib, "VmaxDirectReduceEpisodeMetrics", None) is None:
+        pytest.skip("Requires VmaxDirectReduceEpisodeMetrics")
+
+    rng = np.random.default_rng(707)
+    b_sz, s_len = 12, 80
+    ep_np = rng.uniform(-1.0, 5.0, size=(14, b_sz, s_len)).astype(np.float32)
+    steps_np = np.array([1, 2, 3, 5, 10, 31, 32, 33, 63, 64, 79, 80], dtype=np.int32)
+    for m in range(14):
+        ep_np[m, 2, 1] = np.nan   # NaN inside active window -> must propagate
+        ep_np[m, 3, 7] = np.nan   # NaN after active window -> must NOT leak
+        ep_np[m, 4, 0] = np.inf
+        ep_np[m, 5, 0] = -np.inf
+    ep_np[7, 6, :32] = 0.95
+    ep_np[7, 7, 32] = 0.9499999
+    ep_np[11, 8, :63] = 0.0
+    ep_np[11, 8, 62] = 1e-6
+
+    ep_j = jnp.asarray(ep_np)
+    st_j = jnp.asarray(steps_np)
+    jax.block_until_ready((ep_j, st_j))
+
+    red_dev = ctypes.c_void_p(0)
+    assert lib.VmaxDirectAllocDevice(0, 18 * b_sz * 4, ctypes.byref(red_dev)) == 0
+    try:
+        st_host = np.empty((b_sz,), dtype=np.int32)
+        red_host = np.empty((18, b_sz), dtype=np.float32)
+        ep_ptr = int(ep_j.__cuda_array_interface__["data"][0])
+        st_ptr = int(st_j.__cuda_array_interface__["data"][0])
+        err = int(
+            lib.VmaxDirectReduceEpisodeMetrics(
+                0, ctypes.c_void_p(0),
+                ctypes.c_void_p(ep_ptr), ctypes.c_void_p(st_ptr), red_dev,
+                ctypes.c_void_p(int(st_host.ctypes.data)), ctypes.c_void_p(int(red_host.ctypes.data)),
+                b_sz, s_len,
+            ),
+        )
+        assert err == 0
+    finally:
+        lib.VmaxDirectFreeDevice(0, red_dev)
+
+    ep_dict = {k: ep_j[i] for i, k in enumerate(_ALL14_ORDERED_KEYS)}
+    term_keys = ["offroad", "overlap"]
+    m_dir = _finalize_gpu_reduced_metrics(
+        st_host, red_host, _ALL14_ORDERED_KEYS, {"episode_length": [], "accuracy": []}, term_keys, b_sz,
+    )
+    m_ref = append_episode_metrics(st_j[:, None], {"episode_length": [], "accuracy": []}, ep_dict, term_keys, b_sz)
+    assert set(m_dir.keys()) == set(m_ref.keys())
+    for k in m_ref:
+        a = np.asarray(m_dir[k], dtype=np.float64)
+        b = np.asarray(m_ref[k], dtype=np.float64)
+        assert np.array_equal(np.isnan(a), np.isnan(b)), f"NaN mismatch in {k}"
+        assert np.array_equal(np.isinf(a), np.isinf(b)), f"Inf mismatch in {k}"
+        fin = np.isfinite(a) & np.isfinite(b)
+        if np.any(fin):
+            np.testing.assert_allclose(a[fin], b[fin], rtol=1e-5, atol=1e-5, err_msg=f"Mismatch in {k}")
+
+
+def test_jit_scan_edge_cases_and_weakref_eviction():
+    """Tests jit_scan obs_mode='none', max_steps>T, dur==0, and weakref cache eviction."""
+    import functools
+    import gc
+
+    from vmax.scripts.evaluate import external as ext_mod
+
+    env_vec = make_env_for_evaluation(
+        max_num_objects=8,
+        dynamics_model=dynamics.InvertibleBicycleModel(normalize_actions=True),
+        sdc_paths_from_data=True,
+        observation_type="vec",
+        observation_config=_OBS_CFG,
+        termination_keys=("offroad", "overlap"),
+    )
+    sc = _stack_scenarios(
+        [_make_synthetic_scenario(seed=41, num_timesteps=22), _make_synthetic_scenario(seed=42, num_timesteps=22)],
+        with_extra_dim=False,
+    )
+
+    # 1. functools.partial(jax.jit) + obs_mode='none' + max_steps > num_steps + max_steps=1 (dur==0)
+    @jax.jit
+    def _pol_p(bias, sb: StepBatch):
+        return jnp.full((sb.batch_size, 2), bias + jnp.float32(sb.step_index) * 0.01, dtype=jnp.float32)
+
+    pol_partial = functools.partial(_pol_p, jnp.float32(0.03))
+    for om, m_steps in (("none", 999), ("vec", 1)):
+        m_s = evaluate_policy(
+            pol_partial, env_vec, [sc], obs_mode=om, framework="jax", max_steps=m_steps, jit_scan="auto",
+        )
+        m_r = evaluate_policy(
+            pol_partial, env_vec, [sc], obs_mode=om, framework="jax", max_steps=m_steps, jit_scan=False,
+        )
+        for k in m_r:
+            np.testing.assert_allclose(
+                np.asarray(m_s[k], dtype=np.float64),
+                np.asarray(m_r[k], dtype=np.float64),
+                rtol=0, atol=1e-6, equal_nan=True,
+            )
+
+    # 2. Weakref cache eviction across >10 distinct policy closures
+    ext_mod._SCAN_RUNNER_CACHE.clear()
+    for i in range(12):
+        w = jnp.full((1,), float(i) * 0.005, dtype=jnp.float32)
+
+        @jax.jit
+        def _closure_pol(sb: StepBatch, _w=w):
+            return jnp.broadcast_to(_w, (sb.batch_size, 2))
+
+        evaluate_policy(_closure_pol, env_vec, [sc], obs_mode="vec", framework="jax", max_steps=2, jit_scan="auto")
+        del _closure_pol, w
+    gc.collect()
+    assert len(ext_mod._SCAN_RUNNER_CACHE) <= ext_mod._SCAN_RUNNER_MAX_POLICIES
+    if not (os.environ.get("NVTX_INJECTION64_PATH") or os.environ.get("CUDA_INJECTION64_PATH")):
+        assert len(ext_mod._SCAN_RUNNER_CACHE) == 0
+
+
+def test_direct_host_mid_finalize_and_multigpu_reuse():
+    """Tests mid-episode finalize(), sdc_trajectory parity, shutdown-safe __del__, and multi-GPU reuse."""
+    env_vec = make_env_for_evaluation(
+        max_num_objects=8,
+        dynamics_model=dynamics.InvertibleBicycleModel(normalize_actions=True),
+        sdc_paths_from_data=True,
+        observation_type="vec",
+        observation_config=_OBS_CFG,
+        termination_keys=("offroad", "overlap"),
+    )
+    sc = _stack_scenarios(
+        [_make_synthetic_scenario(seed=41, num_timesteps=22), _make_synthetic_scenario(seed=42, num_timesteps=22)],
+        with_extra_dim=False,
+    )
+
+    # 1. Mid-episode finalize() + continued stepping + sdc_trajectory parity + shutdown-safe __del__
+    rng = np.random.default_rng(515)
+    s_np = BatchedEvalSession(env_vec, obs_mode="vec", framework="numpy")
+    s_jx = BatchedEvalSession(env_vec, obs_mode="vec", framework="jax")
+    s_np.reset(sc)
+    s_jx.reset(sc)
+    np.testing.assert_array_equal(s_np.sdc_trajectory, np.asarray(s_jx.sdc_trajectory))
+    for _ in range(3):
+        a = rng.uniform(-0.2, 0.2, size=(2, 2)).astype(np.float32)
+        s_np.step(a)
+        s_jx.step(jnp.asarray(a))
+    ep_mid_n, st_mid_n = s_np.finalize()
+    ep_mid_j, st_mid_j = s_jx.finalize()
+    np.testing.assert_array_equal(np.asarray(st_mid_n), np.asarray(st_mid_j))
+    for mk in ep_mid_j:
+        np.testing.assert_array_equal(np.asarray(ep_mid_n[mk]), np.asarray(ep_mid_j[mk]))
+    for _ in range(3):
+        a = rng.uniform(-0.2, 0.2, size=(2, 2)).astype(np.float32)
+        s_np.step(a)
+        s_jx.step(jnp.asarray(a))
+    np.testing.assert_array_equal(s_np.sdc_trajectory, np.asarray(s_jx.sdc_trajectory))
+    ep_end_n, st_end_n = s_np.finalize()
+    ep_end_j, st_end_j = s_jx.finalize()
+    np.testing.assert_array_equal(np.asarray(st_end_n), np.asarray(st_end_j))
+    for mk in ep_end_j:
+        np.testing.assert_array_equal(np.asarray(ep_end_n[mk]), np.asarray(ep_end_j[mk]))
+    s_np.close()
+    s_np.__del__()
+    s_jx.close()
+
+    # 2. Multi-GPU session reuse (gpu:0 -> gpu:1) when >=2 GPUs are visible
+    gpu_devs = [d for d in jax.devices() if d.platform == "gpu"]
+    if len(gpu_devs) >= 2:
+        sc0 = jax.device_put(sc, gpu_devs[0])
+        sc1 = jax.device_put(sc, gpu_devs[1])
+        for fw in ("jax", "numpy"):
+            sess_mg = BatchedEvalSession(env_vec, obs_mode="vec", framework=fw)
+            sess_mg.reset(sc0)
+            a0 = (
+                np.zeros((2, 2), dtype=np.float32)
+                if fw == "numpy"
+                else jnp.zeros((2, 2), dtype=jnp.float32, device=gpu_devs[0])
+            )
+            sess_mg.step(a0)
+            sess_mg.reset(sc1)
+            a1 = (
+                np.zeros((2, 2), dtype=np.float32)
+                if fw == "numpy"
+                else jnp.zeros((2, 2), dtype=jnp.float32, device=gpu_devs[1])
+            )
+            sess_mg.step(a1)
+            sess_mg.finalize()
+            sess_mg.close()

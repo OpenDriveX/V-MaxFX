@@ -4551,7 +4551,7 @@ __global__ void vmax_reduce_episode_metrics_kernel(
     return;
   }
 
-  float l_sum = 0.0f;
+  double l_sum = 0.0;
   float l_max = -INFINITY;
   float l_min = INFINITY;
   int32_t l_cnt = 0;
@@ -4561,7 +4561,7 @@ __global__ void vmax_reduce_episode_metrics_kernel(
     if (t < st) {
       const float v = row[t];
       if (m == 0 || m == 3 || m == 5 || m == 7 || m == 10 || m == 11 || m == 12) {
-        l_sum += v;
+        l_sum += static_cast<double>(v);
       }
       if (m == 1 || m == 2 || m == 6 || m == 8 || m == 10) {
         l_max = vmax_fmax_nan_prop(l_max, v);
@@ -4588,29 +4588,30 @@ __global__ void vmax_reduce_episode_metrics_kernel(
   }
 
   if (lane == 0) {
+    const float f_sum = static_cast<float>(l_sum);
     switch (m) {
-      case 0: out_reduced[static_cast<int64_t>(0) * B + b] = l_sum; break;
+      case 0: out_reduced[static_cast<int64_t>(0) * B + b] = f_sum; break;
       case 1: out_reduced[static_cast<int64_t>(1) * B + b] = l_max; break;
       case 2: out_reduced[static_cast<int64_t>(2) * B + b] = l_max; break;
-      case 3: out_reduced[static_cast<int64_t>(3) * B + b] = l_sum; break;
-      case 5: out_reduced[static_cast<int64_t>(5) * B + b] = l_sum; break;
+      case 3: out_reduced[static_cast<int64_t>(3) * B + b] = f_sum; break;
+      case 5: out_reduced[static_cast<int64_t>(5) * B + b] = f_sum; break;
       case 6: out_reduced[static_cast<int64_t>(6) * B + b] = l_max; break;
       case 7:
         out_reduced[static_cast<int64_t>(7) * B + b] = l_min;
-        out_reduced[static_cast<int64_t>(8) * B + b] = l_sum;
+        out_reduced[static_cast<int64_t>(8) * B + b] = f_sum;
         out_reduced[static_cast<int64_t>(9) * B + b] = l_all_ok ? 1.0f : 0.0f;
         break;
       case 8: out_reduced[static_cast<int64_t>(10) * B + b] = l_max; break;
       case 9: out_reduced[static_cast<int64_t>(11) * B + b] = l_min; break;
       case 10:
         out_reduced[static_cast<int64_t>(12) * B + b] = l_max;
-        out_reduced[static_cast<int64_t>(13) * B + b] = l_sum;
+        out_reduced[static_cast<int64_t>(13) * B + b] = f_sum;
         break;
       case 11:
-        out_reduced[static_cast<int64_t>(14) * B + b] = l_sum;
+        out_reduced[static_cast<int64_t>(14) * B + b] = f_sum;
         out_reduced[static_cast<int64_t>(15) * B + b] = static_cast<float>(l_cnt);
         break;
-      case 12: out_reduced[static_cast<int64_t>(16) * B + b] = l_sum; break;
+      case 12: out_reduced[static_cast<int64_t>(16) * B + b] = f_sum; break;
       default: break;
     }
   }
