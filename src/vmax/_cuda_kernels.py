@@ -230,6 +230,33 @@ def get_direct_lib() -> Any | None:
                     step_fn = _LIB.VmaxExtStepDirect
                     step_fn.argtypes = [ctypes.POINTER(VmaxExtStepDirectArgs)]
                     step_fn.restype = ctypes.c_int32
+                    for name, argtypes in (
+                        ("VmaxDirectAllocDevice", [ctypes.c_int32, ctypes.c_int64, ctypes.POINTER(ctypes.c_void_p)]),
+                        ("VmaxDirectFreeDevice", [ctypes.c_int32, ctypes.c_void_p]),
+                        ("VmaxDirectCreateStream", [ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p)]),
+                        ("VmaxDirectDestroyStream", [ctypes.c_int32, ctypes.c_void_p]),
+                        (
+                            "VmaxDirectReduceEpisodeMetrics",
+                            [
+                                ctypes.c_int32, ctypes.c_void_p,
+                                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                ctypes.c_void_p, ctypes.c_void_p,
+                                ctypes.c_int32, ctypes.c_int32,
+                            ],
+                        ),
+                        (
+                            "VmaxDirectExtStepHost",
+                            [
+                                ctypes.POINTER(VmaxExtStepDirectArgs),
+                                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32,
+                                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64,
+                            ],
+                        ),
+                    ):
+                        fn = getattr(_LIB, name, None)
+                        if fn is not None:
+                            fn.argtypes = argtypes
+                            fn.restype = ctypes.c_int32
                     _DIRECT_LIB_OK = True
                 except AttributeError:
                     _DIRECT_LIB_OK = False

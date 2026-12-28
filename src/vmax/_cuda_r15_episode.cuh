@@ -4022,11 +4022,10 @@ __device__ __forceinline__ void block128_extract_state_window(
   const int64_t b_obj = static_cast<int64_t>(b) * N;
   const int64_t sb = static_cast<int64_t>(b) * 6 * T;
   const int64_t plane_stride = static_cast<int64_t>(N) * H_win;
-  const int32_t total = N * H_win;
-  for (int32_t idx = tid; idx < total; idx += 128) {
-    const int32_t j = idx / H_win;
-    const int32_t h = idx - j * H_win;
+
+  auto write_elem = [&](int32_t j, int32_t h) {
     const int32_t ts = start_t + h;
+    const int64_t idx = static_cast<int64_t>(j) * H_win + h;
     if (ts > t_cur) {
       out_win_vals_b[0 * plane_stride + idx] = -1.0f;
       out_win_vals_b[1 * plane_stride + idx] = -1.0f;
@@ -4053,6 +4052,24 @@ __device__ __forceinline__ void block128_extract_state_window(
       out_win_valid_b[idx] = is_ctrl
           ? ((sdc_buf[sb + 5 * T + ts] != 0.0f) ? 1u : 0u)
           : (non_sdc_valid_at(log_v, jbase, t0, ts, allow_injection) ? 1u : 0u);
+    }
+  };
+
+  if (H_win <= 16) {
+    const int32_t grp = tid >> 4;
+    const int32_t h = tid & 15;
+    if (h < H_win) {
+      for (int32_t j = grp; j < N; j += 8) {
+        write_elem(j, h);
+      }
+    }
+  } else {
+    const int32_t wid = tid >> 5;
+    const int32_t lane = tid & 31;
+    for (int32_t j = wid; j < N; j += 4) {
+      for (int32_t h = lane; h < H_win; h += 32) {
+        write_elem(j, h);
+      }
     }
   }
 }
@@ -4494,6 +4511,253 @@ int32_t VmaxExtStepDirectImpl(const void* raw_args) {
       a->dt, a->max_accel, a->max_steering,
       a->normalize_actions, a->allow_injection, a->term_mask, cfg);
   err = cudaGetLastError();
+  if (prev_dev != a->device_id) (void)cudaSetDevice(prev_dev);
+  return static_cast<int32_t>(err);
+}
+
+// ============================================================================
+// 13. Direct Episode Metrics Reduction + Host-Bridge Helpers for NumPy/ONNX GPU
+//     Reduces ep_metrics[14, B, S] -> 18 floats/scenario directly on stream!
+// ============================================================================
+
+__device__ __forceinline__ float vmax_fmax_nan_prop(float a, float b) {
+  return (isnan(a) || isnan(b)) ? NAN : fmaxf(a, b);
+}
+
+__device__ __forceinline__ float vmax_fmin_nan_prop(float a, float b) {
+  return (isnan(a) || isnan(b)) ? NAN : fminf(a, b);
+}
+
+__global__ void vmax_reduce_episode_metrics_kernel(
+    const float* __restrict__ ep_metrics,  // [14, B, S]
+    const int32_t* __restrict__ steps_buf, // [B]
+    float* __restrict__ out_reduced,       // [18, B]
+    int32_t B, int32_t S) {
+  // Grid: (B, 14), Block: 32 (1 warp per (scenario, metric))
+  const int32_t b = static_cast<int32_t>(blockIdx.x);
+  const int32_t m = static_cast<int32_t>(blockIdx.y);
+  const int32_t lane = static_cast<int32_t>(threadIdx.x);
+  if (b >= B || m >= 14) return;
+
+  const int32_t st = steps_buf[b];
+  const int32_t last_idx = clamp_i32(st - 1, 0, S - 1);
+  const float* row = ep_metrics + (static_cast<int64_t>(m) * B + b) * S;
+
+  if (m == 4 || m == 13) {
+    if (lane == 0) {
+      const int32_t slot = (m == 4) ? 4 : 17;
+      out_reduced[static_cast<int64_t>(slot) * B + b] = row[last_idx];
+    }
+    return;
+  }
+
+  float l_sum = 0.0f;
+  float l_max = -INFINITY;
+  float l_min = INFINITY;
+  int32_t l_cnt = 0;
+  uint32_t l_all_ok = 1u;
+
+  for (int32_t t = lane; t < S; t += 32) {
+    if (t < st) {
+      const float v = row[t];
+      if (m == 0 || m == 3 || m == 5 || m == 7 || m == 10 || m == 11 || m == 12) {
+        l_sum += v;
+      }
+      if (m == 1 || m == 2 || m == 6 || m == 8 || m == 10) {
+        l_max = vmax_fmax_nan_prop(l_max, v);
+      }
+      if (m == 7 || m == 9) {
+        l_min = vmax_fmin_nan_prop(l_min, v);
+      }
+      if (m == 7) {
+        if (!(v >= 0.95f && v <= INFINITY)) l_all_ok = 0u;
+      }
+      if (m == 11) {
+        if (v > 0.0f) l_cnt += 1;
+      }
+    }
+  }
+
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    l_sum += __shfl_down_sync(0xFFFFFFFFu, l_sum, off);
+    l_max = vmax_fmax_nan_prop(l_max, __shfl_down_sync(0xFFFFFFFFu, l_max, off));
+    l_min = vmax_fmin_nan_prop(l_min, __shfl_down_sync(0xFFFFFFFFu, l_min, off));
+    l_cnt += __shfl_down_sync(0xFFFFFFFFu, l_cnt, off);
+    l_all_ok &= __shfl_down_sync(0xFFFFFFFFu, l_all_ok, off);
+  }
+
+  if (lane == 0) {
+    switch (m) {
+      case 0: out_reduced[static_cast<int64_t>(0) * B + b] = l_sum; break;
+      case 1: out_reduced[static_cast<int64_t>(1) * B + b] = l_max; break;
+      case 2: out_reduced[static_cast<int64_t>(2) * B + b] = l_max; break;
+      case 3: out_reduced[static_cast<int64_t>(3) * B + b] = l_sum; break;
+      case 5: out_reduced[static_cast<int64_t>(5) * B + b] = l_sum; break;
+      case 6: out_reduced[static_cast<int64_t>(6) * B + b] = l_max; break;
+      case 7:
+        out_reduced[static_cast<int64_t>(7) * B + b] = l_min;
+        out_reduced[static_cast<int64_t>(8) * B + b] = l_sum;
+        out_reduced[static_cast<int64_t>(9) * B + b] = l_all_ok ? 1.0f : 0.0f;
+        break;
+      case 8: out_reduced[static_cast<int64_t>(10) * B + b] = l_max; break;
+      case 9: out_reduced[static_cast<int64_t>(11) * B + b] = l_min; break;
+      case 10:
+        out_reduced[static_cast<int64_t>(12) * B + b] = l_max;
+        out_reduced[static_cast<int64_t>(13) * B + b] = l_sum;
+        break;
+      case 11:
+        out_reduced[static_cast<int64_t>(14) * B + b] = l_sum;
+        out_reduced[static_cast<int64_t>(15) * B + b] = static_cast<float>(l_cnt);
+        break;
+      case 12: out_reduced[static_cast<int64_t>(16) * B + b] = l_sum; break;
+      default: break;
+    }
+  }
+}
+
+int32_t VmaxDirectAllocDeviceImpl(int32_t device_id, int64_t nbytes, void** out_ptr) {
+  if (out_ptr == nullptr) return static_cast<int32_t>(cudaErrorInvalidValue);
+  *out_ptr = nullptr;
+  if (nbytes <= 0) return 0;
+  int prev_dev = -1;
+  cudaError_t err = cudaGetDevice(&prev_dev);
+  if (err != cudaSuccess) return static_cast<int32_t>(err);
+  if (prev_dev != device_id) {
+    err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) return static_cast<int32_t>(err);
+  }
+  err = cudaMalloc(out_ptr, static_cast<size_t>(nbytes));
+  if (prev_dev != device_id) (void)cudaSetDevice(prev_dev);
+  return static_cast<int32_t>(err);
+}
+
+int32_t VmaxDirectFreeDeviceImpl(int32_t device_id, void* ptr) {
+  if (ptr == nullptr) return 0;
+  int prev_dev = -1;
+  cudaError_t err = cudaGetDevice(&prev_dev);
+  if (err != cudaSuccess) return static_cast<int32_t>(err);
+  if (prev_dev != device_id) {
+    err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) return static_cast<int32_t>(err);
+  }
+  err = cudaFree(ptr);
+  if (prev_dev != device_id) (void)cudaSetDevice(prev_dev);
+  return static_cast<int32_t>(err);
+}
+
+int32_t VmaxDirectCreateStreamImpl(int32_t device_id, void** out_stream) {
+  if (out_stream == nullptr) return static_cast<int32_t>(cudaErrorInvalidValue);
+  *out_stream = nullptr;
+  int prev_dev = -1;
+  cudaError_t err = cudaGetDevice(&prev_dev);
+  if (err != cudaSuccess) return static_cast<int32_t>(err);
+  if (prev_dev != device_id) {
+    err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) return static_cast<int32_t>(err);
+  }
+  cudaStream_t st = nullptr;
+  err = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
+  if (err == cudaSuccess) *out_stream = reinterpret_cast<void*>(st);
+  if (prev_dev != device_id) (void)cudaSetDevice(prev_dev);
+  return static_cast<int32_t>(err);
+}
+
+int32_t VmaxDirectDestroyStreamImpl(int32_t device_id, void* stream_ptr) {
+  if (stream_ptr == nullptr) return 0;
+  int prev_dev = -1;
+  cudaError_t err = cudaGetDevice(&prev_dev);
+  if (err != cudaSuccess) return static_cast<int32_t>(err);
+  if (prev_dev != device_id) {
+    err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) return static_cast<int32_t>(err);
+  }
+  err = cudaStreamDestroy(reinterpret_cast<cudaStream_t>(stream_ptr));
+  if (prev_dev != device_id) (void)cudaSetDevice(prev_dev);
+  return static_cast<int32_t>(err);
+}
+
+int32_t VmaxDirectReduceEpisodeMetricsImpl(
+    int32_t device_id,
+    void* stream_ptr,
+    const float* ep_metrics,
+    const int32_t* steps_dev,
+    float* reduced_dev,
+    int32_t* steps_host,
+    float* reduced_host,
+    int32_t B,
+    int32_t S) {
+  if (B <= 0 || S <= 0) return 0;
+  if (ep_metrics == nullptr || steps_dev == nullptr || reduced_dev == nullptr ||
+      steps_host == nullptr || reduced_host == nullptr) {
+    return -1;
+  }
+  int prev_dev = -1;
+  cudaError_t err = cudaGetDevice(&prev_dev);
+  if (err != cudaSuccess) return static_cast<int32_t>(err);
+  if (prev_dev != device_id) {
+    err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) return static_cast<int32_t>(err);
+  }
+  cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+  dim3 grd(static_cast<unsigned int>(B), 14u, 1u);
+  vmax_reduce_episode_metrics_kernel<<<grd, 32, 0, stream>>>(
+      ep_metrics, steps_dev, reduced_dev, B, S);
+  err = cudaGetLastError();
+  if (err == cudaSuccess) {
+    err = cudaMemcpyAsync(steps_host, steps_dev, static_cast<size_t>(B) * sizeof(int32_t),
+                          cudaMemcpyDeviceToHost, stream);
+  }
+  if (err == cudaSuccess) {
+    err = cudaMemcpyAsync(reduced_host, reduced_dev, static_cast<size_t>(18) * B * sizeof(float),
+                          cudaMemcpyDeviceToHost, stream);
+  }
+  if (err == cudaSuccess) {
+    err = cudaStreamSynchronize(stream);
+  }
+  if (prev_dev != device_id) (void)cudaSetDevice(prev_dev);
+  return static_cast<int32_t>(err);
+}
+
+int32_t VmaxDirectExtStepHostImpl(
+    const void* raw_args,
+    const float* act_host,
+    float* act_dev_buf,
+    int32_t act_dim,
+    const uint8_t* dev_out_slab,
+    uint8_t* host_out_slab,
+    int64_t total_out_bytes) {
+  const auto* a = static_cast<const VmaxExtStepDirectArgs*>(raw_args);
+  if (a == nullptr || act_host == nullptr || act_dev_buf == nullptr ||
+      dev_out_slab == nullptr || host_out_slab == nullptr || act_dim <= 0) {
+    return -1;
+  }
+  if (a->B == 0) return 0;
+  int prev_dev = -1;
+  cudaError_t err = cudaGetDevice(&prev_dev);
+  if (err != cudaSuccess) return static_cast<int32_t>(err);
+  if (prev_dev != a->device_id) {
+    err = cudaSetDevice(a->device_id);
+    if (err != cudaSuccess) return static_cast<int32_t>(err);
+  }
+  cudaStream_t stream = reinterpret_cast<cudaStream_t>(a->stream_ptr);
+  err = cudaMemcpyAsync(
+      act_dev_buf, act_host,
+      static_cast<size_t>(a->B) * static_cast<size_t>(act_dim) * sizeof(float),
+      cudaMemcpyHostToDevice, stream);
+  if (err == cudaSuccess) {
+    int32_t rc = VmaxExtStepDirectImpl(raw_args);
+    if (rc != 0) {
+      if (prev_dev != a->device_id) (void)cudaSetDevice(prev_dev);
+      return rc;
+    }
+    err = cudaMemcpyAsync(
+        host_out_slab, dev_out_slab, static_cast<size_t>(total_out_bytes),
+        cudaMemcpyDeviceToHost, stream);
+  }
+  if (err == cudaSuccess) {
+    err = cudaStreamSynchronize(stream);
+  }
   if (prev_dev != a->device_id) (void)cudaSetDevice(prev_dev);
   return static_cast<int32_t>(err);
 }

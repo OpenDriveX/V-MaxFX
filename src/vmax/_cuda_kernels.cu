@@ -2301,3 +2301,39 @@ extern "C" __attribute__((visibility("default"))) int32_t VmaxExtStepDirect(
     const void* raw_args) {
   return VmaxExtStepDirectImpl(raw_args);
 }
+
+extern "C" __attribute__((visibility("default"))) int32_t VmaxDirectAllocDevice(
+    int32_t device_id, int64_t nbytes, void** out_ptr) {
+  return VmaxDirectAllocDeviceImpl(device_id, nbytes, out_ptr);
+}
+
+extern "C" __attribute__((visibility("default"))) int32_t VmaxDirectFreeDevice(
+    int32_t device_id, void* ptr) {
+  return VmaxDirectFreeDeviceImpl(device_id, ptr);
+}
+
+extern "C" __attribute__((visibility("default"))) int32_t VmaxDirectCreateStream(
+    int32_t device_id, void** out_stream) {
+  return VmaxDirectCreateStreamImpl(device_id, out_stream);
+}
+
+extern "C" __attribute__((visibility("default"))) int32_t VmaxDirectDestroyStream(
+    int32_t device_id, void* stream_ptr) {
+  return VmaxDirectDestroyStreamImpl(device_id, stream_ptr);
+}
+
+extern "C" __attribute__((visibility("default"))) int32_t VmaxDirectReduceEpisodeMetrics(
+    int32_t device_id, void* stream_ptr,
+    const float* ep_metrics, const int32_t* steps_dev, float* reduced_dev,
+    int32_t* steps_host, float* reduced_host, int32_t B, int32_t S) {
+  return VmaxDirectReduceEpisodeMetricsImpl(
+      device_id, stream_ptr, ep_metrics, steps_dev, reduced_dev,
+      steps_host, reduced_host, B, S);
+}
+
+extern "C" __attribute__((visibility("default"))) int32_t VmaxDirectExtStepHost(
+    const void* raw_args, const float* act_host, float* act_dev_buf, int32_t act_dim,
+    const uint8_t* dev_out_slab, uint8_t* host_out_slab, int64_t total_out_bytes) {
+  return VmaxDirectExtStepHostImpl(
+      raw_args, act_host, act_dev_buf, act_dim, dev_out_slab, host_out_slab, total_out_bytes);
+}

@@ -1463,3 +1463,219 @@ def test_direct_torch_dynamic_batch_nondefault_stream_parity(obs_mode):
 
     sess_t.close()
     sess_j.close()
+
+
+# ---------------------------------------------------------------------------
+# 9. PyTree StepBatch/StateWindow, jit_scan fusion, direct-host NumPy & reducer
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("obs_mode", ["vec", "state_window"])
+def test_step_batch_pytree_and_jit_scan_parity_and_fallback(obs_mode):
+    """Verifies StepBatch/StateWindow PyTree, jit_scan='auto'/True parity, and safe fallback."""
+    env = make_env_for_evaluation(
+        max_num_objects=8,
+        dynamics_model=dynamics.InvertibleBicycleModel(normalize_actions=True),
+        sdc_paths_from_data=True,
+        observation_type="vec" if obs_mode == "vec" else None,
+        observation_config=_OBS_CFG if obs_mode == "vec" else None,
+        termination_keys=("offroad", "overlap"),
+    )
+    s_off = _make_synthetic_scenario(seed=10, num_timesteps=22)
+    s_off = s_off.replace(roadgraph_points=s_off.roadgraph_points.replace(y=s_off.roadgraph_points.y + 20.0))
+    s_ok = _make_synthetic_scenario(seed=11, num_timesteps=22)
+    sc_b1 = _stack_scenarios([s_off, s_ok], with_extra_dim=True)
+    sc_b = _stack_scenarios([s_off, s_ok], with_extra_dim=False)
+
+    # 1. Verify StateWindow & StepBatch work cleanly as JAX PyTrees inside @jax.jit.
+    compile_count = 0
+
+    @jax.jit
+    def _jitted_policy(sb: StepBatch):
+        nonlocal compile_count
+        compile_count += 1
+        if obs_mode == "vec":
+            s = jnp.mean(jnp.nan_to_num(sb.obs, nan=0.0), axis=-1, keepdims=True)
+        else:
+            assert sb.state_window is not None
+            s = jnp.mean(jnp.nan_to_num(sb.state_window.hist_vals, nan=0.0), axis=(1, 2, 3))[:, None]
+        return jnp.tanh(jnp.concatenate([s, -0.5 * s], axis=-1)) * 0.1
+
+    sess_chk = BatchedEvalSession(env, obs_mode=obs_mode, window_steps=6, framework="jax")
+    sb0 = sess_chk.reset(sc_b)
+    a0 = _jitted_policy(sb0)
+    sb1 = sess_chk.step(a0)
+    _ = _jitted_policy(sb1)
+    assert compile_count == 1  # No recompile when step_index increments 0 -> 1!
+    sess_chk.close()
+
+    # 2. evaluate_policy jit_scan='auto' vs jit_scan=False parity on both (B, 1) and (B,) shapes.
+    for batch_sc in (sc_b1, sc_b):
+        m_ref = evaluate_policy(
+            _jitted_policy, env, [batch_sc], obs_mode=obs_mode, window_steps=6,
+            framework="jax", max_steps=7, jit_scan=False,
+        )
+        m_auto = evaluate_policy(
+            _jitted_policy, env, [batch_sc], obs_mode=obs_mode, window_steps=6,
+            framework="jax", max_steps=7, jit_scan="auto",
+        )
+        assert set(m_ref.keys()) == set(m_auto.keys())
+        for k in m_ref:
+            np.testing.assert_allclose(
+                np.asarray(m_auto[k], dtype=np.float64),
+                np.asarray(m_ref[k], dtype=np.float64),
+                rtol=0, atol=1e-6, equal_nan=True,
+            )
+
+    # 3. jit_scan=True with an impure/Python-branching policy falls back cleanly without error.
+    seen_steps: list[int] = []
+
+    def _impure_policy(sb: StepBatch):
+        seen_steps.append(int(sb.step_index))
+        return jnp.full((sb.batch_size, 2), 0.05 if int(sb.steps[0]) == 0 else -0.05, dtype=jnp.float32)
+
+    m_imp_scan = evaluate_policy(
+        _impure_policy, env, [sc_b], obs_mode=obs_mode, window_steps=6,
+        framework="jax", max_steps=5, jit_scan=True,
+    )
+    assert len(seen_steps) == 5
+    seen_steps.clear()
+    m_imp_ref = evaluate_policy(
+        _impure_policy, env, [sc_b], obs_mode=obs_mode, window_steps=6,
+        framework="jax", max_steps=5, jit_scan=False,
+    )
+    for k in m_imp_ref:
+        np.testing.assert_allclose(
+            np.asarray(m_imp_scan[k], dtype=np.float64),
+            np.asarray(m_imp_ref[k], dtype=np.float64),
+            rtol=0, atol=1e-6, equal_nan=True,
+        )
+
+    # 4. Invalid jit_scan raises ValueError.
+    with pytest.raises(ValueError, match="jit_scan"):
+        evaluate_policy(_jitted_policy, env, [sc_b], obs_mode=obs_mode, framework="jax", jit_scan="bad")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("obs_mode", ["vec", "state_window", "none"])
+@pytest.mark.parametrize("dyn_kind", ["bicycle", "state"])
+def test_direct_host_numpy_and_direct_metric_reducer_parity(obs_mode, dyn_kind):
+    """Tests direct pinned-host NumPy GPU path, VmaxDirectReduceEpisodeMetrics, and (B,1)/() reset."""
+    dyn = dynamics.InvertibleBicycleModel(normalize_actions=True) if dyn_kind == "bicycle" else dynamics.StateDynamics()
+    act_dim = 2 if dyn_kind == "bicycle" else 5
+    env = make_env_for_evaluation(
+        max_num_objects=8,
+        dynamics_model=dyn,
+        sdc_paths_from_data=True,
+        observation_type="vec" if obs_mode == "vec" else None,
+        observation_config=_OBS_CFG if obs_mode == "vec" else None,
+        termination_keys=("offroad", "overlap"),
+    )
+    s_off = _make_synthetic_scenario(seed=20, num_timesteps=24)
+    s_off = s_off.replace(roadgraph_points=s_off.roadgraph_points.replace(y=s_off.roadgraph_points.y + 20.0))
+    s_ok0 = _make_synthetic_scenario(seed=21, num_timesteps=24)
+    s_ok1 = _make_synthetic_scenario(seed=22, num_timesteps=24)
+
+    sess_np = BatchedEvalSession(env, obs_mode=obs_mode, window_steps=8, framework="numpy")
+    sess_jx = BatchedEvalSession(env, obs_mode=obs_mode, window_steps=8, framework="jax")
+    rng = np.random.default_rng(505 + act_dim)
+
+    # Multi-reset across (B=3, 1), () scalar, and (B=2,) shapes + lazy .static_scenario check
+    batch_specs = [
+        _stack_scenarios([s_off, s_ok0, s_ok1], with_extra_dim=True),
+        s_ok0,
+        _stack_scenarios([s_off, s_ok1], with_extra_dim=False),
+    ]
+    for sc_in in batch_specs:
+        sb_n0 = sess_np.reset(sc_in)
+        sess_jx.reset(sc_in)
+        if jax.default_backend() == "gpu" and _ck.is_available():
+            assert sess_np.using_direct_cuda is True
+        # Lazy .static_scenario materialization must work identically for (B,1), (), and (B,)
+        assert sess_np.static_scenario.shape == (sb_n0.batch_size,)
+        # Step-0 _try_finalize_reduced must return None cleanly (steps==0 falls back to finalize)
+        assert sess_np._try_finalize_reduced() is None
+
+        # Snapshot step-0 NumPy outputs to verify immutability across later steps
+        obs0_snap = sb_n0.obs.copy() if obs_mode == "vec" else None
+        hv0_snap = sb_n0.state_window.hist_vals.copy() if obs_mode == "state_window" else None
+        done0_snap = sb_n0.done.copy()
+        steps0_snap = sb_n0.steps.copy()
+
+        b_sz = sb_n0.batch_size
+        for k in range(5):
+            act_np = rng.uniform(-0.15, 0.15, size=(b_sz, act_dim)).astype(np.float32)
+            sb_n = sess_np.step(act_np)
+            sb_j = sess_jx.step(jnp.asarray(act_np))
+            assert isinstance(sb_n.done, np.ndarray)
+            assert isinstance(sb_n.steps, np.ndarray)
+            assert sess_np.all_done() == sess_jx.all_done()
+            np.testing.assert_array_equal(sb_n.done, np.asarray(sb_j.done))
+            np.testing.assert_array_equal(sb_n.steps, np.asarray(sb_j.steps))
+            np.testing.assert_array_equal(sb_n.timestep, np.asarray(sb_j.timestep))
+            if obs_mode == "vec":
+                np.testing.assert_array_equal(sb_n.obs, np.asarray(sb_j.obs))
+            elif obs_mode == "state_window":
+                np.testing.assert_array_equal(sb_n.state_window.hist_vals, np.asarray(sb_j.state_window.hist_vals))
+                np.testing.assert_array_equal(sb_n.state_window.hist_valid, np.asarray(sb_j.state_window.hist_valid))
+                np.testing.assert_array_equal(sb_n.state_window.win_start, np.asarray(sb_j.state_window.win_start))
+
+        # Step-0 snapshots must be completely intact
+        np.testing.assert_array_equal(sb_n0.done, done0_snap)
+        np.testing.assert_array_equal(sb_n0.steps, steps0_snap)
+        if obs0_snap is not None:
+            np.testing.assert_array_equal(sb_n0.obs, obs0_snap)
+        if hv0_snap is not None:
+            np.testing.assert_array_equal(sb_n0.state_window.hist_vals, hv0_snap)
+
+        ep_n, st_n = sess_np.finalize()
+        ep_j, st_j = sess_jx.finalize()
+        np.testing.assert_array_equal(np.asarray(st_n), np.asarray(st_j))
+        for mk in ep_j:
+            np.testing.assert_array_equal(np.asarray(ep_n[mk]), np.asarray(ep_j[mk]))
+
+    sess_np.close()
+    sess_jx.close()
+
+    # End-to-end evaluate_policy parity exercising VmaxDirectReduceEpisodeMetrics vs append_episode_metrics
+    sc_eval = _stack_scenarios([s_off, s_ok0, s_ok1], with_extra_dim=True)
+    m_np = evaluate_policy(
+        lambda sb: np.zeros((sb.batch_size, act_dim), dtype=np.float32),
+        env, [(sc_eval, 2)], obs_mode=obs_mode, window_steps=8, framework="numpy", max_steps=6,
+    )
+    m_jx = evaluate_policy(
+        lambda sb: jnp.zeros((sb.batch_size, act_dim), dtype=jnp.float32),
+        env, [(sc_eval, 2)], obs_mode=obs_mode, window_steps=8, framework="jax", max_steps=6, jit_scan=False,
+    )
+    assert set(m_np.keys()) == set(m_jx.keys())
+    for k in m_jx:
+        np.testing.assert_allclose(
+            np.asarray(m_np[k], dtype=np.float64),
+            np.asarray(m_jx[k], dtype=np.float64),
+            rtol=0, atol=1e-6, equal_nan=True,
+        )
+
+
+def test_lazy_rng_key_fallback_determinism():
+    """Verifies _LazyRngKey preserves exact seed determinism on jax_fallback (NoisyInitWrapper)."""
+    env_noisy = make_env_for_evaluation(
+        max_num_objects=8,
+        dynamics_model=dynamics.InvertibleBicycleModel(normalize_actions=True),
+        noisy_init=True,
+        sdc_paths_from_data=True,
+        observation_type=None,
+        termination_keys=("offroad", "overlap"),
+    )
+    sc0 = _stack_scenarios([_make_synthetic_scenario(seed=30, num_timesteps=25)], with_extra_dim=False)
+    sc1 = _stack_scenarios([_make_synthetic_scenario(seed=31, num_timesteps=25)], with_extra_dim=False)
+
+    def pol(sb: StepBatch) -> np.ndarray:
+        return np.zeros((sb.batch_size, 2), dtype=np.float32)
+
+    r1 = evaluate_policy(pol, env_noisy, [sc0, sc1], obs_mode="none", framework="numpy", seed=42, max_steps=4)
+    r2 = evaluate_policy(pol, env_noisy, [sc0, sc1], obs_mode="none", framework="numpy", seed=42, max_steps=4)
+    for k in r1:
+        np.testing.assert_allclose(
+            np.asarray(r1[k], dtype=np.float64),
+            np.asarray(r2[k], dtype=np.float64),
+            rtol=0, atol=0, equal_nan=True,
+        )

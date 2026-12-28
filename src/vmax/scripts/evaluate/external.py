@@ -7,9 +7,10 @@
 
 Provides ``BatchedEvalSession`` and ``evaluate_policy`` so custom PyTorch, JAX,
 NumPy, or ONNX policies get the same fused exact 2D-grid CUDA evaluation speed
-as built-in V-Max policies, with zero-copy GPU DLPack interop (``torch.from_dlpack``
-/ ``jax.dlpack.from_dlpack``), hardware-adaptive defaults, and transparent pure-JAX
-CPU / ``math_exact`` fallback.
+as built-in V-Max policies, with zero-copy GPU DLPack / direct-stream interop,
+recycled pinned-host DMA for NumPy/ONNX GPU policies, whole-episode
+``jax.lax.scan`` fusion for pure JAX policies, hardware-adaptive defaults, and
+transparent pure-JAX CPU / ``math_exact`` fallback.
 """
 
 from __future__ import annotations
@@ -18,6 +19,9 @@ import contextlib
 import copy
 import ctypes
 import dataclasses
+import functools
+import sys
+import weakref
 from collections.abc import Callable, Iterable, Sequence
 from functools import partial
 from typing import Any, Literal
@@ -29,6 +33,7 @@ import numpy as np
 from tqdm import tqdm
 from waymax import datatypes as wm_datatypes
 from waymax import env as wm_env
+from waymax.dataloader import _pinned_host as _wm_pinned_host
 
 from vmax import _cpu_kernels as _cpuk
 from vmax import _cuda_kernels as _ck
@@ -36,7 +41,7 @@ from vmax import hardware as _hardware
 from vmax import mode as _mode
 from vmax.agents.pipeline import inference as _inference
 from vmax.scripts.evaluate import _cuda_episode as _ce
-from vmax.scripts.evaluate.reporting import append_episode_metrics
+from vmax.scripts.evaluate.reporting import _finalize_gpu_reduced_metrics, append_episode_metrics
 from vmax.simulator import wrappers
 from vmax.simulator.wrappers.base import Wrapper as _BaseWrapper
 from vmax.simulator.wrappers.observation import ObservationWrapper as _ObsWrapper
@@ -48,7 +53,30 @@ Framework = Literal["jax", "torch", "numpy"]
 
 _STATE_WINDOW_CHANNELS = ("x", "y", "yaw", "vel_x", "vel_y", "length", "width")
 
+# Row mapping from VmaxDirectReduceEpisodeMetrics [18, B] to _get_gpu_episode_reducer order.
+_ALL14_REDUCED_SLICES: dict[str, tuple[int, ...]] = {
+    "log_divergence": (0,),
+    "overlap": (1,),
+    "offroad": (2,),
+    "sdc_wrongway": (3,),
+    "sdc_progression": (4,),
+    "sdc_off_route": (5,),
+    "run_red_light": (6,),
+    "ttc": (7, 8, 9),
+    "at_fault_collision": (10,),
+    "comfort": (11,),
+    "speed_limit": (12, 13),
+    "on_multiple_lanes": (14, 15),
+    "driving_direction_compliance": (16,),
+    "progress_ratio_nuplan": (17,),
+}
 
+
+@functools.partial(
+    jax.tree_util.register_dataclass,
+    data_fields=("hist_vals", "hist_valid", "win_start", "timestep"),
+    meta_fields=(),
+)
 @dataclasses.dataclass(frozen=True)
 class StateWindow:
     """Compact sliding trajectory window for external models.
@@ -67,6 +95,11 @@ class StateWindow:
     timestep: Any
 
 
+@functools.partial(
+    jax.tree_util.register_dataclass,
+    data_fields=("obs", "state_window", "done", "steps", "timestep", "step_index"),
+    meta_fields=("batch_size",),
+)
 @dataclasses.dataclass(frozen=True)
 class StepBatch:
     """Batch returned by ``BatchedEvalSession.reset()`` and ``.step()``."""
@@ -250,8 +283,16 @@ def _resolve_ext_spec(
     )
 
 
-def _resolve_ext_cuda_spec(brax_env: wrappers.BraxWrapper, sc: wm_datatypes.SimulatorState) -> _ExtSpec | None:
-    return _resolve_ext_spec(brax_env, sc, is_cpu=False)
+def _resolve_ext_cuda_spec(
+    brax_env: wrappers.BraxWrapper,
+    sc: wm_datatypes.SimulatorState,
+    *,
+    squeeze_axis1: bool = False,
+    expand_axis0: bool = False,
+) -> _ExtSpec | None:
+    return _resolve_ext_spec(
+        brax_env, sc, is_cpu=False, squeeze_axis1=squeeze_axis1, expand_axis0=expand_axis0,
+    )
 
 
 def _resolve_ext_cpu_spec(
@@ -283,7 +324,9 @@ def _export_cpu_leaf(arr_np: np.ndarray, framework: Framework, torch_device: Any
     if framework == "jax":
         return _cpuk.wrap_cpu_jax(arr_np)
     if framework == "torch":
-        import torch
+        torch = sys.modules.get("torch")
+        if torch is None:
+            import torch
 
         t = torch.from_numpy(arr_np)
         if torch_device is not None:
@@ -339,11 +382,20 @@ def _obs_attrs_to_cpu_tuple(obs_attrs: dict[str, Any] | None) -> tuple[Any, ...]
     return tuple(float(obs_attrs[k]) if k == "max_meters" else int(obs_attrs[k]) for k in _OBS_CPU_TUPLE_KEYS)
 
 
+def _acquire_pinned_or_empty(nbytes: int) -> np.ndarray:
+    buf = _wm_pinned_host.acquire_pinned_buffer(nbytes)
+    if buf is not None:
+        return buf
+    return np.empty((nbytes,), dtype=np.uint8)
+
+
 def _export_leaf(arr: Any, framework: Framework, torch_device: Any = None) -> Any:
     if framework == "numpy":
         return np.asarray(jax.device_get(arr))
     if framework == "torch":
-        import torch
+        torch = sys.modules.get("torch")
+        if torch is None:
+            import torch
 
         if isinstance(arr, jax.Array):
             arr.block_until_ready()
@@ -387,7 +439,9 @@ def _resolve_direct_torch_device(target_hw_id: int | None, torch_device: Any) ->
     if target_hw_id is None:
         return None
     try:
-        import torch
+        torch = sys.modules.get("torch")
+        if torch is None:
+            import torch
     except ImportError:
         return None
     if not torch.cuda.is_available():
@@ -404,25 +458,37 @@ def _prepare_direct_torch_actions(
     batch_size: int,
     action_dim: int | None,
     torch_dev: Any,
+    torch_mod: Any = None,
 ) -> Any:
-    import torch
-
-    if type(actions).__module__.startswith("torch"):
+    if torch_mod is None:
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is None:
+            import torch as torch_mod
+    if isinstance(actions, torch_mod.Tensor):
         t = actions.detach()
+        if (
+            t.ndim == 2
+            and t.shape[0] == batch_size
+            and (action_dim is None or t.shape[1] == action_dim)
+            and t.device == torch_dev
+            and t.dtype == torch_mod.float32
+            and t.is_contiguous()
+        ):
+            return t
     elif isinstance(actions, jax.Array):
         actions.block_until_ready()
-        t = torch.from_dlpack(actions)
+        t = torch_mod.from_dlpack(actions)
     elif hasattr(actions, "__dlpack__"):
-        t = torch.from_dlpack(actions)
+        t = torch_mod.from_dlpack(actions)
     else:
-        t = torch.as_tensor(actions, dtype=torch.float32, device=torch_dev)
+        t = torch_mod.as_tensor(actions, dtype=torch_mod.float32, device=torch_dev)
     if t.ndim == 3 and t.shape[1] == 1:
         t = t[:, 0, :]
     if t.ndim != 2 or t.shape[0] != batch_size or (action_dim is not None and t.shape[1] != action_dim):
         exp = (batch_size, action_dim if action_dim is not None else "A")
         raise ValueError(f"Expected actions of shape {exp}, got {tuple(t.shape)}.")
-    if t.device != torch_dev or t.dtype != torch.float32:
-        t = t.to(device=torch_dev, dtype=torch.float32)
+    if t.device != torch_dev or t.dtype != torch_mod.float32:
+        t = t.to(device=torch_dev, dtype=torch_mod.float32)
     if not t.is_contiguous():
         t = t.contiguous()
     return t
@@ -447,6 +513,7 @@ def _populate_direct_args(
     obs_attrs: dict[str, Any] | None,
     static_args: tuple[Any, ...],
     state_bufs: tuple[jax.Array, ...],
+    dims: tuple[int, int, int, int, int, int, int],
     dev_id: int,
 ) -> _ck.VmaxExtStepDirectArgs | None:
     *flat_static, grid_pack = static_args
@@ -463,17 +530,16 @@ def _populate_direct_args(
     for name, ptr in zip(_DIRECT_STATIC_FIELDS, static_ptrs):
         setattr(args, name, ptr)
 
-    lx, rg_x, sp_x, tl_st = flat_static[0], flat_static[11], flat_static[18], flat_static[26]
-    l_pts = int(sp_x.shape[2])
+    b_dim, n_obj, t_len, p_rg, m_paths, l_pts, n_tl = dims
     args.device_id = int(dev_id)
-    args.B = int(lx.shape[0])
-    args.N = int(lx.shape[1])
-    args.T = int(lx.shape[2])
-    args.P = int(rg_x.shape[1])
-    args.M_paths = int(sp_x.shape[1])
-    args.L_pts = l_pts
-    args.C_ch = (l_pts + 31) // 32
-    args.N_tl = int(tl_st.shape[1])
+    args.B = int(b_dim)
+    args.N = int(n_obj)
+    args.T = int(t_len)
+    args.P = int(p_rg)
+    args.M_paths = int(m_paths)
+    args.L_pts = int(l_pts)
+    args.C_ch = (int(l_pts) + 31) // 32
+    args.N_tl = int(n_tl)
     args.init_steps = int(spec.init_steps)
     args.num_steps = int(spec.num_steps)
     args.dynamics_mode = int(spec.dynamics_mode)
@@ -493,7 +559,9 @@ def _populate_direct_args(
 
 
 def _torch_tensor_to_jax_f32(tensor: Any) -> jax.Array:
-    import torch
+    torch = sys.modules.get("torch")
+    if torch is None:
+        import torch
 
     t = tensor.detach()
     if t.dtype != torch.float32:
@@ -590,15 +658,322 @@ def _extract_state_window_jax(
     )
 
 
+# ---------------- Module-Level Cached CUDA Init / Step JITs ----------------
+
+
+def _zero_copy_norm_leaf(a: jax.Array, squeeze_axis1: bool, expand_axis0: bool) -> jax.Array:
+    """Zero-copy XLA bitcast normalizing (B, 1, ...) or (...) to (B, ...)."""
+    if squeeze_axis1:
+        return a.reshape((a.shape[0], *a.shape[2:]))
+    if expand_axis0:
+        return a.reshape((1, *a.shape))
+    return a
+
+
+def _attrs_key_from_dict(obs_attrs: dict[str, Any] | None) -> tuple[tuple[str, Any], ...]:
+    if not obs_attrs:
+        return ()
+    return tuple(sorted((k, float(v) if k == "max_meters" else int(v)) for k, v in obs_attrs.items()))
+
+
+def _attrs_dict_from_key(attrs_key: tuple[tuple[str, Any], ...]) -> dict[str, Any] | None:
+    if not attrs_key:
+        return None
+    out: dict[str, Any] = {}
+    for k, v in attrs_key:
+        if k == "max_meters":
+            out[k] = np.float32(v)
+        elif k == "obj_feat_packed":
+            out[k] = np.int64(v)
+        else:
+            out[k] = np.int32(v)
+    return out
+
+
+@functools.lru_cache(maxsize=64)
+def _get_cuda_init_jit_cached(
+    init_steps: int,
+    num_steps: int,
+    obs_mode_int: int,
+    eff_win: int,
+    attrs_key: tuple[tuple[str, Any], ...],
+    pack_meta: bool,
+    squeeze_axis1: bool,
+    expand_axis0: bool,
+):
+    obs_attrs = _attrs_dict_from_key(attrs_key)
+    build_other = obs_mode_int == 1
+    t0 = int(init_steps) - 1
+
+    @jax.jit
+    def _init(
+        lx, ly, lz, lvx, lvy, lyaw, ll, lw, lv,
+        is_sdc, obj_types,
+        rg_x, rg_y, rg_z, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
+        sp_x, sp_y, sp_arc, sp_ids, sp_valid, sp_onr,
+        tl_x, tl_y, tl_state, tl_ids, tl_valid,
+    ):
+        if squeeze_axis1 or expand_axis0:
+            lx = _zero_copy_norm_leaf(lx, squeeze_axis1, expand_axis0)
+            ly = _zero_copy_norm_leaf(ly, squeeze_axis1, expand_axis0)
+            lz = _zero_copy_norm_leaf(lz, squeeze_axis1, expand_axis0)
+            lvx = _zero_copy_norm_leaf(lvx, squeeze_axis1, expand_axis0)
+            lvy = _zero_copy_norm_leaf(lvy, squeeze_axis1, expand_axis0)
+            lyaw = _zero_copy_norm_leaf(lyaw, squeeze_axis1, expand_axis0)
+            ll = _zero_copy_norm_leaf(ll, squeeze_axis1, expand_axis0)
+            lw = _zero_copy_norm_leaf(lw, squeeze_axis1, expand_axis0)
+            lv = _zero_copy_norm_leaf(lv, squeeze_axis1, expand_axis0)
+            is_sdc = _zero_copy_norm_leaf(is_sdc, squeeze_axis1, expand_axis0)
+            obj_types = _zero_copy_norm_leaf(obj_types, squeeze_axis1, expand_axis0)
+            rg_x = _zero_copy_norm_leaf(rg_x, squeeze_axis1, expand_axis0)
+            rg_y = _zero_copy_norm_leaf(rg_y, squeeze_axis1, expand_axis0)
+            rg_z = _zero_copy_norm_leaf(rg_z, squeeze_axis1, expand_axis0)
+            rg_dx = _zero_copy_norm_leaf(rg_dx, squeeze_axis1, expand_axis0)
+            rg_dy = _zero_copy_norm_leaf(rg_dy, squeeze_axis1, expand_axis0)
+            rg_ids = _zero_copy_norm_leaf(rg_ids, squeeze_axis1, expand_axis0)
+            rg_types = _zero_copy_norm_leaf(rg_types, squeeze_axis1, expand_axis0)
+            rg_valid = _zero_copy_norm_leaf(rg_valid, squeeze_axis1, expand_axis0)
+            sp_x = _zero_copy_norm_leaf(sp_x, squeeze_axis1, expand_axis0)
+            sp_y = _zero_copy_norm_leaf(sp_y, squeeze_axis1, expand_axis0)
+            sp_arc = _zero_copy_norm_leaf(sp_arc, squeeze_axis1, expand_axis0)
+            sp_ids = _zero_copy_norm_leaf(sp_ids, squeeze_axis1, expand_axis0)
+            sp_valid = _zero_copy_norm_leaf(sp_valid, squeeze_axis1, expand_axis0)
+            tl_x = _zero_copy_norm_leaf(tl_x, squeeze_axis1, expand_axis0)
+            tl_y = _zero_copy_norm_leaf(tl_y, squeeze_axis1, expand_axis0)
+            tl_state = _zero_copy_norm_leaf(tl_state, squeeze_axis1, expand_axis0)
+            tl_ids = _zero_copy_norm_leaf(tl_ids, squeeze_axis1, expand_axis0)
+            tl_valid = _zero_copy_norm_leaf(tl_valid, squeeze_axis1, expand_axis0)
+        b_dim = lx.shape[0]
+        sp_onr_2d = sp_onr.reshape((b_dim, sp_x.shape[1]))
+        grid_pack = _ck.rg_grid_build_cuda(
+            lx, ly, lvx, lvy, is_sdc,
+            rg_x, rg_y, rg_z, rg_dx, rg_dy, rg_types, rg_valid,
+            sp_x, sp_y, sp_arc, sp_valid, sp_onr_2d,
+            init_steps=init_steps,
+            build_other=build_other,
+        )
+        (
+            g_xyzi, _, cell_offs, _, occ_bits, grid_origin, sdc_info,
+            _, exp_cum, _, _, sp_last_valid, sp_chunk_bbox,
+        ) = grid_pack
+        sdc_buf, obs_buf, win_vals, win_valid, win_start, prog_max, prev_rl = _ck.ext_init_cuda(
+            lx, ly, lvx, lvy, lyaw, ll, lw, lv, obj_types,
+            rg_x, rg_y, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
+            sp_x, sp_y, sp_ids, sp_valid, sp_onr_2d,
+            tl_x, tl_y, tl_state, tl_ids, tl_valid,
+            g_xyzi, cell_offs, occ_bits, grid_origin, sdc_info, exp_cum, sp_last_valid, sp_chunk_bbox,
+            init_steps=init_steps,
+            obs_mode=obs_mode_int,
+            win_steps=eff_win,
+            obs_attrs=obs_attrs,
+        )
+        done_buf = jnp.zeros((b_dim,), dtype=jnp.bool_)
+        steps_buf = jnp.zeros((b_dim,), dtype=jnp.int32)
+        ep_metrics = jnp.full((14, b_dim, num_steps), -2.0, dtype=jnp.float32)
+        ts_buf = jnp.full((b_dim,), t0, dtype=jnp.int32)
+        meta_view = (
+            jnp.stack((win_start, steps_buf, ts_buf, done_buf.astype(jnp.int32)), axis=0)
+            if pack_meta
+            else ts_buf
+        )
+        return (
+            grid_pack,
+            (
+                sdc_buf, obs_buf, win_vals, win_valid, win_start,
+                done_buf, steps_buf, prog_max, prev_rl, ep_metrics,
+            ),
+            meta_view,
+        )
+
+    return _init
+
+
+@functools.lru_cache(maxsize=64)
+def _get_cuda_step_jit_cached(
+    spec: _ExtCudaSpec,
+    obs_mode_int: int,
+    eff_win: int,
+    attrs_key: tuple[tuple[str, Any], ...],
+    alias_outputs: bool,
+    pack_meta: bool,
+    squeeze_axis1: bool,
+    expand_axis0: bool,
+):
+    obs_attrs = _attrs_dict_from_key(attrs_key)
+    t0 = jnp.int32(int(spec.init_steps) - 1)
+    donate_idx = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9) if alias_outputs else (0, 7, 8, 9)
+
+    @partial(jax.jit, donate_argnums=donate_idx)
+    def _step(
+        sdc_buf, obs_buf, win_vals, win_valid, win_start,
+        done_buf, steps_buf, prog_max, prev_rl, ep_metrics,
+        actions, step_s, static_args,
+    ):
+        (
+            lx, ly, lz, lvx, lvy, lyaw, ll, lw, lv,
+            is_sdc, obj_types,
+            rg_x, rg_y, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
+            sp_x, sp_y, sp_arc, sp_ids, sp_valid, sp_onr,
+            tl_x, tl_y, tl_state, tl_ids, tl_valid,
+            grid_pack,
+        ) = static_args
+        if squeeze_axis1 or expand_axis0:
+            lx = _zero_copy_norm_leaf(lx, squeeze_axis1, expand_axis0)
+            ly = _zero_copy_norm_leaf(ly, squeeze_axis1, expand_axis0)
+            lz = _zero_copy_norm_leaf(lz, squeeze_axis1, expand_axis0)
+            lvx = _zero_copy_norm_leaf(lvx, squeeze_axis1, expand_axis0)
+            lvy = _zero_copy_norm_leaf(lvy, squeeze_axis1, expand_axis0)
+            lyaw = _zero_copy_norm_leaf(lyaw, squeeze_axis1, expand_axis0)
+            ll = _zero_copy_norm_leaf(ll, squeeze_axis1, expand_axis0)
+            lw = _zero_copy_norm_leaf(lw, squeeze_axis1, expand_axis0)
+            lv = _zero_copy_norm_leaf(lv, squeeze_axis1, expand_axis0)
+            is_sdc = _zero_copy_norm_leaf(is_sdc, squeeze_axis1, expand_axis0)
+            obj_types = _zero_copy_norm_leaf(obj_types, squeeze_axis1, expand_axis0)
+            rg_x = _zero_copy_norm_leaf(rg_x, squeeze_axis1, expand_axis0)
+            rg_y = _zero_copy_norm_leaf(rg_y, squeeze_axis1, expand_axis0)
+            rg_dx = _zero_copy_norm_leaf(rg_dx, squeeze_axis1, expand_axis0)
+            rg_dy = _zero_copy_norm_leaf(rg_dy, squeeze_axis1, expand_axis0)
+            rg_ids = _zero_copy_norm_leaf(rg_ids, squeeze_axis1, expand_axis0)
+            rg_types = _zero_copy_norm_leaf(rg_types, squeeze_axis1, expand_axis0)
+            rg_valid = _zero_copy_norm_leaf(rg_valid, squeeze_axis1, expand_axis0)
+            sp_x = _zero_copy_norm_leaf(sp_x, squeeze_axis1, expand_axis0)
+            sp_y = _zero_copy_norm_leaf(sp_y, squeeze_axis1, expand_axis0)
+            sp_arc = _zero_copy_norm_leaf(sp_arc, squeeze_axis1, expand_axis0)
+            sp_ids = _zero_copy_norm_leaf(sp_ids, squeeze_axis1, expand_axis0)
+            sp_valid = _zero_copy_norm_leaf(sp_valid, squeeze_axis1, expand_axis0)
+            tl_x = _zero_copy_norm_leaf(tl_x, squeeze_axis1, expand_axis0)
+            tl_y = _zero_copy_norm_leaf(tl_y, squeeze_axis1, expand_axis0)
+            tl_state = _zero_copy_norm_leaf(tl_state, squeeze_axis1, expand_axis0)
+            tl_ids = _zero_copy_norm_leaf(tl_ids, squeeze_axis1, expand_axis0)
+            tl_valid = _zero_copy_norm_leaf(tl_valid, squeeze_axis1, expand_axis0)
+        sp_onr_2d = sp_onr.reshape((lx.shape[0], sp_x.shape[1]))
+        out_bufs = _ck.ext_step_cuda(
+            sdc_buf, obs_buf, win_vals, win_valid, win_start,
+            done_buf, steps_buf, prog_max, prev_rl, ep_metrics,
+            actions, step_s,
+            lx, ly, lz, lvx, lvy, lyaw, ll, lw, lv,
+            is_sdc, obj_types,
+            rg_x, rg_y, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
+            sp_x, sp_y, sp_arc, sp_ids, sp_valid, sp_onr_2d,
+            tl_x, tl_y, tl_state, tl_ids, tl_valid,
+            grid_pack,
+            init_steps=spec.init_steps,
+            num_steps=spec.num_steps,
+            dynamics_mode=spec.dynamics_mode,
+            obs_mode=obs_mode_int,
+            win_steps=eff_win,
+            dt=spec.dt,
+            max_accel=spec.max_accel,
+            max_steering=spec.max_steering,
+            normalize_actions=spec.normalize_actions,
+            allow_injection=spec.allow_injection,
+            term_mask=spec.term_mask,
+            obs_attrs=obs_attrs,
+            alias_outputs=alias_outputs,
+        )
+        n_ws, n_done, n_steps = out_bufs[4], out_bufs[5], out_bufs[6]
+        ts_buf = t0 + n_steps
+        meta_view = (
+            jnp.stack((n_ws, n_steps, ts_buf, n_done.astype(jnp.int32)), axis=0)
+            if pack_meta
+            else ts_buf
+        )
+        return out_bufs, meta_view
+
+    return _step
+
+
+def _is_jax_jitted(fn: Any) -> bool:
+    """Return True if ``fn`` is already wrapped by ``@jax.jit`` (pure, no per-call side effects)."""
+    if isinstance(fn, functools.partial):
+        fn = fn.func
+    if isinstance(fn, jax.stages.Wrapped):
+        return True
+    return type(fn).__name__ in ("PjitFunction", "JitWrapped") and hasattr(fn, "lower")
+
+
+class _LazyRngKey:
+    """Defers ``jax.random.PRNGKey`` / ``split`` unless the ``jax_fallback`` path runs."""
+
+    __slots__ = ("_key", "_seed")
+
+    def __init__(self, seed: int) -> None:
+        self._seed = int(seed)
+        self._key: Any = None
+
+    def next_key(self) -> jax.Array:
+        if self._key is None:
+            self._key = jax.random.PRNGKey(self._seed)
+        self._key, sub = jax.random.split(self._key)
+        return sub
+
+
+def _extract_static30(sc: wm_datatypes.SimulatorState) -> tuple[jax.Array, ...]:
+    lt, rg, sp, tl = sc.log_trajectory, sc.roadgraph_points, sc.sdc_paths, sc.log_traffic_light
+    return (
+        lt.x, lt.y, lt.z, lt.vel_x, lt.vel_y, lt.yaw, lt.length, lt.width, lt.valid,
+        sc.object_metadata.is_sdc, sc.object_metadata.object_types,
+        rg.x, rg.y, rg.z, rg.dir_x, rg.dir_y, rg.ids, rg.types, rg.valid,
+        sp.x, sp.y, sp.arc_length, sp.ids, sp.valid, sp.on_route,
+        tl.x, tl.y, tl.state, tl.lane_ids, tl.valid,
+    )
+
+
+def _extract_dims(
+    sc: wm_datatypes.SimulatorState, *, squeeze_axis1: bool, expand_axis0: bool,
+) -> tuple[int, int, int, int, int, int, int]:
+    lt, rg, sp, tl = sc.log_trajectory, sc.roadgraph_points, sc.sdc_paths, sc.log_traffic_light
+    ax1 = 2 if squeeze_axis1 else (0 if expand_axis0 else 1)
+    ax2 = 3 if squeeze_axis1 else (1 if expand_axis0 else 2)
+    b_dim = 1 if expand_axis0 else int(lt.x.shape[0])
+    return (
+        b_dim,
+        int(lt.x.shape[ax1]),
+        int(lt.x.shape[ax2]),
+        int(rg.x.shape[ax1]),
+        int(sp.x.shape[ax1]),
+        int(sp.x.shape[ax2]),
+        int(tl.state.shape[ax1]),
+    )
+
+
+def _prepare_aligned_host_layout(
+    b_dim: int, obs_mode_int: int, obs_dim: int, win_n: int, win_h: int,
+) -> tuple[dict[str, int], int]:
+    """Computes 64B-aligned byte offsets for one contiguous direct-host step slab."""
+    cur = 0
+
+    def _add(nbytes: int) -> int:
+        nonlocal cur
+        cur = (cur + 63) & ~63
+        off = cur
+        cur += nbytes
+        return off
+
+    offs: dict[str, int] = {
+        "done": _add(b_dim),
+        "steps": _add(b_dim * 4),
+        "ts": _add(b_dim * 4),
+    }
+    if obs_mode_int == 1:
+        offs["obs"] = _add(b_dim * obs_dim * 4)
+    elif obs_mode_int == 2:
+        offs["ws"] = _add(b_dim * 4)
+        offs["wv"] = _add(b_dim * 7 * win_n * win_h * 4)
+        offs["wm"] = _add(b_dim * win_n * win_h)
+    return offs, max(64, (cur + 63) & ~63)
+
+
 class BatchedEvalSession:
     """High-throughput batched evaluation session for external custom models.
 
     Uses single-launch fused CUDA kernels with an exact 2D roadgraph spatial grid
     and compact donated SDC buffers on CUDA GPU (supporting both
     ``InvertibleBicycleModel`` and ``StateDynamics``, plus ``"vec"``,
-    ``"state_window"``, and ``"none"`` observation modes), and transparently falls
-    back to a donated-buffer pure-JAX ``BraxWrapper`` runner on CPU, ``math_exact``,
-    or custom environments.
+    ``"state_window"``, and ``"none"`` observation modes), direct CUDA stream
+    launches for PyTorch and NumPy/ONNX policies, and transparently falls back
+    to native C++ CPU or a donated-buffer pure-JAX ``BraxWrapper`` runner on
+    CPU, ``math_exact``, or custom environments.
     """
 
     def __init__(
@@ -637,24 +1012,23 @@ class BatchedEvalSession:
         self._target_device: Any = None
         self._target_hw_id: int | None = None
 
-        # CUDA fast-path buffers & JIT caches
+        # CUDA fast-path buffers (JITs cached at module level!)
         self._cuda_spec: _ExtCudaSpec | None = None
         self._cuda_obs_attrs: dict[str, Any] | None = None
         self._cuda_static_args: tuple[Any, ...] | None = None
         self._cuda_state_bufs: tuple[jax.Array, ...] | None = None
         self._cuda_meta_view: jax.Array | None = None
-        self._active_cuda_step_fn: Any = None
-        self._cuda_init_cache: dict[tuple[Any, ...], Any] = {}
         self._cuda_step_cache: dict[tuple[Any, ...], Any] = {}
-        self._step_scalars_cache: dict[int, tuple[jax.Array, ...]] = {}
+        self._active_cuda_step_fn: Any = None
+        self._step_scalars_cache: dict[tuple[int, Any], tuple[jax.Array, ...]] = {}
         self._step_scalars: tuple[jax.Array, ...] = ()
-        self._squeeze_jit = jax.jit(lambda x: jax.tree.map(lambda a: a[:, 0], x))
 
         # Direct CUDA stream launcher state (PyTorch on same CUDA GPU -> zero per-step JAX/DLPack!)
         self._direct_active = False
         self._direct_dirty = False
         self._direct_last_stream = 0
         self._direct_lib: Any = None
+        self._direct_torch_mod: Any = None
         self._direct_torch_dev: Any = None
         self._direct_args: _ck.VmaxExtStepDirectArgs | None = None
         self._direct_obs_mode_int = 0
@@ -671,6 +1045,30 @@ class BatchedEvalSession:
         self._direct_prev_done: Any = None
         self._direct_prev_steps: Any = None
         self._direct_last_act: Any = None
+
+        # Direct CUDA + recycled pinned-host engine (framework="numpy" on GPU, zero PyTorch!)
+        self._direct_host_active = False
+        self._host_stream: int = 0
+        self._host_stream_dev: int = -1
+        self._host_dev_slabs: list[int] = [0, 0]
+        self._host_dev_slab_cap: int = 0
+        self._host_dev_slab_dev: int = -1
+        self._host_act_dev: int = 0
+        self._host_act_dev_cap: int = 0
+        self._host_act_dev_dev: int = -1
+        self._host_act_pinned: np.ndarray | None = None
+        self._host_dummy_dev: int = 0
+        self._host_dummy_dev_cap: int = 0
+        self._host_dummy_dev_dev: int = -1
+        self._host_red_dev: int = 0
+        self._host_red_dev_cap: int = 0
+        self._host_red_dev_dev: int = -1
+        self._host_ping: int = 0
+        self._host_offs: dict[str, int] = {}
+        self._host_total_bytes: int = 0
+        self._host_in_ptrs: tuple[int, ...] = ()
+        self._host_last_done_np: np.ndarray | None = None
+        self._host_last_steps_np: np.ndarray | None = None
 
         # Native C++17/AVX2 CPU session state (zero-copy 64B-aligned DLPack/NumPy/Torch)
         self._cpu_active = False
@@ -714,9 +1112,44 @@ class BatchedEvalSession:
             return "cpu_ext"
         return self._backend
 
+    def _free_host_cuda_resources(self) -> None:
+        lib = self._direct_lib
+        if lib is None:
+            return
+        for idx in (0, 1):
+            if self._host_dev_slabs[idx]:
+                with contextlib.suppress(Exception):
+                    lib.VmaxDirectFreeDevice(int(self._host_dev_slab_dev), ctypes.c_void_p(self._host_dev_slabs[idx]))
+                self._host_dev_slabs[idx] = 0
+        self._host_dev_slab_cap = 0
+        self._host_dev_slab_dev = -1
+        for ptr_attr, cap_attr, dev_attr in (
+            ("_host_act_dev", "_host_act_dev_cap", "_host_act_dev_dev"),
+            ("_host_dummy_dev", "_host_dummy_dev_cap", "_host_dummy_dev_dev"),
+            ("_host_red_dev", "_host_red_dev_cap", "_host_red_dev_dev"),
+        ):
+            ptr = getattr(self, ptr_attr)
+            if ptr:
+                with contextlib.suppress(Exception):
+                    lib.VmaxDirectFreeDevice(int(getattr(self, dev_attr)), ctypes.c_void_p(ptr))
+                setattr(self, ptr_attr, 0)
+                setattr(self, cap_attr, 0)
+                setattr(self, dev_attr, -1)
+        if self._host_stream:
+            with contextlib.suppress(Exception):
+                lib.VmaxDirectDestroyStream(int(self._host_stream_dev), ctypes.c_void_p(self._host_stream))
+            self._host_stream = 0
+            self._host_stream_dev = -1
+        self._host_act_pinned = None
+
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self._free_host_cuda_resources()
+
     def close(self) -> None:
         """Release any pinned native CPU or direct CUDA session buffers."""
         self._clear_direct_state()
+        self._free_host_cuda_resources()
         if self._cpu_sess is not None:
             with contextlib.suppress(Exception):
                 self._cpu_sess.close()
@@ -726,7 +1159,7 @@ class BatchedEvalSession:
     @property
     def using_direct_cuda(self) -> bool:
         """Return True iff direct CUDA stream launch is active (zero per-step JAX/DLPack overhead)."""
-        return self._direct_active
+        return self._direct_active or self._direct_host_active
 
     @property
     def obs_mode(self) -> str:
@@ -770,7 +1203,7 @@ class BatchedEvalSession:
             self._sync_direct_stream()
             assert self._cuda_state_bufs is not None
             arr = jnp.copy(self._cuda_state_bufs[0])
-            if self._direct_active:
+            if self._direct_active or self._direct_host_active:
                 jax.block_until_ready(arr)
             return _export_array(arr, self._framework, self._torch_device)
         assert self._fb_tr is not None
@@ -790,149 +1223,15 @@ class BatchedEvalSession:
         )
         return _export_array(arr, self._framework, self._torch_device)
 
-    def _get_cuda_init_jit(
-        self,
-        spec: _ExtCudaSpec,
-        obs_mode_int: int,
-        eff_win: int,
-        obs_attrs: dict[str, Any] | None,
-    ):
-        attrs_key = tuple(sorted((k, int(v) if k != "max_meters" else float(v)) for k, v in (obs_attrs or {}).items()))
-        pack_meta = self._framework == "torch"
-        key = (spec.init_steps, spec.num_steps, obs_mode_int, eff_win, attrs_key, pack_meta)
-        fn = self._cuda_init_cache.get(key)
-        if fn is None:
-            build_other = obs_mode_int == 1
-            t0 = int(spec.init_steps) - 1
-
-            @jax.jit
-            def _init(
-                lx, ly, lz, lvx, lvy, lyaw, ll, lw, lv,
-                is_sdc, obj_types,
-                rg_x, rg_y, rg_z, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
-                sp_x, sp_y, sp_arc, sp_ids, sp_valid, sp_onr,
-                tl_x, tl_y, tl_state, tl_ids, tl_valid,
-            ):
-                b_dim = lx.shape[0]
-                grid_pack = _ck.rg_grid_build_cuda(
-                    lx, ly, lvx, lvy, is_sdc,
-                    rg_x, rg_y, rg_z, rg_dx, rg_dy, rg_types, rg_valid,
-                    sp_x, sp_y, sp_arc, sp_valid, sp_onr,
-                    init_steps=spec.init_steps,
-                    build_other=build_other,
-                )
-                (
-                    g_xyzi, _, cell_offs, _, occ_bits, grid_origin, sdc_info,
-                    _, exp_cum, _, _, sp_last_valid, sp_chunk_bbox,
-                ) = grid_pack
-                sdc_buf, obs_buf, win_vals, win_valid, win_start, prog_max, prev_rl = _ck.ext_init_cuda(
-                    lx, ly, lvx, lvy, lyaw, ll, lw, lv, obj_types,
-                    rg_x, rg_y, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
-                    sp_x, sp_y, sp_ids, sp_valid, sp_onr,
-                    tl_x, tl_y, tl_state, tl_ids, tl_valid,
-                    g_xyzi, cell_offs, occ_bits, grid_origin, sdc_info, exp_cum, sp_last_valid, sp_chunk_bbox,
-                    init_steps=spec.init_steps,
-                    obs_mode=obs_mode_int,
-                    win_steps=eff_win,
-                    obs_attrs=obs_attrs,
-                )
-                done_buf = jnp.zeros((b_dim,), dtype=jnp.bool_)
-                steps_buf = jnp.zeros((b_dim,), dtype=jnp.int32)
-                ep_metrics = jnp.full((14, b_dim, spec.num_steps), -2.0, dtype=jnp.float32)
-                ts_buf = jnp.full((b_dim,), t0, dtype=jnp.int32)
-                meta_view = (
-                    jnp.stack((win_start, steps_buf, ts_buf, done_buf.astype(jnp.int32)), axis=0)
-                    if pack_meta
-                    else ts_buf
-                )
-                return (
-                    grid_pack,
-                    (
-                        sdc_buf, obs_buf, win_vals, win_valid, win_start,
-                        done_buf, steps_buf, prog_max, prev_rl, ep_metrics,
-                    ),
-                    meta_view,
-                )
-
-            self._cuda_init_cache[key] = _init
-            fn = _init
-        return fn
-
-    def _get_cuda_step_jit(
-        self,
-        spec: _ExtCudaSpec,
-        obs_mode_int: int,
-        eff_win: int,
-        obs_attrs: dict[str, Any] | None,
-    ):
-        attrs_key = tuple(sorted((k, int(v) if k != "max_meters" else float(v)) for k, v in (obs_attrs or {}).items()))
-        # Exported DLPack tensors in PyTorch hold external PJRT references that prevent
-        # XLA buffer donation on outputs (1..6); the kernel writes directly into fresh
-        # output buffers with zero pre-copy when alias_outputs=False.
-        alias_outputs = self._donate_outputs and (self._framework != "torch")
-        pack_meta = self._framework == "torch"
-        key = (spec, obs_mode_int, eff_win, attrs_key, alias_outputs, pack_meta)
-        fn = self._cuda_step_cache.get(key)
-        if fn is None:
-            t0 = jnp.int32(int(spec.init_steps) - 1)
-            donate_idx = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9) if alias_outputs else (0, 7, 8, 9)
-
-            @partial(jax.jit, donate_argnums=donate_idx)
-            def _step(
-                sdc_buf, obs_buf, win_vals, win_valid, win_start,
-                done_buf, steps_buf, prog_max, prev_rl, ep_metrics,
-                actions, step_s, static_args,
-            ):
-                (
-                    lx, ly, lz, lvx, lvy, lyaw, ll, lw, lv,
-                    is_sdc, obj_types,
-                    rg_x, rg_y, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
-                    sp_x, sp_y, sp_arc, sp_ids, sp_valid, sp_onr,
-                    tl_x, tl_y, tl_state, tl_ids, tl_valid,
-                    grid_pack,
-                ) = static_args
-                out_bufs = _ck.ext_step_cuda(
-                    sdc_buf, obs_buf, win_vals, win_valid, win_start,
-                    done_buf, steps_buf, prog_max, prev_rl, ep_metrics,
-                    actions, step_s,
-                    lx, ly, lz, lvx, lvy, lyaw, ll, lw, lv,
-                    is_sdc, obj_types,
-                    rg_x, rg_y, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
-                    sp_x, sp_y, sp_arc, sp_ids, sp_valid, sp_onr,
-                    tl_x, tl_y, tl_state, tl_ids, tl_valid,
-                    grid_pack,
-                    init_steps=spec.init_steps,
-                    num_steps=spec.num_steps,
-                    dynamics_mode=spec.dynamics_mode,
-                    obs_mode=obs_mode_int,
-                    win_steps=eff_win,
-                    dt=spec.dt,
-                    max_accel=spec.max_accel,
-                    max_steering=spec.max_steering,
-                    normalize_actions=spec.normalize_actions,
-                    allow_injection=spec.allow_injection,
-                    term_mask=spec.term_mask,
-                    obs_attrs=obs_attrs,
-                    alias_outputs=alias_outputs,
-                )
-                n_ws, n_done, n_steps = out_bufs[4], out_bufs[5], out_bufs[6]
-                ts_buf = t0 + n_steps
-                meta_view = (
-                    jnp.stack((n_ws, n_steps, ts_buf, n_done.astype(jnp.int32)), axis=0)
-                    if pack_meta
-                    else ts_buf
-                )
-                return out_bufs, meta_view
-
-            self._cuda_step_cache[key] = _step
-            fn = _step
-        return fn
-
     def _get_step_scalars(self, num_steps: int) -> tuple[jax.Array, ...]:
-        cached = self._step_scalars_cache.get(num_steps)
+        key = (num_steps, self._target_device)
+        cached = self._step_scalars_cache.get(key)
         if cached is None:
-            cached = tuple(jnp.asarray(i, dtype=jnp.int32) for i in range(num_steps))
-            self._step_scalars_cache[num_steps] = cached
+            if self._target_device is not None:
+                cached = tuple(jax.device_put(np.int32(i), self._target_device) for i in range(num_steps))
+            else:
+                cached = tuple(jnp.asarray(i, dtype=jnp.int32) for i in range(num_steps))
+            self._step_scalars_cache[key] = cached
         return cached
 
     def _cache_target_device(self, sample_arr: jax.Array) -> None:
@@ -960,6 +1259,7 @@ class BatchedEvalSession:
     def _clear_direct_state(self) -> None:
         self._sync_direct_stream()
         self._direct_active = False
+        self._direct_host_active = False
         self._direct_args = None
         self._direct_prev_obs = None
         self._direct_prev_wv = None
@@ -968,6 +1268,65 @@ class BatchedEvalSession:
         self._direct_prev_done = None
         self._direct_prev_steps = None
         self._direct_last_act = None
+        self._host_in_ptrs = ()
+        self._host_last_done_np = None
+        self._host_last_steps_np = None
+
+    def _ensure_host_dev_buf(self, ptr_attr: str, cap_attr: str, dev_attr: str, nbytes: int) -> int:
+        assert self._direct_lib is not None and self._target_hw_id is not None
+        dev_id = int(self._target_hw_id)
+        req = max(64, (int(nbytes) + 255) & ~255)
+        cur_ptr = getattr(self, ptr_attr)
+        if cur_ptr and getattr(self, dev_attr) == dev_id and getattr(self, cap_attr) >= req:
+            return cur_ptr
+        if cur_ptr:
+            self._direct_lib.VmaxDirectFreeDevice(int(getattr(self, dev_attr)), ctypes.c_void_p(cur_ptr))
+        out_p = ctypes.c_void_p(0)
+        err = int(self._direct_lib.VmaxDirectAllocDevice(dev_id, req, ctypes.byref(out_p)))
+        if err != 0:
+            raise RuntimeError(f"VmaxDirectAllocDevice failed with CUDA error {err}.")
+        ptr_val = int(out_p.value or 0)
+        setattr(self, ptr_attr, ptr_val)
+        setattr(self, cap_attr, req)
+        setattr(self, dev_attr, dev_id)
+        return ptr_val
+
+    def _ensure_host_stream(self) -> int:
+        assert self._direct_lib is not None and self._target_hw_id is not None
+        dev_id = int(self._target_hw_id)
+        if self._host_stream and self._host_stream_dev == dev_id:
+            return self._host_stream
+        if self._host_stream:
+            self._direct_lib.VmaxDirectDestroyStream(int(self._host_stream_dev), ctypes.c_void_p(self._host_stream))
+            self._host_stream = 0
+        out_st = ctypes.c_void_p(0)
+        err = int(self._direct_lib.VmaxDirectCreateStream(dev_id, ctypes.byref(out_st)))
+        if err != 0:
+            raise RuntimeError(f"VmaxDirectCreateStream failed with CUDA error {err}.")
+        self._host_stream = int(out_st.value or 0)
+        self._host_stream_dev = dev_id
+        return self._host_stream
+
+    def _ensure_host_dev_slabs(self, total_bytes: int) -> None:
+        assert self._direct_lib is not None and self._target_hw_id is not None
+        dev_id = int(self._target_hw_id)
+        req = max(64, (int(total_bytes) + 255) & ~255)
+        if self._host_dev_slabs[0] and self._host_dev_slab_dev == dev_id and self._host_dev_slab_cap >= req:
+            return
+        for idx in (0, 1):
+            if self._host_dev_slabs[idx]:
+                self._direct_lib.VmaxDirectFreeDevice(
+                    int(self._host_dev_slab_dev), ctypes.c_void_p(self._host_dev_slabs[idx]),
+                )
+                self._host_dev_slabs[idx] = 0
+        for idx in (0, 1):
+            out_p = ctypes.c_void_p(0)
+            err = int(self._direct_lib.VmaxDirectAllocDevice(dev_id, req, ctypes.byref(out_p)))
+            if err != 0:
+                raise RuntimeError(f"VmaxDirectAllocDevice(host_slab) failed with CUDA error {err}.")
+            self._host_dev_slabs[idx] = int(out_p.value or 0)
+        self._host_dev_slab_cap = req
+        self._host_dev_slab_dev = dev_id
 
     def _try_activate_direct_torch(
         self,
@@ -975,6 +1334,7 @@ class BatchedEvalSession:
         obs_mode_int: int,
         eff_win: int,
         obs_attrs: dict[str, Any] | None,
+        dims: tuple[int, int, int, int, int, int, int],
         init_batch: StepBatch,
     ) -> None:
         if self._framework != "torch" or self._batch_size <= 0:
@@ -983,20 +1343,23 @@ class BatchedEvalSession:
         torch_dev = _resolve_direct_torch_device(self._target_hw_id, self._torch_device)
         if lib is None or torch_dev is None or self._cuda_static_args is None or self._cuda_state_bufs is None:
             return
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is None:
+            import torch as torch_mod
         # Ensure JAX reset kernels finish before PyTorch's stream reads/writes the shared GPU buffers.
         jax.block_until_ready((self._cuda_state_bufs, self._cuda_meta_view, self._cuda_static_args[-1]))
         assert self._target_hw_id is not None
         args = _populate_direct_args(
-            spec, obs_mode_int, eff_win, obs_attrs, self._cuda_static_args, self._cuda_state_bufs, self._target_hw_id,
+            spec, obs_mode_int, eff_win, obs_attrs,
+            self._cuda_static_args, self._cuda_state_bufs, dims, self._target_hw_id,
         )
         if args is None:
             return
-        import torch
 
         b_dim = self._batch_size
-        self._direct_dummy_f32 = torch.zeros((b_dim,), dtype=torch.float32, device=torch_dev)
-        self._direct_dummy_u8 = torch.zeros((b_dim,), dtype=torch.bool, device=torch_dev)
-        self._direct_dummy_i32 = torch.zeros((b_dim,), dtype=torch.int32, device=torch_dev)
+        self._direct_dummy_f32 = torch_mod.zeros((b_dim,), dtype=torch_mod.float32, device=torch_dev)
+        self._direct_dummy_u8 = torch_mod.zeros((b_dim,), dtype=torch_mod.bool, device=torch_dev)
+        self._direct_dummy_i32 = torch_mod.zeros((b_dim,), dtype=torch_mod.int32, device=torch_dev)
         self._direct_prev_done = init_batch.done.contiguous()
         self._direct_prev_steps = init_batch.steps.contiguous()
         self._direct_prev_obs = init_batch.obs.contiguous() if obs_mode_int == 1 else self._direct_dummy_f32
@@ -1010,6 +1373,7 @@ class BatchedEvalSession:
             self._direct_prev_wm = self._direct_dummy_u8
             self._direct_prev_ws = self._direct_dummy_i32
         self._direct_lib = lib
+        self._direct_torch_mod = torch_mod
         self._direct_torch_dev = torch_dev
         self._direct_args = args
         self._direct_obs_mode_int = obs_mode_int
@@ -1017,18 +1381,167 @@ class BatchedEvalSession:
         self._direct_win_n = int(args.N) if obs_mode_int == 2 else 1
         self._direct_win_h = int(eff_win) if obs_mode_int == 2 else 1
         self._direct_dirty = True
-        self._direct_last_stream = int(torch.cuda.current_stream(torch_dev).cuda_stream)
+        self._direct_last_stream = int(torch_mod.cuda.current_stream(torch_dev).cuda_stream)
         self._direct_last_act = None
         self._direct_active = True
 
-    def _step_direct_torch(self, actions: Any) -> StepBatch:
-        import torch
+    def _try_activate_direct_host(
+        self,
+        spec: _ExtCudaSpec,
+        obs_mode_int: int,
+        eff_win: int,
+        obs_attrs: dict[str, Any] | None,
+        dims: tuple[int, int, int, int, int, int, int],
+        init_batch: StepBatch,
+    ) -> None:
+        """Activates direct CUDA + recycled pinned-host engine for ``framework='numpy'`` on GPU."""
+        if self._framework != "numpy" or self._batch_size <= 0 or self._target_hw_id is None:
+            return
+        lib = _ck.get_direct_lib()
+        if lib is None or getattr(lib, "VmaxDirectExtStepHost", None) is None:
+            return
+        if self._cuda_static_args is None or self._cuda_state_bufs is None:
+            return
+        jax.block_until_ready((self._cuda_state_bufs, self._cuda_meta_view, self._cuda_static_args[-1]))
+        args = _populate_direct_args(
+            spec, obs_mode_int, eff_win, obs_attrs,
+            self._cuda_static_args, self._cuda_state_bufs, dims, self._target_hw_id,
+        )
+        if args is None:
+            return
+        in_ptrs = tuple(_cuda_ptr(self._cuda_state_bufs[i]) for i in (1, 2, 3, 4, 5, 6))
+        if any(p is None for p in in_ptrs):
+            return
 
+        self._direct_lib = lib
+        b_dim = self._batch_size
+        obs_dim = int(args.obs_dim) if obs_mode_int == 1 else 1
+        win_n = int(args.N) if obs_mode_int == 2 else 1
+        win_h = int(eff_win) if obs_mode_int == 2 else 1
+        offs, total_bytes = _prepare_aligned_host_layout(b_dim, obs_mode_int, obs_dim, win_n, win_h)
+        self._ensure_host_stream()
+        self._ensure_host_dev_slabs(total_bytes)
+        act_bytes = b_dim * int(spec.action_dim) * 4
+        self._ensure_host_dev_buf("_host_act_dev", "_host_act_dev_cap", "_host_act_dev_dev", act_bytes)
+        if self._host_act_pinned is None or self._host_act_pinned.nbytes < act_bytes:
+            self._host_act_pinned = _acquire_pinned_or_empty(max(64, act_bytes))
+        self._ensure_host_dev_buf("_host_dummy_dev", "_host_dummy_dev_cap", "_host_dummy_dev_dev", b_dim * 4)
+
+        self._direct_args = args
+        self._direct_obs_mode_int = obs_mode_int
+        self._direct_obs_dim = obs_dim
+        self._direct_win_n = win_n
+        self._direct_win_h = win_h
+        self._host_offs = offs
+        self._host_total_bytes = total_bytes
+        self._host_ping = 0
+        self._host_in_ptrs = tuple(int(p) for p in in_ptrs)  # type: ignore[arg-type]
+        self._host_last_done_np = np.asarray(init_batch.done, dtype=np.bool_)
+        self._host_last_steps_np = np.asarray(init_batch.steps, dtype=np.int32)
+        self._direct_last_stream = self._host_stream
+        self._direct_dirty = False
+        self._direct_host_active = True
+
+    def _step_direct_host(self, actions: Any) -> StepBatch:
+        args = self._direct_args
+        assert args is not None and self._direct_lib is not None and self._host_act_pinned is not None
+        act_np = _import_actions_cpu_np(actions, self._batch_size, self._action_dim)
+        act_view = np.ndarray(act_np.shape, dtype=np.float32, buffer=self._host_act_pinned)
+        np.copyto(act_view, act_np)
+
+        b_dim = self._batch_size
+        obs_m = self._direct_obs_mode_int
+        offs = self._host_offs
+        dst_slab = self._host_dev_slabs[self._host_ping]
+        dummy = self._host_dummy_dev
+        in_obs, in_wv, in_wm, in_ws, in_done, in_steps = self._host_in_ptrs
+
+        out_done = dst_slab + offs["done"]
+        out_steps = dst_slab + offs["steps"]
+        out_ts = dst_slab + offs["ts"]
+        out_obs = (dst_slab + offs["obs"]) if obs_m == 1 else dummy
+        out_ws = (dst_slab + offs["ws"]) if obs_m == 2 else dummy
+        out_wv = (dst_slab + offs["wv"]) if obs_m == 2 else dummy
+        out_wm = (dst_slab + offs["wm"]) if obs_m == 2 else dummy
+
+        args.stream_ptr = self._host_stream
+        args.step_s_val = int(self._step_idx)
+        args.actions = self._host_act_dev
+        args.in_obs_buf = in_obs
+        args.in_win_vals_buf = in_wv
+        args.in_win_valid_buf = in_wm
+        args.in_win_start_buf = in_ws
+        args.in_done_buf = in_done
+        args.in_steps_buf = in_steps
+        args.out_obs_buf = out_obs
+        args.out_win_vals_buf = out_wv
+        args.out_win_valid_buf = out_wm
+        args.out_win_start_buf = out_ws
+        args.out_done_buf = out_done
+        args.out_steps_buf = out_steps
+        args.out_timestep_buf = out_ts
+
+        host_slab = _acquire_pinned_or_empty(self._host_total_bytes)
+        err = int(
+            self._direct_lib.VmaxDirectExtStepHost(
+                ctypes.byref(args),
+                ctypes.c_void_p(int(act_view.ctypes.data)),
+                ctypes.c_void_p(self._host_act_dev),
+                int(act_np.shape[1]),
+                ctypes.c_void_p(dst_slab),
+                ctypes.c_void_p(int(host_slab.ctypes.data)),
+                int(self._host_total_bytes),
+            ),
+        )
+        if err != 0:
+            raise RuntimeError(f"VmaxDirectExtStepHost failed with CUDA error {err}.")
+
+        self._host_in_ptrs = (out_obs, out_wv, out_wm, out_ws, out_done, out_steps)
+        self._host_ping ^= 1
+        self._step_idx += 1
+
+        done_np = np.ndarray((b_dim,), dtype=np.bool_, buffer=host_slab, offset=offs["done"])
+        steps_np = np.ndarray((b_dim,), dtype=np.int32, buffer=host_slab, offset=offs["steps"])
+        ts_np = np.ndarray((b_dim,), dtype=np.int32, buffer=host_slab, offset=offs["ts"])
+        self._host_last_done_np = done_np
+        self._host_last_steps_np = steps_np
+
+        obs_out = (
+            np.ndarray((b_dim, self._direct_obs_dim), dtype=np.float32, buffer=host_slab, offset=offs["obs"])
+            if obs_m == 1
+            else None
+        )
+        win_out = None
+        if obs_m == 2:
+            win_out = StateWindow(
+                hist_vals=np.ndarray(
+                    (b_dim, 7, self._direct_win_n, self._direct_win_h),
+                    dtype=np.float32, buffer=host_slab, offset=offs["wv"],
+                ),
+                hist_valid=np.ndarray(
+                    (b_dim, self._direct_win_n, self._direct_win_h),
+                    dtype=np.bool_, buffer=host_slab, offset=offs["wm"],
+                ),
+                win_start=np.ndarray((b_dim,), dtype=np.int32, buffer=host_slab, offset=offs["ws"]),
+                timestep=ts_np,
+            )
+        return StepBatch(
+            obs=obs_out,
+            state_window=win_out,
+            done=done_np,
+            steps=steps_np,
+            timestep=ts_np,
+            batch_size=b_dim,
+            step_index=self._step_idx,
+        )
+
+    def _step_direct_torch(self, actions: Any) -> StepBatch:
+        torch_mod = self._direct_torch_mod
         dev = self._direct_torch_dev
         args = self._direct_args
-        assert args is not None
-        act_t = _prepare_direct_torch_actions(actions, self._batch_size, self._action_dim, dev)
-        cur_stream_obj = torch.cuda.current_stream(dev)
+        assert args is not None and torch_mod is not None
+        act_t = _prepare_direct_torch_actions(actions, self._batch_size, self._action_dim, dev, torch_mod)
+        cur_stream_obj = torch_mod.cuda.current_stream(dev)
         cur_stream = int(cur_stream_obj.cuda_stream)
         if self._direct_dirty and cur_stream != self._direct_last_stream:
             self._sync_direct_stream()
@@ -1045,16 +1558,20 @@ class BatchedEvalSession:
 
         b_dim = self._batch_size
         obs_m = self._direct_obs_mode_int
-        meta_i32 = torch.empty((3, b_dim), dtype=torch.int32, device=dev)
+        meta_i32 = torch_mod.empty((3, b_dim), dtype=torch_mod.int32, device=dev)
         out_ws, out_steps, out_ts = meta_i32[0], meta_i32[1], meta_i32[2]
-        out_done = torch.empty((b_dim,), dtype=torch.bool, device=dev)
+        out_done = torch_mod.empty((b_dim,), dtype=torch_mod.bool, device=dev)
         if obs_m == 1:
-            out_obs = torch.empty((b_dim, self._direct_obs_dim), dtype=torch.float32, device=dev)
+            out_obs = torch_mod.empty((b_dim, self._direct_obs_dim), dtype=torch_mod.float32, device=dev)
             out_wv, out_wm = self._direct_dummy_f32, self._direct_dummy_u8
         elif obs_m == 2:
             out_obs = self._direct_dummy_f32
-            out_wv = torch.empty((b_dim, 7, self._direct_win_n, self._direct_win_h), dtype=torch.float32, device=dev)
-            out_wm = torch.empty((b_dim, self._direct_win_n, self._direct_win_h), dtype=torch.bool, device=dev)
+            out_wv = torch_mod.empty(
+                (b_dim, 7, self._direct_win_n, self._direct_win_h), dtype=torch_mod.float32, device=dev,
+            )
+            out_wm = torch_mod.empty(
+                (b_dim, self._direct_win_n, self._direct_win_h), dtype=torch_mod.bool, device=dev,
+            )
         else:
             out_obs, out_wv, out_wm = self._direct_dummy_f32, self._direct_dummy_f32, self._direct_dummy_u8
 
@@ -1122,6 +1639,49 @@ class BatchedEvalSession:
         steps_exported: Any = None,
     ) -> StepBatch:
         fw, tdev = self._framework, self._torch_device
+        # Single batched D2H transfer for non-direct numpy export (avoids 4-6 syncs!).
+        if fw == "numpy" and export_fn is _export_array:
+            if self._obs_mode == "vec" and obs_arr is not None:
+                obs_np, done_np, steps_np, ts_np = jax.device_get((obs_arr, done_arr, steps_arr, ts_arr))
+                return StepBatch(
+                    obs=jax.tree.map(np.asarray, obs_np),
+                    state_window=None,
+                    done=np.asarray(done_np),
+                    steps=np.asarray(steps_np),
+                    timestep=np.asarray(ts_np),
+                    batch_size=self._batch_size,
+                    step_index=self._step_idx,
+                )
+            if self._obs_mode == "state_window":
+                wv_np, wm_np, ws_np, done_np, steps_np, ts_np = jax.device_get(
+                    (wv, wm, ws, done_arr, steps_arr, ts_arr),
+                )
+                ts_a = np.asarray(ts_np)
+                return StepBatch(
+                    obs=None,
+                    state_window=StateWindow(
+                        hist_vals=np.asarray(wv_np),
+                        hist_valid=np.asarray(wm_np),
+                        win_start=np.asarray(ws_np),
+                        timestep=ts_a,
+                    ),
+                    done=np.asarray(done_np),
+                    steps=np.asarray(steps_np),
+                    timestep=ts_a,
+                    batch_size=self._batch_size,
+                    step_index=self._step_idx,
+                )
+            done_np, steps_np, ts_np = jax.device_get((done_arr, steps_arr, ts_arr))
+            return StepBatch(
+                obs=None,
+                state_window=None,
+                done=np.asarray(done_np),
+                steps=np.asarray(steps_np),
+                timestep=np.asarray(ts_np),
+                batch_size=self._batch_size,
+                step_index=self._step_idx,
+            )
+
         ts_exp = export_fn(ts_arr, fw, tdev) if ts_exported is None else ts_exported
         obs_exp = export_fn(obs_arr, fw, tdev) if (self._obs_mode == "vec" and obs_arr is not None) else None
         win_exp = None
@@ -1147,7 +1707,9 @@ class BatchedEvalSession:
         assert self._cuda_state_bufs is not None and self._cuda_meta_view is not None
         _, obs_buf, win_vals, win_valid, win_start, done_buf, steps_buf, _, _, _ = self._cuda_state_bufs
         if self._framework == "torch":
-            import torch
+            torch = sys.modules.get("torch")
+            if torch is None:
+                import torch
 
             jax.block_until_ready((self._cuda_state_bufs, self._cuda_meta_view))
             meta_t = _export_array(self._cuda_meta_view, "torch", self._torch_device)
@@ -1387,14 +1949,9 @@ class BatchedEvalSession:
         )
         if cpu_spec is None:
             return None
-        lt, rg, sp, tl = sc.log_trajectory, sc.roadgraph_points, sc.sdc_paths, sc.log_traffic_light
-        n_obj = int(lt.x.shape[2 if squeeze_axis1 else (0 if expand_axis0 else 1)])
-        t_len = int(lt.x.shape[3 if squeeze_axis1 else (1 if expand_axis0 else 2)])
-        p_rg = int(rg.x.shape[2 if squeeze_axis1 else (0 if expand_axis0 else 1)])
-        m_paths = int(sp.x.shape[2 if squeeze_axis1 else (0 if expand_axis0 else 1)])
-        l_pts = int(sp.x.shape[3 if squeeze_axis1 else (1 if expand_axis0 else 2)])
-        n_tl = int(tl.state.shape[2 if squeeze_axis1 else (0 if expand_axis0 else 1)])
-        b_dim = 1 if expand_axis0 else int(lt.x.shape[0])
+        b_dim, n_obj, t_len, p_rg, m_paths, l_pts, n_tl = _extract_dims(
+            sc, squeeze_axis1=squeeze_axis1, expand_axis0=expand_axis0,
+        )
 
         obs_attrs: dict[str, Any] | None = None
         if obs_mode_int == 1:
@@ -1420,6 +1977,7 @@ class BatchedEvalSession:
         def _v(arr: Any, dt: Any) -> np.ndarray:
             return _cpu_contig_np(arr, dt, squeeze_axis1=squeeze_axis1, expand_axis0=expand_axis0)
 
+        lt, rg, sp, tl = sc.log_trajectory, sc.roadgraph_points, sc.sdc_paths, sc.log_traffic_light
         sp_onr_np = _v(sp.on_route, np.bool_)
         if sp_onr_np.ndim == 3 and sp_onr_np.shape[2] == 1:
             sp_onr_np = sp_onr_np.reshape((b_dim, m_paths))
@@ -1489,6 +2047,96 @@ class BatchedEvalSession:
         self._active = True
         return self._build_step_batch_cpu(views, status_flags=1)
 
+    def _get_cuda_step_jit(
+        self,
+        spec: _ExtCudaSpec,
+        obs_mode_int: int,
+        eff_win: int,
+        obs_attrs: dict[str, Any] | None,
+        *,
+        squeeze_axis1: bool = False,
+        expand_axis0: bool = False,
+    ) -> Any:
+        attrs_key = _attrs_key_from_dict(obs_attrs)
+        alias_outputs = self._donate_outputs and (self._framework != "torch")
+        pack_meta = self._framework == "torch"
+        cache_key = (
+            spec, obs_mode_int, eff_win, attrs_key, alias_outputs,
+            pack_meta, squeeze_axis1, expand_axis0,
+        )
+        fn = self._cuda_step_cache.get(cache_key)
+        if fn is None:
+            fn = _get_cuda_step_jit_cached(*cache_key)
+            self._cuda_step_cache[cache_key] = fn
+        return fn
+
+    def _try_reset_cuda(
+        self,
+        scenarios: wm_datatypes.SimulatorState,
+        obs_mode_int: int,
+        eff_win: int,
+        *,
+        squeeze_axis1: bool,
+        expand_axis0: bool,
+    ) -> StepBatch | None:
+        cuda_spec = _resolve_ext_cuda_spec(
+            self._single_env, scenarios, squeeze_axis1=squeeze_axis1, expand_axis0=expand_axis0,
+        )
+        if cuda_spec is None:
+            return None
+        dims = _extract_dims(scenarios, squeeze_axis1=squeeze_axis1, expand_axis0=expand_axis0)
+        obs_attrs: dict[str, Any] | None = None
+        if obs_mode_int == 1:
+            obs_wrapper = _find_obs_wrapper_from_env(self._single_env)
+            if obs_wrapper is None:
+                return None
+            obs_attrs = pack_vec_obs_cuda_attrs(
+                obs_wrapper,
+                n_obj=dims[1],
+                max_past_steps=cuda_spec.init_steps,
+                p_rg=dims[3],
+                l_pts=dims[5],
+                n_tl=dims[6],
+            )
+            if obs_attrs is None:
+                return None
+
+        self._static_scenario = None if (squeeze_axis1 or expand_axis0) else scenarios
+        self._raw_scenario_unsqueezed = scenarios if (squeeze_axis1 or expand_axis0) else None
+        self._backend = "cuda_ext"
+        self._cuda_spec = cuda_spec
+        self._cuda_obs_attrs = obs_attrs
+        self._init_steps = cuda_spec.init_steps
+        self._num_steps = cuda_spec.num_steps
+        self._action_dim = cuda_spec.action_dim
+
+        static30 = _extract_static30(scenarios)
+        attrs_key = _attrs_key_from_dict(obs_attrs)
+        pack_meta = self._framework == "torch"
+        init_fn = _get_cuda_init_jit_cached(
+            cuda_spec.init_steps, cuda_spec.num_steps, obs_mode_int, eff_win,
+            attrs_key, pack_meta, squeeze_axis1, expand_axis0,
+        )
+        grid_pack, state_bufs, meta_view = init_fn(*static30)
+        # static_args for step drops rg.z (index 13 in static30).
+        self._cuda_static_args = (*static30[:13], *static30[14:], grid_pack)
+        self._cuda_state_bufs = state_bufs
+        self._cuda_meta_view = meta_view
+        self._cache_target_device(state_bufs[0])
+        self._active_cuda_step_fn = self._get_cuda_step_jit(
+            cuda_spec, obs_mode_int, eff_win, obs_attrs,
+            squeeze_axis1=squeeze_axis1, expand_axis0=expand_axis0,
+        )
+        self._step_scalars = self._get_step_scalars(cuda_spec.num_steps)
+        self._fb_tr = None
+        self._active = True
+        init_batch = self._build_step_batch_cuda()
+        if self._framework == "torch":
+            self._try_activate_direct_torch(cuda_spec, obs_mode_int, eff_win, obs_attrs, dims, init_batch)
+        elif self._framework == "numpy":
+            self._try_activate_direct_host(cuda_spec, obs_mode_int, eff_win, obs_attrs, dims, init_batch)
+        return init_batch
+
     def reset(
         self,
         scenarios: wm_datatypes.SimulatorState,
@@ -1524,75 +2172,27 @@ class BatchedEvalSession:
             if cpu_batch is not None:
                 return cpu_batch
 
-        sc = self._squeeze_jit(scenarios) if squeeze_axis1 else _squeeze_scenarios(scenarios)
-        self._static_scenario = sc
-        self._raw_scenario_unsqueezed = None
-
-        cuda_spec = _resolve_ext_cuda_spec(self._single_env, sc)
-        obs_attrs: dict[str, Any] | None = None
-        use_cuda = cuda_spec is not None
-        if use_cuda and obs_mode_int == 1:
-            obs_wrapper = _find_obs_wrapper_from_env(self._single_env)
-            if obs_wrapper is None:
-                use_cuda = False
-            else:
-                obs_attrs = pack_vec_obs_cuda_attrs(
-                    obs_wrapper,
-                    n_obj=int(sc.log_trajectory.x.shape[1]),
-                    max_past_steps=cuda_spec.init_steps,
-                    p_rg=int(sc.roadgraph_points.x.shape[1]),
-                    l_pts=int(sc.sdc_paths.x.shape[2]),
-                    n_tl=int(sc.log_traffic_light.state.shape[1]),
-                )
-                if obs_attrs is None:
-                    use_cuda = False
-
-        if use_cuda:
-            assert cuda_spec is not None
-            self._backend = "cuda_ext"
-            self._cuda_spec = cuda_spec
-            self._cuda_obs_attrs = obs_attrs
-            self._init_steps = cuda_spec.init_steps
-            self._num_steps = cuda_spec.num_steps
-            self._action_dim = cuda_spec.action_dim
-
-            lt, rg, sp, tl = sc.log_trajectory, sc.roadgraph_points, sc.sdc_paths, sc.log_traffic_light
-            sp_onr = _ce._sp_on_route_2d(sp)
-            init_fn = self._get_cuda_init_jit(cuda_spec, obs_mode_int, eff_win, obs_attrs)
-            grid_pack, state_bufs, meta_view = init_fn(
-                lt.x, lt.y, lt.z, lt.vel_x, lt.vel_y, lt.yaw, lt.length, lt.width, lt.valid,
-                sc.object_metadata.is_sdc, sc.object_metadata.object_types,
-                rg.x, rg.y, rg.z, rg.dir_x, rg.dir_y, rg.ids, rg.types, rg.valid,
-                sp.x, sp.y, sp.arc_length, sp.ids, sp.valid, sp_onr,
-                tl.x, tl.y, tl.state, tl.lane_ids, tl.valid,
-            )
-            self._cuda_static_args = (
-                lt.x, lt.y, lt.z, lt.vel_x, lt.vel_y, lt.yaw, lt.length, lt.width, lt.valid,
-                sc.object_metadata.is_sdc, sc.object_metadata.object_types,
-                rg.x, rg.y, rg.dir_x, rg.dir_y, rg.ids, rg.types, rg.valid,
-                sp.x, sp.y, sp.arc_length, sp.ids, sp.valid, sp_onr,
-                tl.x, tl.y, tl.state, tl.lane_ids, tl.valid,
-                grid_pack,
-            )
-            self._cuda_state_bufs = state_bufs
-            self._cuda_meta_view = meta_view
-            self._cache_target_device(state_bufs[0])
-            self._active_cuda_step_fn = self._get_cuda_step_jit(cuda_spec, obs_mode_int, eff_win, obs_attrs)
-            self._step_scalars = self._get_step_scalars(cuda_spec.num_steps)
-            self._fb_tr = None
-            self._active = True
-            init_batch = self._build_step_batch_cuda()
-            self._try_activate_direct_torch(cuda_spec, obs_mode_int, eff_win, obs_attrs, init_batch)
-            return init_batch
+        # Zero-copy CUDA path: avoids 50-array _squeeze_jit copy on (B, 1, ...) batches!
+        cuda_batch = self._try_reset_cuda(
+            scenarios, obs_mode_int, eff_win,
+            squeeze_axis1=squeeze_axis1, expand_axis0=expand_axis0,
+        )
+        if cuda_batch is not None:
+            return cuda_batch
 
         # Transparent fallback path (CPU / math_exact / custom wrappers / custom dynamics)
+        sc = _squeeze_scenarios(scenarios)
+        self._static_scenario = sc
+        self._raw_scenario_unsqueezed = None
         self._backend = "jax_fallback"
         self._cuda_spec = None
         self._cuda_static_args = None
         self._cuda_state_bufs = None
         self._cuda_meta_view = None
         self._ensure_fallback_fns(eff_win)
-        if rng_key is None:
+        if isinstance(rng_key, _LazyRngKey):
+            rng_key = rng_key.next_key()
+        elif rng_key is None:
             rng_key = jax.random.PRNGKey(0)
         reset_keys = jax.random.split(rng_key, batch_size)
         with _mode.precision_mode(_mode.get_precision_mode(self._precision_mode)):
@@ -1627,9 +2227,11 @@ class BatchedEvalSession:
         if self._direct_active:
             return self._step_direct_torch(actions)
 
+        if self._direct_host_active:
+            return self._step_direct_host(actions)
+
         if self._cpu_active:
             assert self._cpu_sess is not None
-            # Fast zero-copy buffer-protocol path for C-contiguous float32 (B, A) arrays
             if (
                 isinstance(actions, np.ndarray)
                 and actions.dtype == np.float32
@@ -1697,10 +2299,11 @@ class BatchedEvalSession:
             return True
         if self._cpu_active:
             return self._cpu_last_all_done
+        if self._direct_host_active:
+            return bool(np.all(self._host_last_done_np)) if self._host_last_done_np is not None else True
         if self._direct_active:
-            import torch
-
-            cur_stream = int(torch.cuda.current_stream(self._direct_torch_dev).cuda_stream)
+            torch_mod = self._direct_torch_mod
+            cur_stream = int(torch_mod.cuda.current_stream(self._direct_torch_dev).cuda_stream)
             if self._direct_dirty and cur_stream != self._direct_last_stream:
                 self._sync_direct_stream()
             return bool(self._direct_prev_done.all().item())
@@ -1710,6 +2313,67 @@ class BatchedEvalSession:
         assert self._fb_done is not None
         return bool(jax.device_get(jnp.all(self._fb_done)))
 
+    def _try_finalize_reduced(self) -> tuple[np.ndarray, np.ndarray, tuple[str, ...]] | None:
+        """Fast direct-CUDA episode metric reduction on active stream (0 JIT compile, 1 tiny DMA)."""
+        if not (self._direct_active or self._direct_host_active):
+            return None
+        if self._cuda_spec is None or self._cuda_state_bufs is None or self._direct_lib is None:
+            return None
+        reduce_fn = getattr(self._direct_lib, "VmaxDirectReduceEpisodeMetrics", None)
+        if reduce_fn is None or self._target_hw_id is None:
+            return None
+        metric_keys = self._cuda_spec.metric_keys
+        if not metric_keys or not all(k in _ALL14_REDUCED_SLICES for k in metric_keys):
+            return None
+        ep_ptr = _cuda_ptr(self._cuda_state_bufs[9])
+        if ep_ptr is None:
+            return None
+
+        b_dim = self._batch_size
+        s_len = self._num_steps
+        if self._direct_active:
+            assert self._direct_torch_mod is not None and self._direct_prev_steps is not None
+            cur_stream = int(self._direct_torch_mod.cuda.current_stream(self._direct_torch_dev).cuda_stream)
+            if self._direct_dirty and cur_stream != self._direct_last_stream:
+                self._sync_direct_stream()
+            stream_ptr = cur_stream
+            steps_dev_ptr = int(self._direct_prev_steps.data_ptr())
+        else:
+            stream_ptr = self._host_stream
+            steps_dev_ptr = self._host_in_ptrs[5]
+
+        red_bytes = 18 * b_dim * 4
+        red_dev = self._ensure_host_dev_buf("_host_red_dev", "_host_red_dev_cap", "_host_red_dev_dev", red_bytes)
+        steps_off = 0
+        red_off = (b_dim * 4 + 63) & ~63
+        host_slab = _acquire_pinned_or_empty(red_off + red_bytes)
+        steps_host = np.ndarray((b_dim,), dtype=np.int32, buffer=host_slab, offset=steps_off)
+        red_host = np.ndarray((18, b_dim), dtype=np.float32, buffer=host_slab, offset=red_off)
+
+        err = int(
+            reduce_fn(
+                int(self._target_hw_id),
+                ctypes.c_void_p(stream_ptr),
+                ctypes.c_void_p(ep_ptr),
+                ctypes.c_void_p(steps_dev_ptr),
+                ctypes.c_void_p(red_dev),
+                ctypes.c_void_p(int(steps_host.ctypes.data)),
+                ctypes.c_void_p(int(red_host.ctypes.data)),
+                int(b_dim),
+                int(s_len),
+            ),
+        )
+        if err != 0:
+            raise RuntimeError(f"VmaxDirectReduceEpisodeMetrics failed with CUDA error {err}.")
+        if self._direct_active:
+            self._direct_dirty = False
+            self._direct_last_act = None
+
+        if not (bool(np.all(steps_host > 0)) and int(np.max(steps_host)) <= s_len):
+            return None
+        row_indices = [r for k in metric_keys for r in _ALL14_REDUCED_SLICES[k]]
+        return steps_host.copy(), red_host[row_indices].copy(), metric_keys
+
     def finalize(self) -> tuple[dict[str, jax.Array], jax.Array]:
         """Return ``(episode_metrics, steps_done)`` compatible with ``append_episode_metrics``."""
         if not self._active:
@@ -1717,8 +2381,6 @@ class BatchedEvalSession:
         if self._cpu_active:
             assert self._cpu_sess is not None
             assert self._cpu_spec is not None
-            # Allocate each requested metric plane with its own 64B-aligned offset
-            # so zero-copy DLPack holds even when (B * num_steps) is odd.
             m_specs: list[tuple[tuple[int, ...], Any] | None] = [None] * 14
             for k in self._cpu_spec.metric_keys:
                 m_specs[_ce._ALL14_KEY_TO_IDX[k]] = ((self._batch_size, self._num_steps), np.float32)
@@ -1740,12 +2402,20 @@ class BatchedEvalSession:
             assert self._cuda_state_bufs is not None
             if self._direct_active:
                 self._sync_direct_stream()
-                # Copy tiny (B,) int32 step counts into a fresh JAX-owned device buffer:
-                # passing a PyTorch caching-allocator / non-zero-offset slice via DLPack
-                # into a CUDA-graph-captured XLA executable triggers CUDA_ERROR_INVALID_VALUE
-                # on cuGraphExecMemcpyNodeSetParams when reused across sessions/batches.
                 steps_np = self._direct_prev_steps.detach().cpu().numpy()
                 steps_jax = jax.device_put(np.ascontiguousarray(steps_np, dtype=np.int32), self._target_device)
+                ep_out, st_out = _unpack_finalize_cuda(
+                    self._cuda_state_bufs[9], steps_jax, self._cuda_spec.metric_keys, mid_episode,
+                )
+                if mid_episode:
+                    jax.block_until_ready((ep_out, st_out))
+                return ep_out, st_out
+            if self._direct_host_active:
+                assert self._host_last_steps_np is not None
+                steps_jax = jax.device_put(
+                    np.ascontiguousarray(self._host_last_steps_np, dtype=np.int32),
+                    self._target_device,
+                )
                 ep_out, st_out = _unpack_finalize_cuda(
                     self._cuda_state_bufs[9], steps_jax, self._cuda_spec.metric_keys, mid_episode,
                 )
@@ -1760,6 +2430,192 @@ class BatchedEvalSession:
         ep_out = jax.tree.map(jnp.copy, self._fb_ep_metrics) if mid_episode else self._fb_ep_metrics
         steps_out = jnp.copy(self._fb_steps) if mid_episode else self._fb_steps
         return ep_out, steps_out[:, jnp.newaxis]
+
+
+_SCAN_RUNNER_CACHE: dict[int, tuple[Any, dict[tuple[Any, ...], Any]]] = {}
+_SCAN_RUNNER_MAX_POLICIES = 8
+
+
+def _make_jax_scan_episode_runner(
+    policy_fn: Callable[..., Any],
+    spec: _ExtCudaSpec,
+    obs_mode_int: int,
+    eff_win: int,
+    obs_attrs: dict[str, Any] | None,
+    horizon: int,
+    squeeze_axis1: bool,
+    expand_axis0: bool,
+    *,
+    policy_wref: Any = None,
+):
+    """Builds a whole-episode fused ``jax.lax.scan`` CUDA runner for pure JAX policies."""
+    build_other = obs_mode_int == 1
+    t0 = jnp.int32(int(spec.init_steps) - 1)
+    act_dim = int(spec.action_dim)
+    # Keep only a weakref to policy_fn inside the JIT closure when cached so GC
+    # can collect policy_fn and trigger cache eviction with zero VRAM retention.
+    strong_fn = None if policy_wref is not None else policy_fn
+
+    @jax.jit
+    def _run_episode(static30: tuple[jax.Array, ...]):
+        if squeeze_axis1 or expand_axis0:
+            s = tuple(
+                _zero_copy_norm_leaf(a, squeeze_axis1, expand_axis0) if i != 24 else a
+                for i, a in enumerate(static30)
+            )
+        else:
+            s = static30
+        (
+            lx, ly, lz, lvx, lvy, lyaw, ll, lw, lv,
+            is_sdc, obj_types,
+            rg_x, rg_y, rg_z, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
+            sp_x, sp_y, sp_arc, sp_ids, sp_valid, sp_onr,
+            tl_x, tl_y, tl_state, tl_ids, tl_valid,
+        ) = s
+        b_dim = lx.shape[0]
+        sp_onr_2d = sp_onr.reshape((b_dim, sp_x.shape[1]))
+        grid_pack = _ck.rg_grid_build_cuda(
+            lx, ly, lvx, lvy, is_sdc,
+            rg_x, rg_y, rg_z, rg_dx, rg_dy, rg_types, rg_valid,
+            sp_x, sp_y, sp_arc, sp_valid, sp_onr_2d,
+            init_steps=spec.init_steps,
+            build_other=build_other,
+        )
+        (
+            g_xyzi, _, cell_offs, _, occ_bits, grid_origin, sdc_info,
+            _, exp_cum, _, _, sp_last_valid, sp_chunk_bbox,
+        ) = grid_pack
+        sdc_buf, obs_buf, win_vals, win_valid, win_start, prog_max, prev_rl = _ck.ext_init_cuda(
+            lx, ly, lvx, lvy, lyaw, ll, lw, lv, obj_types,
+            rg_x, rg_y, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
+            sp_x, sp_y, sp_ids, sp_valid, sp_onr_2d,
+            tl_x, tl_y, tl_state, tl_ids, tl_valid,
+            g_xyzi, cell_offs, occ_bits, grid_origin, sdc_info, exp_cum, sp_last_valid, sp_chunk_bbox,
+            init_steps=spec.init_steps,
+            obs_mode=obs_mode_int,
+            win_steps=eff_win,
+            obs_attrs=obs_attrs,
+        )
+        init_carry = (
+            sdc_buf, obs_buf, win_vals, win_valid, win_start,
+            jnp.zeros((b_dim,), dtype=jnp.bool_),
+            jnp.zeros((b_dim,), dtype=jnp.int32),
+            prog_max, prev_rl,
+            jnp.full((14, b_dim, spec.num_steps), -2.0, dtype=jnp.float32),
+        )
+
+        def _body(carry, step_s):
+            (
+                c_sdc, c_obs, c_wv, c_wm, c_ws, c_done, c_steps, c_pmax, c_prl, c_ep,
+            ) = carry
+            ts_buf = t0 + c_steps
+            win_obj = (
+                StateWindow(hist_vals=c_wv, hist_valid=c_wm, win_start=c_ws, timestep=ts_buf)
+                if obs_mode_int == 2
+                else None
+            )
+            batch = StepBatch(
+                obs=c_obs if obs_mode_int == 1 else None,
+                state_window=win_obj,
+                done=c_done,
+                steps=c_steps,
+                timestep=ts_buf,
+                batch_size=int(b_dim),
+                step_index=step_s,
+            )
+            fn = strong_fn if strong_fn is not None else policy_wref()
+            if fn is None:
+                raise RuntimeError("Cached policy_fn was garbage collected.")
+            act = jnp.asarray(fn(batch), dtype=jnp.float32)
+            if act.ndim == 3 and act.shape[1] == 1:
+                act = act[:, 0, :]
+            if act.ndim != 2 or act.shape[0] != b_dim or act.shape[1] != act_dim:
+                raise ValueError(f"Expected actions of shape {(b_dim, act_dim)}, got {act.shape}.")
+            nxt_carry = _ck.ext_step_cuda(
+                c_sdc, c_obs, c_wv, c_wm, c_ws, c_done, c_steps, c_pmax, c_prl, c_ep,
+                act, step_s,
+                lx, ly, lz, lvx, lvy, lyaw, ll, lw, lv,
+                is_sdc, obj_types,
+                rg_x, rg_y, rg_dx, rg_dy, rg_ids, rg_types, rg_valid,
+                sp_x, sp_y, sp_arc, sp_ids, sp_valid, sp_onr_2d,
+                tl_x, tl_y, tl_state, tl_ids, tl_valid,
+                grid_pack,
+                init_steps=spec.init_steps,
+                num_steps=spec.num_steps,
+                dynamics_mode=spec.dynamics_mode,
+                obs_mode=obs_mode_int,
+                win_steps=eff_win,
+                dt=spec.dt,
+                max_accel=spec.max_accel,
+                max_steering=spec.max_steering,
+                normalize_actions=spec.normalize_actions,
+                allow_injection=spec.allow_injection,
+                term_mask=spec.term_mask,
+                obs_attrs=obs_attrs,
+                alias_outputs=True,
+            )
+            return nxt_carry, None
+
+        final_carry, _ = jax.lax.scan(_body, init_carry, jnp.arange(horizon, dtype=jnp.int32))
+        ep_stack, steps_1d = final_carry[9], final_carry[6]
+        return _ce._unpack_ep_metrics(ep_stack, spec.metric_keys), steps_1d[:, jnp.newaxis]
+
+    return _run_episode
+
+
+def _get_jax_scan_runner_cached(
+    policy_fn: Callable[..., Any],
+    skey: tuple[Any, ...],
+    spec: _ExtCudaSpec,
+    obs_mode_int: int,
+    eff_win: int,
+    obs_attrs: dict[str, Any] | None,
+    horizon: int,
+    squeeze_axis1: bool,
+    expand_axis0: bool,
+    local_cache: dict[tuple[Any, ...], Any],
+):
+    """Returns a cached scan runner with automatic weakref eviction on policy GC."""
+    runner = local_cache.get(skey)
+    if runner is not None:
+        return runner
+    pid = id(policy_fn)
+    entry = _SCAN_RUNNER_CACHE.get(pid)
+    if entry is not None:
+        wref, by_skey = entry
+        if wref() is policy_fn:
+            runner = by_skey.get(skey)
+            if runner is not None:
+                local_cache[skey] = runner
+                return runner
+        else:
+            _SCAN_RUNNER_CACHE.pop(pid, None)
+            entry = None
+    try:
+        if entry is None:
+            def _evict(_ref: Any, _pid: int = pid) -> None:
+                _SCAN_RUNNER_CACHE.pop(_pid, None)
+
+            wref = weakref.ref(policy_fn, _evict)
+            by_skey: dict[tuple[Any, ...], Any] = {}
+            if len(_SCAN_RUNNER_CACHE) >= _SCAN_RUNNER_MAX_POLICIES:
+                _SCAN_RUNNER_CACHE.pop(next(iter(_SCAN_RUNNER_CACHE)))
+            _SCAN_RUNNER_CACHE[pid] = (wref, by_skey)
+        else:
+            wref, by_skey = entry
+        runner = _make_jax_scan_episode_runner(
+            policy_fn, spec, obs_mode_int, eff_win, obs_attrs, horizon, squeeze_axis1, expand_axis0,
+            policy_wref=wref,
+        )
+        if len(by_skey) >= 16:
+            by_skey.pop(next(iter(by_skey)))
+        by_skey[skey] = runner
+    except TypeError:
+        runner = _make_jax_scan_episode_runner(
+            policy_fn, spec, obs_mode_int, eff_win, obs_attrs, horizon, squeeze_axis1, expand_axis0,
+        )
+    local_cache[skey] = runner
+    return runner
 
 
 def recommend_external_eval_config(
@@ -1791,6 +2647,108 @@ def recommend_external_eval_config(
     )
 
 
+def _try_run_jax_scan_batch(
+    policy_fn: Callable[..., Any],
+    single_env: Any,
+    scenarios: wm_datatypes.SimulatorState,
+    obs_mode_int: int,
+    window_steps: int,
+    max_steps: int | None,
+    scan_runners: dict[tuple[Any, ...], Any],
+) -> tuple[bool, tuple[dict[str, jax.Array], jax.Array] | None]:
+    """Attempts whole-episode fused CUDA scan for one batch; returns ``(keep_trying, result)``."""
+    shape = scenarios.shape
+    sq1 = len(shape) == 2 and shape[1] == 1
+    ex0 = len(shape) == 0
+    if not (sq1 or ex0 or len(shape) == 1):
+        return True, None
+    cuda_spec = _resolve_ext_cuda_spec(single_env, scenarios, squeeze_axis1=sq1, expand_axis0=ex0)
+    if cuda_spec is None:
+        return True, None
+    dims = _extract_dims(scenarios, squeeze_axis1=sq1, expand_axis0=ex0)
+    obs_attrs = None
+    if obs_mode_int == 1:
+        obs_wrapper = _find_obs_wrapper_from_env(single_env)
+        if obs_wrapper is None:
+            return True, None
+        obs_attrs = pack_vec_obs_cuda_attrs(
+            obs_wrapper,
+            n_obj=dims[1],
+            max_past_steps=cuda_spec.init_steps,
+            p_rg=dims[3],
+            l_pts=dims[5],
+            n_tl=dims[6],
+        )
+        if obs_attrs is None:
+            return True, None
+    eff_win = min(int(window_steps), dims[2])
+    horizon = cuda_spec.num_steps if max_steps is None else min(cuda_spec.num_steps, int(max_steps))
+    skey = (
+        cuda_spec, obs_mode_int, eff_win, _attrs_key_from_dict(obs_attrs), horizon, sq1, ex0,
+    )
+    runner = _get_jax_scan_runner_cached(
+        policy_fn, skey, cuda_spec, obs_mode_int, eff_win, obs_attrs,
+        horizon, sq1, ex0, scan_runners,
+    )
+    try:
+        return True, runner(_extract_static30(scenarios))
+    except (
+        TypeError, ValueError, RuntimeError,
+        jax.errors.JAXTypeError,
+        jax.errors.ConcretizationTypeError,
+        jax.errors.TracerArrayConversionError,
+    ):
+        scan_runners.clear()
+        _SCAN_RUNNER_CACHE.pop(id(policy_fn), None)
+        return False, None
+
+
+def _unpack_eval_item(raw_item: Any) -> tuple[Any, int]:
+    if isinstance(raw_item, tuple):
+        return raw_item[0], int(raw_item[1])
+    return raw_item, int(raw_item.shape[0]) if getattr(raw_item, "shape", ()) else 1
+
+
+def _flush_pending_metrics(
+    pending: tuple[dict[str, jax.Array], jax.Array, int] | None,
+    eval_metrics: dict[str, list[Any]],
+    term_keys: list[str],
+    pbar: Any,
+) -> dict[str, list[Any]]:
+    if pending is None:
+        return eval_metrics
+    prev_ep, prev_steps, prev_valid = pending
+    updated = append_episode_metrics(prev_steps, eval_metrics, prev_ep, term_keys, prev_valid)
+    if pbar is not None:
+        pbar.update(prev_valid)
+    return updated
+
+
+def _rollout_one_batch(
+    session: BatchedEvalSession,
+    policy_fn: Callable[..., Any],
+    scenarios: wm_datatypes.SimulatorState,
+    lazy_rng: _LazyRngKey,
+    *,
+    max_steps: int | None,
+    pass_session: bool,
+    check_done_every: int,
+) -> tuple[tuple[np.ndarray, np.ndarray, tuple[str, ...]] | None, tuple[dict[str, jax.Array], jax.Array] | None]:
+    batch = session.reset(scenarios, rng_key=lazy_rng)  # type: ignore[arg-type]
+    horizon = session.num_steps if max_steps is None else min(session.num_steps, int(max_steps))
+    for step_idx in range(horizon):
+        actions = policy_fn(batch, session) if pass_session else policy_fn(batch)
+        # Release reference to previous batch before donated step in JAX mode.
+        batch = None  # type: ignore[assignment]
+        batch = session.step(actions)
+        if check_done_every > 0 and ((step_idx + 1) % check_done_every == 0) and session.all_done():
+            break
+    reduced = session._try_finalize_reduced()
+    if reduced is not None:
+        return reduced, None
+    return None, session.finalize()
+
+
 def evaluate_policy(
     policy_fn: Callable[..., Any],
     env: Any,
@@ -1807,6 +2765,7 @@ def evaluate_policy(
     pass_session: bool = False,
     progress: bool = False,
     donate_outputs: bool = False,
+    jit_scan: bool | Literal["auto"] = "auto",
 ) -> dict[str, list[Any]]:
     """Evaluate any custom policy (PyTorch, JAX, NumPy, ONNX) over a V-Max data generator.
 
@@ -1827,12 +2786,19 @@ def evaluate_policy(
             exit early once all scenarios in a batch terminate (useful for heavy models).
         pass_session: If True, invoke ``policy_fn(step_batch, session)``.
         progress: If True, display a tqdm progress bar.
+        donate_outputs: If True, donate per-step output buffers in JAX mode.
+        jit_scan: Controls whole-episode ``jax.lax.scan`` fusion on CUDA GPU when
+            ``framework='jax'`` (``'auto'`` enables automatically when ``policy_fn`` is
+            ``@jax.jit``-wrapped; ``True`` attempts tracing any pure JAX callable with
+            transparent fallback on trace error; ``False`` disables scan fusion).
 
     Returns:
         Aggregated per-episode metric dictionary identical to ``run_evaluation()``.
     """
     if max_steps is not None and int(max_steps) < 1:
         raise ValueError(f"max_steps must be >= 1 or None, got {max_steps}.")
+    if jit_scan not in (True, False, "auto"):
+        raise ValueError(f"jit_scan must be True, False, or 'auto', got {jit_scan!r}.")
     session = BatchedEvalSession(
         env,
         obs_mode=obs_mode,
@@ -1843,47 +2809,55 @@ def evaluate_policy(
         donate_outputs=donate_outputs,
     )
     term_keys = list(termination_keys) if termination_keys is not None else list(session.termination_keys)
-    rng_key = jax.random.PRNGKey(seed)
+    lazy_rng = _LazyRngKey(seed)
     eval_metrics: dict[str, list[Any]] = {"episode_length": [], "accuracy": []}
     pbar = tqdm(desc="Evaluating custom policy", unit=" scenario") if progress else None
     pending: tuple[dict[str, jax.Array], jax.Array, int] | None = None
 
-    def _flush_pending(pending_item):
-        prev_ep, prev_steps, prev_valid = pending_item
-        updated = append_episode_metrics(prev_steps, eval_metrics, prev_ep, term_keys, prev_valid)
-        if pbar is not None:
-            pbar.update(prev_valid)
-        return updated
+    # Whole-episode jax.lax.scan fusion for pure JAX policies on CUDA GPU.
+    want_scan = (
+        framework == "jax"
+        and not pass_session
+        and check_done_every == 0
+        and not _cpuk.is_available()
+        and (jit_scan is True or (jit_scan == "auto" and _is_jax_jitted(policy_fn)))
+    )
+    scan_runners: dict[tuple[Any, ...], Any] = {}
+    obs_mode_int = {"none": 0, "vec": 1, "state_window": 2}[session.obs_mode]
 
     try:
         for raw_item in data_generator:
-            if isinstance(raw_item, tuple):
-                scenarios, valid_count = raw_item[0], int(raw_item[1])
-            else:
-                scenarios = raw_item
-                valid_count = int(scenarios.shape[0]) if getattr(scenarios, "shape", ()) else 1
+            scenarios, valid_count = _unpack_eval_item(raw_item)
             if valid_count <= 0:
                 continue
 
-            rng_key, batch_key = jax.random.split(rng_key)
-            batch = session.reset(scenarios, rng_key=batch_key)
-            horizon = session.num_steps if max_steps is None else min(session.num_steps, int(max_steps))
+            if want_scan:
+                want_scan, scan_res = _try_run_jax_scan_batch(
+                    policy_fn, session._single_env, scenarios,
+                    obs_mode_int, window_steps, max_steps, scan_runners,
+                )
+                if scan_res is not None:
+                    eval_metrics = _flush_pending_metrics(pending, eval_metrics, term_keys, pbar)
+                    pending = (scan_res[0], scan_res[1], valid_count)
+                    continue
 
-            for step_idx in range(horizon):
-                actions = policy_fn(batch, session) if pass_session else policy_fn(batch)
-                # Release reference to previous batch before donated step in JAX mode.
-                batch = None  # type: ignore[assignment]
-                batch = session.step(actions)
-                if check_done_every > 0 and ((step_idx + 1) % check_done_every == 0) and session.all_done():
-                    break
+            reduced, finalized = _rollout_one_batch(
+                session, policy_fn, scenarios, lazy_rng,
+                max_steps=max_steps, pass_session=pass_session, check_done_every=check_done_every,
+            )
+            eval_metrics = _flush_pending_metrics(pending, eval_metrics, term_keys, pbar)
+            pending = None
+            if reduced is not None:
+                eval_metrics = _finalize_gpu_reduced_metrics(
+                    reduced[0], reduced[1], reduced[2], eval_metrics, term_keys, valid_count,
+                )
+                if pbar is not None:
+                    pbar.update(valid_count)
+            else:
+                assert finalized is not None
+                pending = (finalized[0], finalized[1], valid_count)
 
-            ep_metrics, steps_done = session.finalize()
-            if pending is not None:
-                eval_metrics = _flush_pending(pending)
-            pending = (ep_metrics, steps_done, valid_count)
-
-        if pending is not None:
-            eval_metrics = _flush_pending(pending)
+        eval_metrics = _flush_pending_metrics(pending, eval_metrics, term_keys, pbar)
     finally:
         session.close()
         if pbar is not None:
