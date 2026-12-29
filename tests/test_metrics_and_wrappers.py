@@ -150,11 +150,11 @@ def test_pathlib_params_roundtrip_and_trackio_logging_loop():
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
             run_dir = Path(tmpdir) / "exp_demo" / "run_01"
-            ckpt_path = run_dir / "model" / "model_100.pkl"
+            ckpt_path = run_dir / "model" / "model_100.safetensors"
             payload = {"w": np.array([1.0, 2.0, 3.0], dtype=np.float32), "step": 100}
             train_utils.save_params(str(ckpt_path), payload)
             loaded = eval_utils.load_params(str(ckpt_path))
-            np.testing.assert_allclose(loaded["w"], payload["w"])
+            np.testing.assert_array_equal(np.asarray(loaded["w"]), payload["w"])
             assert loaded["step"] == 100
 
             storage_dir = Path(tmpdir) / "trackio_store"

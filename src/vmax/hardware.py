@@ -15,8 +15,12 @@ evaluation (``eval_batch_size``), multi-device RL/IL training (``num_envs``,
 from __future__ import annotations
 
 import dataclasses
+import importlib.machinery
 import math
+import os
+import sys
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any, Literal
 
 from waymax.hardware import (
@@ -30,6 +34,7 @@ from waymax.hardware import (
     _validate_positive_int,
     clear_hardware_cache,
     detect_hardware,
+    estimate_scenario_host_bytes,
     is_auto,
     recommend_runtime_config,
 )
@@ -44,11 +49,22 @@ _EVAL_GPU_BASE_OVERHEAD_BYTES = int(1.25 * GIB)
 _EVAL_GPU_SAFETY_FRACTION = 0.70
 _EVAL_GPU_AI_SCENARIO_MIB = 24
 _EVAL_GPU_RULE_SCENARIO_MIB = 18
+_EVAL_GPU_EXTERNAL_BASE_OVERHEAD_BYTES = int(2.0 * GIB)
+_EVAL_GPU_EXTERNAL_SAFETY_FRACTION = 0.55
+_EVAL_GPU_EXTERNAL_SCENARIO_MIB = 32
 _EVAL_MAX_GPU_BATCH_SIZE_AI = 384
+_EVAL_MAX_GPU_BATCH_SIZE_EXTERNAL = 384
 _EVAL_MAX_GPU_BATCH_SIZE_RULE = 512
 _EVAL_MAX_GPU_BATCH_SIZE = _EVAL_MAX_GPU_BATCH_SIZE_RULE
 _EVAL_MAX_CPU_AI_BATCH_SIZE = 4
 _EVAL_MAX_CPU_RULE_BATCH_SIZE = 8
+# Empirically calibrated on a 72-core WOMD v1.3.1 CPU sweep with vmax._cpu_eval_c:
+# external/rule bs=64 delivers 4,230 sc/s (9.2x faster than bs=4) with only
+# +125 MiB peak RSS (1,256 -> 1,380 MiB), while built-in JAX CPU AI policies
+# stay capped conservatively at <= 16 to avoid heavy CPU NN memory/cache pressure.
+_EVAL_MAX_CPU_NATIVE_AI_BATCH_SIZE = 16
+_EVAL_MAX_CPU_NATIVE_RULE_BATCH_SIZE = 64
+_EVAL_MAX_CPU_NATIVE_EXTERNAL_BATCH_SIZE = 64
 
 _TRAIN_GPU_BASE_OVERHEAD_BYTES = int(1.5 * GIB)
 _TRAIN_GPU_SAFETY_FRACTION = 0.60
@@ -74,24 +90,17 @@ class VMaxRuntimeConfig:
 
 def parse_auto_or_positive_int(value: Any, name: str = "value") -> int | str:
     """Parses an integer >= 1 or the ``'auto'`` sentinel (for CLI / Hydra)."""
+    if isinstance(value, str) and value.strip().lower() == AUTO:
+        return AUTO
     if isinstance(value, bool):
         raise ValueError(f"{name} must be a positive integer or {AUTO!r}, got {value!r}.")
-    if isinstance(value, str):
-        stripped = value.strip()
-        if stripped.lower() == AUTO:
-            return AUTO
-        try:
-            parsed = int(stripped)
-        except ValueError as exc:
-            raise ValueError(f"{name} must be a positive integer or {AUTO!r}, got {value!r}.") from exc
-        if parsed < 1:
-            raise ValueError(f"{name} must be >= 1 or {AUTO!r}, got {value!r}.")
-        return parsed
-    if isinstance(value, int):
-        if value < 1:
-            raise ValueError(f"{name} must be >= 1 or {AUTO!r}, got {value!r}.")
-        return value
-    raise ValueError(f"{name} must be a positive integer or {AUTO!r}, got {value!r}.")
+    try:
+        parsed = int(value.strip()) if isinstance(value, str) else value
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive integer or {AUTO!r}, got {value!r}.") from exc
+    if not isinstance(parsed, int) or parsed < 1:
+        raise ValueError(f"{name} must be >= 1 or {AUTO!r}, got {value!r}.")
+    return parsed
 
 
 def _parse_auto_or_bool(value: Any, name: str = "distributed") -> bool | str:
@@ -111,6 +120,24 @@ def _parse_auto_or_bool(value: Any, name: str = "distributed") -> bool | str:
 
 def _object_memory_scale(max_num_objects: int) -> float:
     return min(1.5, max(0.75, (max(1, int(max_num_objects)) / 64.0) * 0.35 + 0.65))
+
+
+def _has_vmax_cpu_eval_accelerator(env: Mapping[str, str] | None = None) -> bool:
+    """Detects native ``vmax._cpu_eval_c`` without importing JAX or CUDA."""
+    environ = os.environ if env is None else env
+    disabled = environ.get("VMAX_DISABLE_CPU_KERNELS", "").strip().lower()
+    if disabled in ("1", "true", "yes", "on"):
+        return False
+    if "vmax._cpu_eval_c" in sys.modules:
+        return sys.modules["vmax._cpu_eval_c"] is not None
+    pkg_dir = Path(__file__).resolve().parent
+    try:
+        return any(
+            (pkg_dir / f"_cpu_eval_c{suffix}").is_file()
+            for suffix in importlib.machinery.EXTENSION_SUFFIXES
+        )
+    except OSError:
+        return False
 
 
 def _clamp_eval_batch_to_scenarios(
@@ -144,10 +171,32 @@ def _resolve_eval_batch_size(
         return 1, False
 
     obj_scale = _object_memory_scale(max_num_objects)
-    is_ai = str(policy_type).strip().lower() == "ai"
+    norm_policy = str(policy_type).strip().lower()
+    is_external = norm_policy in ("external", "custom", "torch")
+    is_ai = norm_policy == "ai" or is_external
     if backend == "gpu" and hw.gpus:
-        base_mib = _EVAL_GPU_AI_SCENARIO_MIB if is_ai else _EVAL_GPU_RULE_SCENARIO_MIB
-        max_gpu_bs = _EVAL_MAX_GPU_BATCH_SIZE_AI if is_ai else _EVAL_MAX_GPU_BATCH_SIZE_RULE
+        if is_external:
+            cfg = (
+                _EVAL_GPU_EXTERNAL_SCENARIO_MIB,
+                _EVAL_MAX_GPU_BATCH_SIZE_EXTERNAL,
+                _EVAL_GPU_EXTERNAL_BASE_OVERHEAD_BYTES,
+                _EVAL_GPU_EXTERNAL_SAFETY_FRACTION,
+            )
+        elif is_ai:
+            cfg = (
+                _EVAL_GPU_AI_SCENARIO_MIB,
+                _EVAL_MAX_GPU_BATCH_SIZE_AI,
+                _EVAL_GPU_BASE_OVERHEAD_BYTES,
+                _EVAL_GPU_SAFETY_FRACTION,
+            )
+        else:
+            cfg = (
+                _EVAL_GPU_RULE_SCENARIO_MIB,
+                _EVAL_MAX_GPU_BATCH_SIZE_RULE,
+                _EVAL_GPU_BASE_OVERHEAD_BYTES,
+                _EVAL_GPU_SAFETY_FRACTION,
+            )
+        base_mib, max_gpu_bs, base_overhead, safety_frac = cfg
         rec = recommend_runtime_config(
             hardware=hw,
             backend="gpu",
@@ -155,24 +204,31 @@ def _resolve_eval_batch_size(
             max_num_objects=max_num_objects,
             include_sdc_paths=include_sdc_paths,
             per_scenario_vram_bytes=int(base_mib * MIB * obj_scale),
-            gpu_base_overhead_bytes=_EVAL_GPU_BASE_OVERHEAD_BYTES,
-            gpu_safety_fraction=_EVAL_GPU_SAFETY_FRACTION,
+            gpu_base_overhead_bytes=base_overhead,
+            gpu_safety_fraction=safety_frac,
             max_gpu_batch_size=max_gpu_bs,
         )
         return _clamp_eval_batch_to_scenarios(rec.batch_size, num_scenarios, "gpu"), False
 
     eff_cores = max(1, math.floor(hw.effective_cores))
-    max_cpu_bs = _EVAL_MAX_CPU_AI_BATCH_SIZE if is_ai else _EVAL_MAX_CPU_RULE_BATCH_SIZE
-    core_bs = _floor_power_of_2(max(1, eff_cores // (4 if is_ai else 2)), 1, max_cpu_bs)
-    ram_rec = recommend_runtime_config(
-        hardware=hw,
-        backend="cpu",
-        distributed=False,
+    if _has_vmax_cpu_eval_accelerator():
+        if is_external:
+            max_cpu_bs, div = _EVAL_MAX_CPU_NATIVE_EXTERNAL_BATCH_SIZE, 1
+        elif norm_policy == "ai":
+            max_cpu_bs, div = _EVAL_MAX_CPU_NATIVE_AI_BATCH_SIZE, 4
+        else:
+            max_cpu_bs, div = _EVAL_MAX_CPU_NATIVE_RULE_BATCH_SIZE, 1
+    else:
+        max_cpu_bs = _EVAL_MAX_CPU_AI_BATCH_SIZE if is_ai else _EVAL_MAX_CPU_RULE_BATCH_SIZE
+        div = 4 if is_ai else 2
+    core_bs = _floor_power_of_2(max(1, eff_cores // div), 1, max_cpu_bs)
+    scenario_host_bytes = estimate_scenario_host_bytes(
         max_num_objects=max_num_objects,
         include_sdc_paths=include_sdc_paths,
-        max_cpu_batch_size=max_cpu_bs,
     )
-    return _clamp_eval_batch_to_scenarios(min(core_bs, ram_rec.batch_size), num_scenarios, "cpu"), False
+    host_budget = max(64 * MIB, int(hw.available_ram_bytes * 0.25))
+    ram_bs = _floor_power_of_2(max(1, host_budget // max(1, scenario_host_bytes * 8)), 1, max_cpu_bs)
+    return _clamp_eval_batch_to_scenarios(min(core_bs, ram_bs), num_scenarios, "cpu"), False
 
 
 def _resolve_train_num_envs(
@@ -206,8 +262,15 @@ def _resolve_train_num_envs(
         )
         return min(_TRAIN_MAX_GPU_NUM_ENVS, max(1, rec.batch_dims[0])), False
 
+    # CPU training does not use waymaxFX's native C++ eval accelerator; disable
+    # its batch boost so standalone and linked modes produce identical num_envs.
+    train_hw = (
+        dataclasses.replace(hw, cpu_eval_accelerator_available=False)
+        if hasattr(hw, "cpu_eval_accelerator_available")
+        else hw
+    )
     ram_rec = recommend_runtime_config(
-        hardware=hw,
+        hardware=train_hw,
         backend="cpu",
         distributed=False,
         batch_dims=(AUTO, ep_per_epoch),
@@ -216,6 +279,57 @@ def _resolve_train_num_envs(
         max_cpu_batch_size=_TRAIN_MAX_CPU_NUM_ENVS * ep_per_epoch,
     )
     return min(_TRAIN_MAX_CPU_NUM_ENVS, max(1, ram_rec.batch_dims[0])), False
+
+
+def _self_jax_pool_free_bytes(num_gpus: int) -> list[int]:
+    """Return unallocated bytes inside this process's already-initialized JAX GPU BFC pools."""
+    reclaim = [0] * num_gpus
+    jax_mod = sys.modules.get("jax")
+    xb = getattr(getattr(jax_mod, "_src", None), "xla_bridge", None)
+    if (
+        jax_mod is None
+        or xb is None
+        or not callable(getattr(xb, "backends_are_initialized", None))
+        or not xb.backends_are_initialized()
+        or not any(k in getattr(xb, "_backends", {}) for k in ("cuda", "gpu"))
+    ):
+        return reclaim
+    try:
+        for i, dev in enumerate(jax_mod.local_devices(backend="gpu")[:num_gpus]):
+            stats = dev.memory_stats() or {}
+            reclaim[i] = max(0, int(stats.get("pool_bytes", 0)) - int(stats.get("bytes_in_use", 0)))
+    except Exception:
+        pass
+    return reclaim
+
+
+def _self_torch_cache_free_bytes(num_gpus: int) -> list[int]:
+    """Return unallocated bytes inside this process's already-initialized PyTorch CUDA caching allocator."""
+    reclaim = [0] * num_gpus
+    cuda_mod = getattr(sys.modules.get("torch"), "cuda", None)
+    if cuda_mod is None or not (callable(getattr(cuda_mod, "is_initialized", None)) and cuda_mod.is_initialized()):
+        return reclaim
+    try:
+        for i in range(min(num_gpus, int(cuda_mod.device_count()))):
+            reclaim[i] = max(0, int(cuda_mod.memory_reserved(i)) - int(cuda_mod.memory_allocated(i)))
+    except Exception:
+        pass
+    return reclaim
+
+
+def _adjust_hardware_for_self_allocators(hw: HardwareProfile) -> HardwareProfile:
+    """Credit free pool headroom owned by this process's already-initialized JAX/PyTorch allocators."""
+    if not hw.gpus:
+        return hw
+    n = len(hw.gpus)
+    free_extra = [j + t for j, t in zip(_self_jax_pool_free_bytes(n), _self_torch_cache_free_bytes(n), strict=True)]
+    if not any(free_extra):
+        return hw
+    new_gpus = tuple(
+        dataclasses.replace(g, free_vram_bytes=min(g.total_vram_bytes, g.free_vram_bytes + extra))
+        for g, extra in zip(hw.gpus, free_extra, strict=True)
+    )
+    return dataclasses.replace(hw, gpus=new_gpus)
 
 
 def recommend_vmax_runtime_config(
@@ -238,7 +352,7 @@ def recommend_vmax_runtime_config(
     use_cache: bool = False,
 ) -> VMaxRuntimeConfig:
     """Computes conservative hardware-adaptive ceilings for V-MaxFX eval & training."""
-    hw = detect_hardware(use_cache=use_cache) if hardware is None else hardware
+    hw = _adjust_hardware_for_self_allocators(detect_hardware(use_cache=use_cache)) if hardware is None else hardware
     base_rec = recommend_runtime_config(
         hardware=hw,
         backend=backend,

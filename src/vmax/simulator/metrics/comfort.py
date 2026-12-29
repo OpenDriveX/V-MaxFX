@@ -70,7 +70,14 @@ class ComfortMetric(abstract_metric.AbstractMetric):
         """Compute the comfort metric for the simulation."""
         sdc_traj = _extract_sdc_past_traj(simulator_state)
         kin = _compute_comfort_kinematics(sdc_traj, constants.TIME_DELTA)
-        return self._metric_from_kinematics(kin, jnp.all(sdc_traj.valid))
+        res = self._metric_from_kinematics(kin, jnp.all(sdc_traj.valid))
+        if _mode.is_math_exact():
+            has_sdc = jnp.any(simulator_state.object_metadata.is_sdc)
+            return abstract_metric.MetricResult.create_and_validate(
+                jnp.where(has_sdc, res.value, jnp.float32(0.0)),
+                res.valid & has_sdc,
+            )
+        return res
 
     def _metric_from_kinematics(self, kin, valid) -> abstract_metric.MetricResult:
         lateral_accel, long_accel, long_jerk, yaw_rate, yaw_accel = kin

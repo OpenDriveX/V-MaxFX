@@ -50,6 +50,27 @@ class NoisyInitWrapper(wrappers.Wrapper):
             (state, noisy_state, rng_key, nb_iter),
         )
 
+        # Fall back cleanly to unperturbed reset if all noisy attempts terminated.
+        failed = noisy_state.done
+
+        def _select_fallback(a, b):
+            if hasattr(a, "ndim") and hasattr(failed, "ndim") and a.ndim > failed.ndim:
+                cond = jnp.reshape(failed, failed.shape + (1,) * (a.ndim - failed.ndim))
+            else:
+                cond = failed
+            return jnp.where(cond, a, b)
+
+        noisy_state = jax.tree.map(_select_fallback, state, noisy_state)
+
+        # Reset episode step/reward counters so downstream evaluation buffers start at 0.
+        if isinstance(noisy_state.info, dict):
+            new_info = dict(noisy_state.info)
+            if "steps" in new_info:
+                new_info["steps"] = jnp.zeros_like(new_info["steps"])
+            if "rewards" in new_info:
+                new_info["rewards"] = jnp.zeros_like(new_info["rewards"])
+            noisy_state = noisy_state.replace(info=new_info)
+
         return noisy_state
 
     def _sample_noisy_initial_action(self, carry) -> "wrappers.EnvTransition":
@@ -102,7 +123,14 @@ class NoisyInitWrapper(wrappers.Wrapper):
         action_steer = jax.random.uniform(key=subkey_steer, shape=(1,), minval=bound_steer_min, maxval=bound_steer_max)
 
         actions = jnp.concat([action_accel, action_steer])
-        # actions = jnp.expand_dims(actions, axis=0) # TO ADD in EVAL
+        act_spec = self.action_spec()
+        act_data_spec = getattr(act_spec, "data", act_spec)
+        act_shape = getattr(act_data_spec, "shape", ())
+        act_dim = int(act_shape[-1]) if act_shape else 2
+        if act_dim > 2:
+            actions = jnp.concat([actions, jnp.zeros((act_dim - 2,), dtype=actions.dtype)])
+        elif act_dim < 2:
+            actions = actions[:act_dim]
         actions = datatypes.Action(data=actions, valid=jnp.ones_like(actions[..., 0:1], dtype=jnp.bool_))
         actions.validate()
 

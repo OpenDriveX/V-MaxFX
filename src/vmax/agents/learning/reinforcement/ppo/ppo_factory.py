@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import optax
 
 from vmax.agents import datatypes, networks
+from vmax.agents.learning._common import make_action_distribution
 from vmax.agents.pipeline import pmap
 
 
@@ -147,10 +148,7 @@ def make_networks(
         An instance of PPONetworks.
 
     """
-    if "gaussian" in network_config["action_distribution"]:
-        parametric_action_distribution = networks.NormalTanhDistribution(event_size=action_size)
-    elif "beta" in network_config["action_distribution"]:
-        parametric_action_distribution = networks.BetaDistribution(event_size=action_size)
+    parametric_action_distribution = make_action_distribution(network_config, action_size)
 
     output_size = parametric_action_distribution.param_size
 

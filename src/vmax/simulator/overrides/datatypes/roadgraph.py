@@ -32,13 +32,14 @@ def rotate_rectangle(rectangle: jnp.ndarray, yaw: jnp.ndarray) -> jnp.ndarray:
         Array of rotated rectangle coordinates.
 
     """
-    rot_matrix = jnp.array(
-        [
-            [jnp.cos(yaw), -jnp.sin(yaw)],
-            [jnp.sin(yaw), jnp.cos(yaw)],
-        ],
-    )
-    return jnp.dot(rectangle, rot_matrix)
+    yaw_arr = jnp.asarray(yaw)
+    c = jnp.cos(yaw_arr)
+    s = jnp.sin(yaw_arr)
+    # Row-vector CCW rotation matrix R^T = [[cos, sin], [-sin, cos]] with shape (*yaw.shape, 2, 2).
+    row0 = jnp.stack([c, s], axis=-1)
+    row1 = jnp.stack([-s, c], axis=-1)
+    rot_t = jnp.stack([row0, row1], axis=-2)
+    return jnp.matmul(rectangle, rot_t)
 
 
 def points_in_rectangle(points: jnp.ndarray, rectangle: jnp.ndarray) -> jnp.ndarray:

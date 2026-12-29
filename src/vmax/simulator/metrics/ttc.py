@@ -44,9 +44,45 @@ class TimeToCollisionMetric(abstract_metric.AbstractMetric):
         ttc = jnp.where(is_ahead, ttc, _TIME_HORIZON)
 
         value = jnp.min(ttc)
+        if _mode.is_math_exact():
+            has_sdc = jnp.any(simulator_state.object_metadata.is_sdc)
+            value = jnp.where(has_sdc, value, jnp.float32(_TIME_HORIZON))
         valid = jnp.ones_like(value, dtype=bool)
 
         return abstract_metric.MetricResult.create_and_validate(value, valid)
+
+    def _compute_from_arrays(
+        self,
+        x: jax.Array,
+        y: jax.Array,
+        vx: jax.Array,
+        vy: jax.Array,
+        yaw: jax.Array,
+        length: jax.Array,
+        hl: jax.Array,
+        hw: jax.Array,
+        cb: jax.Array,
+        sb: jax.Array,
+        valid_1d: jax.Array,
+        sdc_index: int | jax.Array,
+        dt: float = constants.TIME_DELTA,
+        time_horizon: float = _TIME_HORIZON,
+    ) -> abstract_metric.MetricResult:
+        """Compute TTC reusing pre-sliced current-step kinematics and trig values."""
+        ttc = self._compute_ttc_arrays(
+            x, y, vx, vy, hl, hw, cb, sb, valid_1d, sdc_index, dt=dt, time_horizon=time_horizon,
+        )
+        ego_yaw = yaw[sdc_index]
+        ego_length = length[sdc_index]
+        agents_xy = jnp.stack([x, y], axis=-1)
+        ego_direction = jnp.array([cb[sdc_index], sb[sdc_index]])
+        ego_rear_axle = agents_xy[sdc_index] - (ego_length * 0.4) * ego_direction
+        is_ahead = utils.is_agent_ahead(ego_rear_axle, ego_yaw, agents_xy)
+
+        ttc = jnp.where(is_ahead, ttc, time_horizon)
+        value = jnp.min(ttc)
+        valid_out = jnp.ones_like(value, dtype=bool)
+        return abstract_metric.MetricResult.create_and_validate(value, valid_out)
 
     def _compute_ttc(
         self,
@@ -65,21 +101,38 @@ class TimeToCollisionMetric(abstract_metric.AbstractMetric):
         hw = 0.5 * jnp.abs(current_traj.width[:, 0])
         valid = current_traj.valid  # (N, 1)
         valid_1d = valid[:, 0]
+        cb = jnp.cos(yaw)
+        sb = jnp.sin(yaw)
+        ttc = self._compute_ttc_arrays(
+            x, y, vx, vy, hl, hw, cb, sb, valid_1d, sdc_index, dt=dt, time_horizon=time_horizon,
+        )
+        return ttc, valid
 
+    def _compute_ttc_arrays(
+        self,
+        x: jax.Array,
+        y: jax.Array,
+        vx: jax.Array,
+        vy: jax.Array,
+        hl: jax.Array,
+        hw: jax.Array,
+        cb: jax.Array,
+        sb: jax.Array,
+        valid_1d: jax.Array,
+        sdc_index: int | jax.Array,
+        dt: float = 0.1,
+        time_horizon: float = 5.0,
+    ) -> jax.Array:
+        """Core O(N) TTC computation on pre-extracted 1D arrays."""
         # Ego properties (scalar)
         xa = x[sdc_index]
         ya = y[sdc_index]
         vxa = vx[sdc_index]
         vya = vy[sdc_index]
-        yawa = yaw[sdc_index]
         hla = hl[sdc_index]
         hwa = hw[sdc_index]
-        ca = jnp.cos(yawa)
-        sa = jnp.sin(yawa)
-
-        # Other objects properties (N,)
-        cb = jnp.cos(yaw)
-        sb = jnp.sin(yaw)
+        ca = cb[sdc_index]
+        sa = sb[sdc_index]
 
         # Time-invariant SAT radii for the 4 separating axes
         r_cc = jnp.abs(ca * cb + sa * sb)
@@ -134,9 +187,9 @@ class TimeToCollisionMetric(abstract_metric.AbstractMetric):
                 jnp.float32(time_horizon),
                 jnp.minimum(jnp.minimum(hi1, hi2), jnp.minimum(hi3, hi4)),
             )
-            collides = (t_enter <= t_exit) & not_self & valid_1d
-            ttc = jnp.where(collides, t_enter, jnp.float32(time_horizon))
-            return ttc, valid
+            nonzero_dims = (hl > 0) & (hw > 0) & (hla > 0) & (hwa > 0)
+            collides = (t_enter <= t_exit) & not_self & valid_1d & nonzero_dims
+            return jnp.where(collides, t_enter, jnp.float32(time_horizon))
 
         # algo_exact: exact discrete time-grid SAT evaluation on (N, T)
         timesteps = jnp.arange(0, time_horizon, dt)[None, :]  # (1, T)
@@ -153,9 +206,7 @@ class TimeToCollisionMetric(abstract_metric.AbstractMetric):
         first_collisions = jnp.argmax(sdc_collisions, axis=1)
 
         ttc = dt * first_collisions.astype(jnp.float32)
-        ttc = jnp.where(is_gonna_collide, ttc, time_horizon)
-
-        return ttc, valid
+        return jnp.where(is_gonna_collide, ttc, time_horizon)
 
     def _only_ahead_agents(self, current_traj: datatypes.Trajectory, sdc_index: int):
         """Filter agents that are ahead of the ego vehicle."""

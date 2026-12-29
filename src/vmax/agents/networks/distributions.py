@@ -110,7 +110,7 @@ class NormalDistribution:
         return self.loc
 
     def log_prob(self, x):
-        log_unnormalized = -0.5 * jnp.square(x / self.scale - self.loc / self.scale)
+        log_unnormalized = -0.5 * jnp.square((x - self.loc) / self.scale)
         log_normalization = 0.5 * jnp.log(2.0 * jnp.pi) + jnp.log(self.scale)
 
         return log_unnormalized - log_normalization
@@ -132,7 +132,9 @@ class TanhBijector:
         return jnp.arctanh(y)
 
     def forward_log_det_jacobian(self, x):
-        return 2.0 * (jnp.log(2.0) - x - jax.nn.softplus(-2.0 * x))
+        # log(1 - tanh^2(x)) is even in x; using |x| avoids (+inf - inf) = NaN at x = -inf.
+        ax = jnp.abs(x)
+        return 2.0 * (jnp.log(2.0) - ax - jax.nn.softplus(-2.0 * ax))
 
 
 class NormalTanhDistribution(ParametricDistribution):
@@ -177,49 +179,45 @@ class AffineBijector:
 
 
 class Beta:
-    def __init__(self, alpha, beta):
+    def __init__(self, alpha, beta, key=None):
         self.alpha = alpha
         self.beta = beta
-        self.key = jax.random.PRNGKey(0)
+        self._key = jax.random.PRNGKey(0) if key is None else key
         self.epsilon = 1e-6
-
-    def generate_key(self):
-        self.key, subkey = jax.random.split(self.key)
-
-        return subkey
 
     def sample(self, seed):
         sample = jax.random.beta(seed, self.alpha, self.beta, shape=self.alpha.shape)
 
         return jnp.clip(sample, self.epsilon, 1.0 - self.epsilon)
 
-    def mode(self):
+    def mode(self, key=None):
         # default value should not be used
         default = 0.5
-        # returnning a value of 1 or 0 will cause the log_prob to return -inf
+        # returning a value of 1 or 0 will cause the log_prob to return -inf
         epsilon = 1e-6
 
-        # case if alpha, beta > 1
-        mask = (self.alpha > 1) & (self.beta > 1)
-        mode = jnp.where(mask, (self.alpha - 1) / (self.alpha + self.beta - 2), 0.5)
+        # case if alpha, beta > 1 (double-where keeps backward gradients finite at alpha=beta=1)
+        mask_uni = (self.alpha > 1.0) & (self.beta > 1.0)
+        safe_denom = jnp.where(mask_uni, self.alpha + self.beta - 2.0, 1.0)
+        mode = jnp.where(mask_uni, (self.alpha - 1.0) / safe_denom, 0.5)
 
         # case if alpha = beta = 1 (uniform distribution)
-        mask = (self.alpha == 1) & (self.beta == 1)
+        mask = (self.alpha == 1.0) & (self.beta == 1.0)
         mode = jnp.where(mask, default, mode)
 
         # case if alpha >= 1, beta <= 1, alpha != beta
-        mask = (self.alpha >= 1) & (self.beta <= 1) & (self.alpha != self.beta)
+        mask = (self.alpha >= 1.0) & (self.beta <= 1.0) & (self.alpha != self.beta)
         mode = jnp.where(mask, 1.0 - epsilon, mode)
 
         # case if alpha <= 1, beta >= 1, alpha != beta
-        mask = (self.alpha <= 1) & (self.beta >= 1) & (self.alpha != self.beta)
+        mask = (self.alpha <= 1.0) & (self.beta >= 1.0) & (self.alpha != self.beta)
         mode = jnp.where(mask, epsilon, mode)
 
         # case if alpha, beta < 1 (u shape distribution with 2 modes 0 and 1)
-        mask = (self.alpha < 1) & (self.beta < 1)
-        key = self.generate_key()
-        bernouilli = jax.random.bernoulli(key, 0.5, shape=self.alpha.shape)
-        bernouilli = jnp.where(bernouilli == 1, 1 - epsilon, epsilon)
+        mask = (self.alpha < 1.0) & (self.beta < 1.0)
+        rng_key = self._key if key is None else key
+        bernouilli = jax.random.bernoulli(rng_key, 0.5, shape=self.alpha.shape)
+        bernouilli = jnp.where(bernouilli == 1, 1.0 - epsilon, epsilon)
         mode = jnp.where(mask, bernouilli, mode)
 
         return mode
@@ -227,8 +225,13 @@ class Beta:
     def log_prob(self, x):
         x = jnp.asarray(x, dtype=jnp.float32)
         out_of_bounds = (x < 0.0) | (x > 1.0)
-        log_x = jnp.where((self.alpha == 1.0) & (x == 0.0), 0.0, (self.alpha - 1.0) * jnp.log(x))
-        log_1mx = jnp.where((self.beta == 1.0) & (x == 1.0), 0.0, (self.beta - 1.0) * jnp.log1p(-x))
+        zero_x_case = (self.alpha == 1.0) & (x == 0.0)
+        one_x_case = (self.beta == 1.0) & (x == 1.0)
+        # Double-where prevents NaN reverse-mode gradients through log(0) in unselected branches.
+        safe_x_log = jnp.where(zero_x_case | out_of_bounds, 1.0, x)
+        safe_x_log1p = jnp.where(one_x_case | out_of_bounds, 0.0, x)
+        log_x = jnp.where(zero_x_case, 0.0, (self.alpha - 1.0) * jnp.log(safe_x_log))
+        log_1mx = jnp.where(one_x_case, 0.0, (self.beta - 1.0) * jnp.log1p(-safe_x_log1p))
         lp = log_x + log_1mx - jax.scipy.special.betaln(self.alpha, self.beta)
         return jnp.where(out_of_bounds, jnp.nan, lp)
 

@@ -15,6 +15,7 @@ from flax import linen as nn
 from vmax import mode as _mode
 from vmax.agents import datatypes
 from vmax.agents.networks import encoders
+from vmax.agents.networks.encoders.embedding_utils import encode_five_modalities
 
 
 _MODALITY_ATTN_NAMES = (
@@ -39,6 +40,14 @@ def _ff_apply(x: jax.Array, params: dict, dtype: jnp.dtype) -> jax.Array:
     return _dense_apply(x, params["Dense_1"], dtype)
 
 
+def _use_mvo_reassoc(n_k: int, d_ctx: int, num_latents: int, heads: int, head_features: int, d_out: int) -> bool:
+    """Return True when ((attn @ ctx) @ (W_v @ W_o)) strictly cuts FLOPs and eliminates V materialization."""
+    dim = heads * head_features
+    old_flops = (n_k * d_ctx + num_latents * n_k + num_latents * d_out) * dim
+    new_flops = (n_k + d_out) * num_latents * heads * d_ctx
+    return new_flops < old_flops
+
+
 def _cross_attn_unbatched_q(
     latents: jax.Array,
     ctx: jax.Array,
@@ -48,10 +57,11 @@ def _cross_attn_unbatched_q(
     head_features: int,
     dtype: jnp.dtype,
 ) -> jax.Array:
-    """Cross-attention with unbatched latent Q and optimal K/Q reassociation without concat copies."""
+    """Cross-attention with unbatched latent Q and optimal K/Q and V/O algebraic reassociation."""
     bs, n_k, d_ctx = ctx.shape[0], ctx.shape[1], ctx.shape[2]
     num_latents = latents.shape[0]
     dim = heads * head_features
+    d_out = params["Dense_3"]["kernel"].shape[-1]
     scale = jnp.asarray(head_features**-0.5, dtype)
 
     latents = latents.astype(dtype)
@@ -76,6 +86,26 @@ def _cross_attn_unbatched_q(
     if mask_k is not None:
         sim = jnp.where(mask_k[:, None, None, :], sim, jnp.finfo(jnp.float32).min)
     attn = nn.softmax(sim, axis=-1).astype(dtype)
+
+    # Exact algebraic reassociation: (attn @ (ctx @ W_v)) @ W_o == (attn @ ctx) @ (W_v @ W_o).
+    # Eliminates materializing and transposing (B, n_k, H*D_h) V when n_k is large (e.g. rg=200, early=280).
+    if _use_mvo_reassoc(n_k, d_ctx, num_latents, heads, head_features, d_out):
+        w_o = params["Dense_3"]["kernel"].astype(dtype).reshape(heads, head_features, d_out)
+        m_vo = jnp.einsum("d h c, h c o -> h d o", w_v.reshape(d_ctx, heads, head_features), w_o).reshape(
+            heads * d_ctx,
+            d_out,
+        )
+        agg = jax.lax.batch_matmul(attn.reshape(bs, heads * num_latents, n_k), ctx).reshape(
+            bs,
+            heads,
+            num_latents,
+            d_ctx,
+        )
+        y = jnp.dot(jnp.swapaxes(agg, 1, 2).reshape(bs, num_latents, heads * d_ctx), m_vo)
+        if "bias" in params["Dense_3"]:
+            y = y + params["Dense_3"]["bias"].astype(dtype)
+        return y
+
     v = jnp.dot(ctx, w_v).reshape(bs, n_k, heads, head_features)
     out = jnp.einsum("b h i j, b j h d -> b i h d", attn, v).reshape(bs, num_latents, dim)
     return _dense_apply(out, params["Dense_3"], dtype)
@@ -88,15 +118,20 @@ def _self_attn_direct(
     head_features: int,
     dtype: jnp.dtype,
 ) -> jax.Array:
-    """Self-attention with direct contiguous Q/K/V GEMMs (no QKV concat/slice copies)."""
+    """Self-attention with single fused QKV GEMM across FP32, FP16, and BF16."""
     bs, seq_len = x.shape[0], x.shape[1]
     dim = heads * head_features
     scale = jnp.asarray(head_features**-0.5, dtype)
 
     x = x.astype(dtype)
-    q = jnp.dot(x, params["Dense_0"]["kernel"].astype(dtype)).reshape(bs, seq_len, heads, head_features) * scale
-    k = jnp.dot(x, params["Dense_1"]["kernel"].astype(dtype)).reshape(bs, seq_len, heads, head_features)
-    v = jnp.dot(x, params["Dense_2"]["kernel"].astype(dtype)).reshape(bs, seq_len, heads, head_features)
+    wqkv = jnp.concatenate(
+        [params["Dense_0"]["kernel"], params["Dense_1"]["kernel"], params["Dense_2"]["kernel"]],
+        axis=-1,
+    ).astype(dtype)
+    q, k, v = jnp.split(jnp.dot(x, wqkv), 3, axis=-1)
+    q = q.reshape(bs, seq_len, heads, head_features) * scale
+    k = k.reshape(bs, seq_len, heads, head_features)
+    v = v.reshape(bs, seq_len, heads, head_features)
 
     sim = jnp.einsum("b i h d, b j h d -> b h i j", q, k).astype(jnp.float32)
     attn = nn.softmax(sim, axis=-1).astype(dtype)
@@ -169,30 +204,15 @@ def _batched_self_attn(
     dim = heads * head_features
     scale = jnp.asarray(head_features**-0.5, dtype)
     x = x.astype(dtype)
-    q = (
-        jax.lax.dot_general(x, params["Dense_0"]["kernel"].astype(dtype), (((3,), (1,)), ((0,), (0,)))).reshape(
-            num_mod,
-            bs,
-            seq_len,
-            heads,
-            head_features,
-        )
-        * scale
-    )
-    k = jax.lax.dot_general(x, params["Dense_1"]["kernel"].astype(dtype), (((3,), (1,)), ((0,), (0,)))).reshape(
-        num_mod,
-        bs,
-        seq_len,
-        heads,
-        head_features,
-    )
-    v = jax.lax.dot_general(x, params["Dense_2"]["kernel"].astype(dtype), (((3,), (1,)), ((0,), (0,)))).reshape(
-        num_mod,
-        bs,
-        seq_len,
-        heads,
-        head_features,
-    )
+    wqkv = jnp.concatenate(
+        [params["Dense_0"]["kernel"], params["Dense_1"]["kernel"], params["Dense_2"]["kernel"]],
+        axis=-1,
+    ).astype(dtype)
+    qkv = jax.lax.dot_general(x, wqkv, (((3,), (1,)), ((0,), (0,))))
+    q, k, v = jnp.split(qkv, 3, axis=-1)
+    q = q.reshape(num_mod, bs, seq_len, heads, head_features) * scale
+    k = k.reshape(num_mod, bs, seq_len, heads, head_features)
+    v = v.reshape(num_mod, bs, seq_len, heads, head_features)
     sim = jnp.einsum("m b i h d, m b j h d -> m b h i j", q, k).astype(jnp.float32)
     attn = nn.softmax(sim, axis=-1).astype(dtype)
     ao = jnp.einsum("m b h i j, m b j h d -> m b i h d", attn, v).reshape(num_mod, bs, seq_len, dim)
@@ -208,10 +228,11 @@ def _run_batched_modality_attentions(
     head_features: int,
     dtype: jnp.dtype,
 ) -> jax.Array:
-    """Batch latent Q/K reassociation, output projections, and FF/self-attn blocks across all 5 modalities."""
+    """Batch latent Q/K reassociation, V/O reassociation, output projections, and FF/self-attn blocks."""
     bs = encs[0].shape[0]
     d_ctx = encs[0].reshape(bs, encs[0].shape[1], -1).shape[-1]
     dim = heads * head_features
+    d_out = mod_params[0]["attn_0"]["Dense_3"]["kernel"].shape[-1]
     scale = jnp.asarray(head_features**-0.5, dtype)
     num_mod = len(mod_params)
 
@@ -237,7 +258,9 @@ def _run_batched_modality_attentions(
         else None
     )
 
-    attn_raw_outs = []
+    projected_outs: dict[int, jax.Array] = {}
+    std_indices: list[int] = []
+    std_raw_outs: list[jax.Array] = []
     for m_idx, (enc, m) in enumerate(zip(encs, masks, strict=True)):
         ctx = enc.reshape(bs, enc.shape[1], -1).astype(dtype)
         n_k = ctx.shape[1]
@@ -252,13 +275,36 @@ def _run_batched_modality_attentions(
         if m is not None:
             sim = jnp.where(m[:, None, None, :], sim, jnp.finfo(jnp.float32).min)
         attn = nn.softmax(sim, axis=-1).astype(dtype)
-        v = jnp.dot(ctx, wv_stack[m_idx]).reshape(bs, n_k, heads, head_features)
-        attn_raw_outs.append(jnp.einsum("b h i j, b j h d -> b i h d", attn, v).reshape(bs, num_latents, dim))
 
-    # Single batched Dense_3 output projection + FF + self-attn via direct dot_general.
-    attn_raw_stack = jnp.stack(attn_raw_outs, axis=0)  # [5, B, L, dim]
-    out_proj_params = _stack_param_trees([p["attn_0"]["Dense_3"] for p in mod_params])
-    cross_stack = _batched_dense(attn_raw_stack, out_proj_params, dtype)
+        if _use_mvo_reassoc(n_k, d_ctx, num_latents, heads, head_features, d_out):
+            d3 = mod_params[m_idx]["attn_0"]["Dense_3"]
+            w_o = d3["kernel"].astype(dtype).reshape(heads, head_features, d_out)
+            m_vo = jnp.einsum("d h c, h c o -> h d o", wv_stack[m_idx].reshape(d_ctx, heads, head_features), w_o)
+            agg = jax.lax.batch_matmul(attn.reshape(bs, heads * num_latents, n_k), ctx).reshape(
+                bs,
+                heads,
+                num_latents,
+                d_ctx,
+            )
+            y = jnp.dot(
+                jnp.swapaxes(agg, 1, 2).reshape(bs, num_latents, heads * d_ctx),
+                m_vo.reshape(heads * d_ctx, d_out),
+            )
+            if "bias" in d3:
+                y = y + d3["bias"].astype(dtype)
+            projected_outs[m_idx] = y
+        else:
+            v = jnp.dot(ctx, wv_stack[m_idx]).reshape(bs, n_k, heads, head_features)
+            std_indices.append(m_idx)
+            std_raw_outs.append(jnp.einsum("b h i j, b j h d -> b i h d", attn, v).reshape(bs, num_latents, dim))
+
+    if std_indices:
+        std_out_params = _stack_param_trees([mod_params[i]["attn_0"]["Dense_3"] for i in std_indices])
+        std_proj = _batched_dense(jnp.stack(std_raw_outs, axis=0), std_out_params, dtype)
+        for pos, m_idx in enumerate(std_indices):
+            projected_outs[m_idx] = std_proj[pos]
+
+    cross_stack = jnp.stack([projected_outs[i] for i in range(num_mod)], axis=0)  # [5, B, L, D]
 
     rz0 = jnp.stack([p["rezero_0"]["scale"].astype(dtype) for p in mod_params], axis=0)  # [5, 1]
     lat_b = lat_stack[:, None, :, :] + rz0[:, None, None, :] * cross_stack  # [5, B, L, D]
@@ -392,110 +438,18 @@ class WayformerEncoder(nn.Module):
 
     @nn.compact
     def __call__(self, obs: jax.Array) -> jax.Array:
-        """Forward pass of the Wayformer encoder.
-
-        Args:
-            obs: Input observation tensor.
-
-        Returns:
-            Output encoded tensor.
-
-        """
-        features, masks = self.unflatten_fn(obs)
-
-        sdc_traj_features, other_traj_features, rg_features, tl_features, gps_path_features = features
-        sdc_traj_valid_mask, other_traj_valid_mask, rg_valid_mask, tl_valid_mask = masks
-
-        num_objects, timestep_agent = other_traj_features.shape[-3:-1]
-        num_roadgraph = rg_features.shape[-2]
-        target_len = gps_path_features.shape[-2]
-        num_light, timestep_tl = tl_features.shape[-3:-1]
-
-        # Latent encoding - Projection (Page 3 paper)
-        # We found the simple transformation Projection(xi) = relu(Wxi + b)
-        # Latent encoding
-        sdc_traj_encoding = encoders.build_mlp_embedding(
-            sdc_traj_features,
-            self.dk,
-            self.embedding_layer_sizes,
-            self.embedding_activation,
-            "sdc_traj_enc",
-        )
-        other_traj_encoding = encoders.build_mlp_embedding(
-            other_traj_features,
-            self.dk,
-            self.embedding_layer_sizes,
-            self.embedding_activation,
-            "other_traj_enc",
-        )
-        rg_encoding = encoders.build_mlp_embedding(
-            rg_features,
-            self.dk,
-            self.embedding_layer_sizes,
-            self.embedding_activation,
-            "rg_enc",
-        )
-        tl_encoding = encoders.build_mlp_embedding(
-            tl_features,
-            self.dk,
-            self.embedding_layer_sizes,
-            self.embedding_activation,
-            "tl_enc",
-        )
-        gps_path_encoding = encoders.build_mlp_embedding(
-            gps_path_features,
-            self.dk,
-            self.embedding_layer_sizes,
-            self.embedding_activation,
-            "gps_path_enc",
-        )
-
-        # Positional Encoding - Page 3 paper (cast to compute_dtype; master params stay FP32)
+        """Forward pass of the Wayformer encoder."""
         compute_dtype = _mode.get_compute_dtype()
-        sdc_traj_encoding += jnp.expand_dims(
-            self.param("sdc_traj_pe", init.normal(), (1, timestep_agent, self.dk)).astype(compute_dtype),
-            0,
-        )
-        other_traj_encoding += jnp.expand_dims(
-            self.param("other_traj_pe", init.normal(), (num_objects, timestep_agent, self.dk)).astype(compute_dtype),
-            0,
-        )
-        rg_encoding += jnp.expand_dims(
-            self.param("rg_pe", init.normal(), (num_roadgraph, self.dk)).astype(compute_dtype),
-            0,
-        )
-        tl_encoding += jnp.expand_dims(
-            self.param("tj_pe", init.normal(), (num_light, timestep_tl, self.dk)).astype(compute_dtype),
-            0,
-        )
-        gps_path_encoding += jnp.expand_dims(
-            self.param("gps_path_pe", init.normal(), (target_len, self.dk)).astype(compute_dtype),
-            0,
+        encs, masks = encode_five_modalities(
+            self,
+            obs,
+            self.unflatten_fn,
+            self.dk,
+            self.embedding_layer_sizes,
+            self.embedding_activation,
+            add_temporal_pe=True,
         )
 
-        # Temporal Encoding
-        temp_pe_agents = self.param("temp_pe_agents", init.normal(), (timestep_agent,)).astype(compute_dtype)
-        temp_pe_tl = self.param("temp_pe_tl", init.normal(), (timestep_tl,)).astype(compute_dtype)
-        sdc_traj_encoding += temp_pe_agents[None, None, :, None]
-        other_traj_encoding += temp_pe_agents[None, None, :, None]
-        tl_encoding += temp_pe_tl[None, None, :, None]
-
-        # Rearrange embeddings with temporal dim
-        sdc_traj_encoding = sdc_traj_encoding.reshape(sdc_traj_encoding.shape[0], -1, sdc_traj_encoding.shape[-1])
-        other_traj_encoding = other_traj_encoding.reshape(
-            other_traj_encoding.shape[0],
-            -1,
-            other_traj_encoding.shape[-1],
-        )
-        tl_encoding = tl_encoding.reshape(tl_encoding.shape[0], -1, tl_encoding.shape[-1])
-
-        # Masks
-        sdc_traj_valid_mask = sdc_traj_valid_mask.reshape(sdc_traj_valid_mask.shape[0], -1)
-        other_traj_valid_mask = other_traj_valid_mask.reshape(other_traj_valid_mask.shape[0], -1)
-        tl_valid_mask = tl_valid_mask.reshape(tl_valid_mask.shape[0], -1)
-        gps_path_mask = jnp.ones(gps_path_encoding.shape[:-1])
-
-        # Only self attention mechanism in wayformer
         self_attn = partial(
             WayformerAttention,
             num_latents=self.num_latents,
@@ -519,103 +473,30 @@ class WayformerEncoder(nn.Module):
             )
         )
 
-        # Early Fusion - fuse after attention for all types of features
         if self.fusion_type == "early":
-            # Concat the embeddings then apply self attention on the input concatenated
-            concat_embeddings = jnp.concatenate(
-                [sdc_traj_encoding, other_traj_encoding, rg_encoding, tl_encoding, gps_path_encoding],
-                axis=1,
-            )
-            concat_masks = jnp.concatenate(
-                [
-                    sdc_traj_valid_mask,
-                    other_traj_valid_mask,
-                    rg_valid_mask,
-                    tl_valid_mask,
-                    gps_path_mask,
-                ],
-                axis=1,
-            )
             output = self_attn(depth=self.attention_depth, name="concat_attention")(
-                concat_embeddings,
-                concat_masks,
+                jnp.concatenate(encs, axis=1),
+                jnp.concatenate(masks, axis=1),
             )
-
-        elif self.fusion_type == "late":
+        else:
+            mod_masks = (*masks[:4], None)
             if use_batched_modalities:
                 lat_b = _run_batched_modality_attentions(
-                    (sdc_traj_encoding, other_traj_encoding, rg_encoding, tl_encoding, gps_path_encoding),
-                    (sdc_traj_valid_mask, other_traj_valid_mask, rg_valid_mask, tl_valid_mask, None),
-                    [params[name] for name in _MODALITY_ATTN_NAMES],
-                    self.attention_depth,
-                    self.latent_num_heads,
-                    self.latent_head_features,
-                    compute_dtype,
+                    encs, mod_masks, [params[name] for name in _MODALITY_ATTN_NAMES],
+                    self.attention_depth, self.latent_num_heads, self.latent_head_features, compute_dtype,
                 )
-                return lat_b.mean(axis=(0, 2))
-
-            # Late Fusion - fuse after attention for all types of features
-            # Self attention all features embeddings
-            output_sdc_traj = self_attn(depth=self.attention_depth, name="sdc_traj_attention")(
-                sdc_traj_encoding,
-                sdc_traj_valid_mask,
-            )
-            output_other_traj = self_attn(depth=self.attention_depth, name="other_traj_attention")(
-                other_traj_encoding,
-                other_traj_valid_mask,
-            )
-            output_rg = self_attn(depth=self.attention_depth, name="rg_attention")(rg_encoding, rg_valid_mask)
-            output_tl = self_attn(depth=self.attention_depth, name="tl_attention")(tl_encoding, tl_valid_mask)
-            output_gps_path = self_attn(depth=self.attention_depth, name="gps_path_attention")(gps_path_encoding)
-
-            # [B,M,D]
-            output = jnp.concatenate(
-                [output_sdc_traj, output_other_traj, output_rg, output_tl, output_gps_path],
-                axis=-2,
-            )
-
-        elif self.fusion_type == "hierarchical":
-            if use_batched_modalities:
-                lat_b = _run_batched_modality_attentions(
-                    (sdc_traj_encoding, other_traj_encoding, rg_encoding, tl_encoding, gps_path_encoding),
-                    (sdc_traj_valid_mask, other_traj_valid_mask, rg_valid_mask, tl_valid_mask, None),
-                    [params[name] for name in _MODALITY_ATTN_NAMES],
-                    self.attention_depth,
-                    self.latent_num_heads,
-                    self.latent_head_features,
-                    compute_dtype,
-                )
-                output = jnp.transpose(lat_b, (1, 0, 2, 3)).reshape(
-                    sdc_traj_encoding.shape[0],
-                    5 * self.num_latents,
-                    -1,
-                )
+                if self.fusion_type == "late":
+                    return lat_b.mean(axis=(0, 2))
+                output = jnp.transpose(lat_b, (1, 0, 2, 3)).reshape(encs[0].shape[0], 5 * self.num_latents, -1)
             else:
-                # Do both attention for each features + self attention after concatenation
-                output_sdc_traj = self_attn(depth=self.attention_depth, name="sdc_traj_attention")(
-                    sdc_traj_encoding,
-                    sdc_traj_valid_mask,
-                )
-                output_other_traj = self_attn(depth=self.attention_depth, name="other_traj_attention")(
-                    other_traj_encoding,
-                    other_traj_valid_mask,
-                )
-                output_rg = self_attn(depth=self.attention_depth, name="rg_attention")(rg_encoding, rg_valid_mask)
-                output_tl = self_attn(depth=self.attention_depth, name="tl_attention")(tl_encoding, tl_valid_mask)
-                output_gps_path = self_attn(depth=self.attention_depth, name="gps_path_attention")(gps_path_encoding)
-
-                # [B,M,D]
                 output = jnp.concatenate(
-                    [output_sdc_traj, output_other_traj, output_rg, output_tl, output_gps_path],
+                    [
+                        self_attn(depth=self.attention_depth, name=name)(enc, m)
+                        for name, enc, m in zip(_MODALITY_ATTN_NAMES, encs, mod_masks, strict=True)
+                    ],
                     axis=-2,
                 )
+            if self.fusion_type == "hierarchical":
+                output = self_attn(depth=self.attention_depth, name="concat_attention")(output, None)
 
-            # Self attention after concatenation of single attention per features
-            output = self_attn(depth=self.attention_depth, name="concat_attention")(
-                output,
-                None,
-            )
-
-        # average over latent dimensions
-        output = output.mean(axis=1)
-        return output
+        return output.mean(axis=1)

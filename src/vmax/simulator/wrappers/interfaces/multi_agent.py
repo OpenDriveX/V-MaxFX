@@ -12,6 +12,7 @@ from waymax.env import typedefs as types
 from waymax.utils import checks as _wm_checks
 
 from vmax import mode as _mode
+from vmax.simulator import operations
 from vmax.simulator.wrappers.base import Wrapper
 from vmax.simulator.wrappers.interfaces.brax import EnvTransition
 
@@ -95,7 +96,7 @@ class MultiAgentBraxWrapper(Wrapper):
 
         info = {
             "steps": jnp.zeros(state.shape, dtype=jnp.int32),
-            "rewards": jnp.zeros(state.shape, dtype=jnp.float32),
+            "rewards": jnp.zeros(reward.shape, dtype=jnp.float32),
             "truncation": jnp.zeros(state.shape, dtype=jnp.bool_),
             "scenario_id": jnp.zeros(state.shape, dtype=jnp.int32),
         }
@@ -132,8 +133,8 @@ class MultiAgentBraxWrapper(Wrapper):
             obs = self.observe(next_state)
             reward = self.reward(next_state, action)
 
-            # TODO - use sdc idx (termination for SDC only)
-            termination = jax.tree.map(lambda x: x[0], self.termination(next_state))
+            sdc_idx = operations.get_index(next_state.object_metadata.is_sdc)
+            termination = jax.tree.map(lambda x: x[sdc_idx], self.termination(next_state))
             truncation = self.truncation(next_state)
             done = jnp.logical_or(termination, truncation)
             flag = jnp.logical_not(termination)

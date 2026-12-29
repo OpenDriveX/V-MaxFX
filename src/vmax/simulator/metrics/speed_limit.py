@@ -26,7 +26,14 @@ class SpeedLimitViolationMetric(abstract_metric.AbstractMetric):
         vx = simulator_state.sim_trajectory.vel_x[sdc_index, t]
         vy = simulator_state.sim_trajectory.vel_y[sdc_index, t]
         ego_speed = jnp.hypot(vx, vy)
-        return self._from_speed_and_limit(ego_speed, speed_limit)
+        res = self._from_speed_and_limit(ego_speed, speed_limit)
+        if _mode.is_math_exact():
+            has_sdc = jnp.any(simulator_state.object_metadata.is_sdc)
+            return abstract_metric.MetricResult.create_and_validate(
+                jnp.where(has_sdc, res.value, jnp.float32(0.0)),
+                res.valid,
+            )
+        return res
 
     def _from_speed_and_limit(self, ego_speed, speed_limit) -> abstract_metric.MetricResult:
         value = ego_speed - speed_limit
@@ -49,7 +56,14 @@ class SpeedLimitViolationMetric(abstract_metric.AbstractMetric):
             jnp.maximum(speed_limit_roadgraph, speed_limit_expert),
             jnp.minimum(speed_limit_roadgraph, speed_limit_expert),
         )
-        return self._from_speed_and_limit(ego_speed, speed_limit)
+        res = self._from_speed_and_limit(ego_speed, speed_limit)
+        if _mode.is_math_exact():
+            has_sdc = jnp.any(simulator_state.object_metadata.is_sdc)
+            return abstract_metric.MetricResult.create_and_validate(
+                jnp.where(has_sdc, res.value, jnp.float32(0.0)),
+                res.valid,
+            )
+        return res
 
 
 def infer_speed_limit_from_simulator_state(state: datatypes.SimulatorState):

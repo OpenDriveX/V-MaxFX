@@ -43,32 +43,30 @@ def filter_sdc_paths(sdc_paths: datatypes.Paths, reference_points: jax.Array, nu
         dx = reference_points[..., jnp.newaxis, 0] - sdc_paths.x
         dy = reference_points[..., jnp.newaxis, 1] - sdc_paths.y
         sdc_idx = jnp.argmin(dx * dx + dy * dy, axis=-1)
-        indices = jnp.arange(num_points) + sdc_idx + 1
+        indices = jnp.arange(num_points) + sdc_idx[..., jnp.newaxis] + 1
 
         from vmax import mode as _mode
 
         if _mode.is_math_exact():
-            idx_e = indices[None, ...]
             return datatypes.Paths(
-                x=jnp.take_along_axis(sdc_paths.x, idx_e, axis=-1, fill_value=-1.0),
-                y=jnp.take_along_axis(sdc_paths.y, idx_e, axis=-1, fill_value=-1.0),
-                z=jnp.take_along_axis(sdc_paths.z, idx_e, axis=-1, fill_value=-1.0),
-                ids=jnp.take_along_axis(sdc_paths.ids, idx_e, axis=-1, fill_value=-1),
-                valid=jnp.take_along_axis(sdc_paths.valid, idx_e, axis=-1, fill_value=False),
-                arc_length=jnp.take_along_axis(sdc_paths.arc_length, idx_e, axis=-1, fill_value=-1.0),
+                x=jnp.take_along_axis(sdc_paths.x, indices, axis=-1, fill_value=-1.0),
+                y=jnp.take_along_axis(sdc_paths.y, indices, axis=-1, fill_value=-1.0),
+                z=jnp.take_along_axis(sdc_paths.z, indices, axis=-1, fill_value=-1.0),
+                ids=jnp.take_along_axis(sdc_paths.ids, indices, axis=-1, fill_value=-1),
+                valid=jnp.take_along_axis(sdc_paths.valid, indices, axis=-1, fill_value=False),
+                arc_length=jnp.take_along_axis(sdc_paths.arc_length, indices, axis=-1, fill_value=-1.0),
                 on_route=sdc_paths.on_route,
             )
 
         # Gather fields directly without materializing a (..., P, 6) float32 stack,
         # preserving exact algo_exact float32 dtypes and -1.0 out-of-bounds fill.
-        idx_e = indices[None, ...]
         return datatypes.Paths(
-            x=jnp.take_along_axis(sdc_paths.x, idx_e, axis=-1, fill_value=-1.0),
-            y=jnp.take_along_axis(sdc_paths.y, idx_e, axis=-1, fill_value=-1.0),
-            z=jnp.take_along_axis(sdc_paths.z, idx_e, axis=-1, fill_value=-1.0),
-            ids=jnp.take_along_axis(sdc_paths.ids.astype(jnp.float32), idx_e, axis=-1, fill_value=-1.0),
-            valid=jnp.take_along_axis(sdc_paths.valid.astype(jnp.float32), idx_e, axis=-1, fill_value=-1.0),
-            arc_length=jnp.take_along_axis(sdc_paths.arc_length, idx_e, axis=-1, fill_value=-1.0),
+            x=jnp.take_along_axis(sdc_paths.x, indices, axis=-1, fill_value=-1.0),
+            y=jnp.take_along_axis(sdc_paths.y, indices, axis=-1, fill_value=-1.0),
+            z=jnp.take_along_axis(sdc_paths.z, indices, axis=-1, fill_value=-1.0),
+            ids=jnp.take_along_axis(sdc_paths.ids.astype(jnp.float32), indices, axis=-1, fill_value=-1.0),
+            valid=jnp.take_along_axis(sdc_paths.valid.astype(jnp.float32), indices, axis=-1, fill_value=-1.0),
+            arc_length=jnp.take_along_axis(sdc_paths.arc_length, indices, axis=-1, fill_value=-1.0),
             on_route=sdc_paths.on_route,
         )
     else:

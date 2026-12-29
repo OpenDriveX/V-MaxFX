@@ -10,9 +10,9 @@ Precision modes (``algo_exact`` vs ``math_exact``) synchronize directly with
 environment variables, context managers, and runtime setters always stay aligned
 across both libraries without coupling V-Max logic into waymaxFX.
 
-Compute dtype (``float32`` default, ``bfloat16`` opt-in) is strictly orthogonal
-to ``precision_mode`` so BF16 training acceleration never pollutes ``algo_exact``
-evaluation. ``mode_aware_jit`` and ``mode_aware_pmap`` isolate compiled XLA
+Compute dtype (``float32`` default, ``bfloat16`` / ``float16`` opt-in) is strictly orthogonal
+to ``precision_mode`` so mixed-precision acceleration never pollutes ``algo_exact``
+FP32 evaluation. ``mode_aware_jit`` and ``mode_aware_pmap`` isolate compiled XLA
 executables across ``(precision_mode, compute_dtype)`` and support both free
 functions and bound class methods.
 """
@@ -29,6 +29,10 @@ from typing import TYPE_CHECKING, Any
 
 from waymax.mode import (
     PrecisionMode,
+    _bound_signature,
+    _lazy_jax_jit,
+    _lazy_jax_pmap,
+    _shift_bound_compiler_kwargs,
     get_precision_mode,
     is_math_exact,
     normalize_precision_mode,
@@ -58,16 +62,19 @@ _DEFAULT_FLOAT32_DTYPE: jnp.dtype | None = None
 def _parse_dtype(dtype: Any) -> jnp.dtype:
     import jax.numpy as jnp
 
+    aliases = {
+        "fp32": jnp.float32, "float32": jnp.float32, "f32": jnp.float32,
+        "bf16": jnp.bfloat16, "bfloat16": jnp.bfloat16,
+        "fp16": jnp.float16, "float16": jnp.float16, "f16": jnp.float16,
+    }
     if isinstance(dtype, str):
-        key = dtype.strip().lower()
-        if key in ("fp32", "float32", "f32"):
-            return jnp.dtype(jnp.float32)
-        if key in ("bf16", "bfloat16"):
-            return jnp.dtype(jnp.bfloat16)
-        raise ValueError(f"Unsupported compute dtype {dtype!r}; expected 'float32' or 'bfloat16'.")
+        resolved = aliases.get(dtype.strip().lower())
+        if resolved is None:
+            raise ValueError(f"Unsupported compute dtype {dtype!r}; expected 'float32', 'bfloat16', or 'float16'.")
+        return jnp.dtype(resolved)
     dt = jnp.dtype(dtype)
-    if dt not in (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16)):
-        raise ValueError(f"Unsupported compute dtype {dt}; expected float32 or bfloat16.")
+    if dt not in (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16)):
+        raise ValueError(f"Unsupported compute dtype {dt}; expected float32, bfloat16, or float16.")
     return dt
 
 
@@ -90,7 +97,7 @@ def get_compute_dtype() -> jnp.dtype:
 
 
 def set_compute_dtype(dtype: str | Any | None) -> jnp.dtype:
-    """Sets process-level default opt-in compute dtype (``float32`` or ``bfloat16``)."""
+    """Sets process-level default opt-in compute dtype (``float32``, ``bfloat16``, or ``float16``)."""
     global _EXPLICIT_DEFAULT_DTYPE
     _EXPLICIT_DEFAULT_DTYPE = None if dtype is None else _parse_dtype(dtype)
     return get_compute_dtype()
@@ -111,6 +118,37 @@ def _cache_key() -> tuple[PrecisionMode, jnp.dtype]:
     return (get_precision_mode(), get_compute_dtype())
 
 
+class _BoundModeDtypeDispatch:
+    """Bound method proxy keeping ``instance`` alive without leaking it in cache."""
+
+    __slots__ = ("_compiled", "_instance")
+
+    def __init__(self, instance: Any, compiled: _ModeDtypeIsolatedCompiled) -> None:
+        self._instance = instance
+        self._compiled = compiled
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._compiled(*args, **kwargs)
+
+    def lower(self, *args: Any, **kwargs: Any) -> Any:
+        return self._compiled.lower(*args, **kwargs)
+
+    def clear_cache(self) -> None:
+        self._compiled.clear_cache()
+
+    @property
+    def cached_keys(self) -> tuple[tuple[PrecisionMode, jnp.dtype], ...]:
+        return self._compiled.cached_keys
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _BoundModeDtypeDispatch):
+            return self._instance is other._instance and self._compiled is other._compiled
+        return NotImplemented
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._compiled, name)
+
+
 class _ModeDtypeIsolatedCompiled:
     """Dispatcher isolating compiled JAX executables by ``(precision_mode, compute_dtype)``."""
 
@@ -128,29 +166,35 @@ class _ModeDtypeIsolatedCompiled:
         functools.update_wrapper(self, fun)
 
     def __get__(self, instance: Any, owner: Any = None) -> Any:
-        """Descriptor protocol so ``@vmax.jit`` works on class methods."""
+        """Descriptor protocol so ``@vmax.jit`` works on class methods without leaking ``self``."""
         if instance is None:
             return self
         try:
             bound = self._bound_cache.get(instance)
         except TypeError:
-            bound = None
+            kwargs = _shift_bound_compiler_kwargs(self._compiler_kwargs)
+            return _ModeDtypeIsolatedCompiled(self._fun.__get__(instance, owner), self._compiler, kwargs)
         if bound is None:
-            bound_fn = self._fun.__get__(instance, owner)
-            kwargs = dict(self._compiler_kwargs)
-            if "static_argnames" in kwargs:
-                sa = kwargs["static_argnames"]
-                if isinstance(sa, str):
-                    sa = (sa,)
-                filtered = tuple(name for name in sa if name != "self")
-                if filtered:
-                    kwargs["static_argnames"] = filtered
-                else:
-                    kwargs.pop("static_argnames", None)
-            bound = _ModeDtypeIsolatedCompiled(bound_fn, self._compiler, kwargs)
-            with contextlib.suppress(TypeError):
+            kwargs = _shift_bound_compiler_kwargs(self._compiler_kwargs)
+            try:
+                inst_ref = weakref.ref(instance)
+                orig_fun = self._fun
+
+                def _weak_bound_fn(*args: Any, **kw: Any) -> Any:
+                    inst = inst_ref()
+                    if inst is None:
+                        raise ReferenceError("Bound instance was garbage collected.")
+                    return orig_fun(inst, *args, **kw)
+
+                functools.update_wrapper(_weak_bound_fn, orig_fun)
+                bound_sig = _bound_signature(orig_fun)
+                if bound_sig is not None:
+                    _weak_bound_fn.__signature__ = bound_sig  # type: ignore[attr-defined]
+                bound = _ModeDtypeIsolatedCompiled(_weak_bound_fn, self._compiler, kwargs)
                 self._bound_cache[instance] = bound
-        return bound
+            except TypeError:
+                return _ModeDtypeIsolatedCompiled(self._fun.__get__(instance, owner), self._compiler, kwargs)
+        return _BoundModeDtypeDispatch(instance, bound)
 
     def _get_compiled(self) -> Any:
         key = _cache_key()
@@ -183,18 +227,6 @@ class _ModeDtypeIsolatedCompiled:
     @property
     def cached_keys(self) -> tuple[tuple[PrecisionMode, jnp.dtype], ...]:
         return tuple(self._compiled_by_key.keys())
-
-
-def _lazy_jax_jit(fun: Callable[..., Any], **jit_kwargs: Any) -> Any:
-    import jax
-
-    return jax.jit(fun, **jit_kwargs)
-
-
-def _lazy_jax_pmap(fun: Callable[..., Any], **pmap_kwargs: Any) -> Any:
-    import jax
-
-    return jax.pmap(fun, **pmap_kwargs)
 
 
 def mode_aware_jit(fun: Callable[..., Any] | None = None, **jit_kwargs: Any):

@@ -94,8 +94,9 @@ class ReplayBuffer:
         insert_idx = buffer_state.insert_position
         sample_idx = buffer_state.sample_position
 
-        # Update the buffer and the control numbers
-        data = jax.lax.dynamic_update_slice_in_dim(data, new_samples, insert_idx, axis=0)
+        # Circular modular write so insert wraps cleanly even when buffer_size % samples_size != 0.
+        write_indices = (insert_idx + jnp.arange(samples_size, dtype=jnp.int32)) % self._size
+        data = data.at[write_indices].set(new_samples)
         insert_idx = (insert_idx + samples_size) % self._size
         sample_idx = jnp.minimum(buffer_state.sample_position + samples_size, self._size)
 
@@ -119,17 +120,26 @@ class ReplayBuffer:
 
         key, sample_key = jax.random.split(buffer_state.key)
 
-        candidates = jax.random.randint(sample_key, (self._batch_size,), 0, buffer_state.sample_position)
-        mask = candidates != buffer_state.insert_position - 1
-        idx = jnp.where(mask, candidates, buffer_state.insert_position - 2)
+        # Exclude all `samples_size` write-head frontier slots that lack a subsequent transition,
+        # and avoid negative-index wraparound into uninitialized buffer tail when sample_position <= samples_size.
+        has_pairs = buffer_state.sample_position > self._samples_size
+        is_full = buffer_state.sample_position >= self._size
+        num_valid = jnp.where(
+            has_pairs,
+            buffer_state.sample_position - self._samples_size,
+            jnp.maximum(buffer_state.sample_position, 1),
+        )
+        start_valid = jnp.where(is_full & has_pairs, buffer_state.insert_position, 0)
+        offsets = jax.random.randint(sample_key, (self._batch_size,), 0, num_valid)
+        idx = (start_valid + offsets) % self._size
 
-        # Cast data back to 32 bits after sampling.
-        current_data = jnp.take(buffer_state.data, idx, axis=0, unique_indices=True).astype(jnp.float32)
+        # Cast data back to 32 bits after sampling (with-replacement indices are not unique).
+        current_data = jnp.take(buffer_state.data, idx, axis=0).astype(jnp.float32)
         current_batch = self._unflatten_fn(current_data)
 
-        # Get next observation from the next index in the buffer
-        next_idx = (idx + self._samples_size) % buffer_state.sample_position
-        next_data = jnp.take(buffer_state.data, next_idx, axis=0, unique_indices=True).astype(jnp.float32)
+        # Get next observation from the next parallel-env slot in the circular buffer.
+        next_idx = jnp.where(has_pairs, (idx + self._samples_size) % self._size, idx)
+        next_data = jnp.take(buffer_state.data, next_idx, axis=0).astype(jnp.float32)
         next_batch = self._unflatten_fn(next_data)
 
         # Build full RL transitions with the next_observation

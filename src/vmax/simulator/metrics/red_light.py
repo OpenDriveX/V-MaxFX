@@ -32,10 +32,17 @@ def _has_runned_red_light(state: datatypes.SimulatorState) -> float:
 
     has_changed_lane = last_rg_id != current_rg_id
 
-    closed_line = _closed_line_time_t(state)
-    is_current_rg_on_closed_line = jnp.any(closed_line == current_rg_id)
+    time_step = state.timestep
+    traf_light = state.log_traffic_light
+    tl_state = traf_light.state[:, time_step]
+    mask_is_red = (tl_state == 1) | (tl_state == 4) | (tl_state == 7)
+    if _mode.is_math_exact():
+        mask_is_red = mask_is_red & traf_light.valid[:, time_step]
+    is_current_rg_on_closed_line = jnp.any(mask_is_red & (traf_light.lane_ids[:, time_step] == current_rg_id))
 
     has_runned_rl = jnp.logical_and(has_changed_lane, is_current_rg_on_closed_line).sum() > 0
+    if _mode.is_math_exact():
+        has_runned_rl = has_runned_rl & jnp.any(state.object_metadata.is_sdc)
 
     return has_runned_rl.astype(jnp.float32)
 
@@ -58,46 +65,46 @@ def get_id_red_for_sdc(sdc_obs: datatypes.Observation) -> jax.Array:
     return jnp.where(jnp.sum(mask_traffic_lights_ids) == 0, -1, tf)
 
 
-def get_closest_rg_id_on_selected_path(
-    state: datatypes.SimulatorState,
+def _closest_rg_id_on_path_arrays(
+    path_x: jax.Array,
+    path_y: jax.Array,
+    path_valid: jax.Array,
+    path_ids: jax.Array,
     reference_point: jax.Array,
-    idx_selected_path: int,
 ) -> jax.Array:
-    """Return the closest roadgraph point identifier on the selected path to a reference point."""
-    path_x = state.sdc_paths.x[idx_selected_path]
-    path_y = state.sdc_paths.y[idx_selected_path]
-    path_valid = state.sdc_paths.valid[idx_selected_path]
-    path_ids = state.sdc_paths.ids[idx_selected_path]
-
+    """Return the closest roadgraph point identifier on pre-indexed path arrays."""
     if _mode.is_math_exact():
-        # Continuous projection onto consecutive valid path segments.
+        # Overflow-free continuous projection onto consecutive valid path segments.
         p0x, p0y = path_x[:-1], path_y[:-1]
         p1x, p1y = path_x[1:], path_y[1:]
         seg_valid = path_valid[:-1] & path_valid[1:]
         vx = p1x - p0x
         vy = p1y - p0y
-        seg_len_sq = vx * vx + vy * vy
-        safe_len_sq = jnp.where(seg_len_sq > 1e-12, seg_len_sq, 1.0)
+        seg_len = jnp.hypot(vx, vy)
+        pos_len = seg_len > 1e-6
+        safe_len = jnp.where(pos_len, seg_len, 1.0)
+        ux = vx / safe_len
+        uy = vy / safe_len
         t = jnp.clip(
-            ((reference_point[0] - p0x) * vx + (reference_point[1] - p0y) * vy) / safe_len_sq,
+            ((reference_point[0] - p0x) * ux + (reference_point[1] - p0y) * uy) / safe_len,
             0.0,
             1.0,
         )
-        t = jnp.where(seg_len_sq > 1e-12, t, 0.0)
+        t = jnp.where(pos_len, t, 0.0)
         proj_x = p0x + t * vx
         proj_y = p0y + t * vy
-        seg_d2 = (reference_point[0] - proj_x) ** 2 + (reference_point[1] - proj_y) ** 2
-        seg_d2 = jnp.where(seg_valid, seg_d2, jnp.inf)
-        best_seg = jnp.argmin(seg_d2)
+        seg_d = jnp.hypot(reference_point[0] - proj_x, reference_point[1] - proj_y)
+        seg_d = jnp.where(seg_valid, seg_d, jnp.inf)
+        best_seg = jnp.argmin(seg_d)
         use_end = t[best_seg] > 0.5
         seg_id = jnp.where(use_end, path_ids[best_seg + 1], path_ids[best_seg])
         # Fallback to nearest point if no valid segment exists.
-        pt_d2 = jnp.where(
+        pt_d = jnp.where(
             path_valid,
-            (reference_point[0] - path_x) ** 2 + (reference_point[1] - path_y) ** 2,
+            jnp.hypot(reference_point[0] - path_x, reference_point[1] - path_y),
             jnp.inf,
         )
-        pt_id = path_ids[jnp.argmin(pt_d2)]
+        pt_id = path_ids[jnp.argmin(pt_d)]
         has_seg = jnp.any(seg_valid)
         return jnp.where(has_seg, seg_id, pt_id).reshape((1,))
 
@@ -108,6 +115,19 @@ def get_closest_rg_id_on_selected_path(
     top_idx = operations.get_index(-sq_distances)
     closest_rg_id = path_ids[top_idx]
     return closest_rg_id.flatten()
+
+
+def get_closest_rg_id_on_selected_path(
+    state: datatypes.SimulatorState,
+    reference_point: jax.Array,
+    idx_selected_path: int,
+) -> jax.Array:
+    """Return the closest roadgraph point identifier on the selected path to a reference point."""
+    path_x = state.sdc_paths.x[idx_selected_path]
+    path_y = state.sdc_paths.y[idx_selected_path]
+    path_valid = state.sdc_paths.valid[idx_selected_path]
+    path_ids = state.sdc_paths.ids[idx_selected_path]
+    return _closest_rg_id_on_path_arrays(path_x, path_y, path_valid, path_ids, reference_point)
 
 
 def _closed_line_time_t(state: datatypes.SimulatorState) -> jax.Array:
@@ -143,12 +163,17 @@ def _get_current_and_last_lane_id(
     sdc_idx: int,
     idx_selected_path: int,
 ) -> tuple[jax.Array, jax.Array]:
-    """Retrieve the current and previous lane identifiers for the ego vehicle."""
+    """Retrieve the current and previous lane identifiers for the ego vehicle in one path slice."""
     sdc_xy_t = _get_front_position_sdc(state.sim_trajectory, sdc_idx, state.timestep)
     sdc_xy_t_minus_1 = _get_front_position_sdc(state.sim_trajectory, sdc_idx, state.timestep - 1)
 
-    last_rg_id = get_closest_rg_id_on_selected_path(state, sdc_xy_t_minus_1, idx_selected_path)
-    current_rg_id = get_closest_rg_id_on_selected_path(state, sdc_xy_t, idx_selected_path)
+    path_x = state.sdc_paths.x[idx_selected_path]
+    path_y = state.sdc_paths.y[idx_selected_path]
+    path_valid = state.sdc_paths.valid[idx_selected_path]
+    path_ids = state.sdc_paths.ids[idx_selected_path]
+
+    last_rg_id = _closest_rg_id_on_path_arrays(path_x, path_y, path_valid, path_ids, sdc_xy_t_minus_1)
+    current_rg_id = _closest_rg_id_on_path_arrays(path_x, path_y, path_valid, path_ids, sdc_xy_t)
 
     return last_rg_id, current_rg_id
 

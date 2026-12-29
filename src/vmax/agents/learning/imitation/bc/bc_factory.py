@@ -6,10 +6,10 @@ from typing import Any
 
 import flax
 import jax
-import jax.numpy as jnp
 import optax
 
 from vmax.agents import datatypes, networks
+from vmax.agents.learning._common import compute_imitation_action_loss, make_il_sgd_step
 from vmax.agents.pipeline import pmap
 
 
@@ -106,6 +106,7 @@ def make_inference_fn(bc_network: BCNetwork) -> datatypes.Policy:
 
             return logits, {}
 
+        policy._deterministic = True
         return policy
 
     return make_policy
@@ -132,75 +133,23 @@ def make_networks(
 
     """
     policy_network = networks.make_policy_network(network_config, observation_size, action_size, unflatten_fn)
-    optimizer = optax.adam(learning_rate=learning_rate)
+    optimizer = networks.flat_adam(learning_rate=learning_rate)
 
     return BCNetwork(policy_network=policy_network, optimizer=optimizer)
 
 
 def make_sgd_step(bc_network: BCNetwork, loss_type: str) -> datatypes.LearningFunction:
-    """Create the SGD step function for BC training.
-
-    Args:
-        bc_network: Instance of BCNetwork.
-        loss_type: Identifier for the loss type.
-
-    Returns:
-        A function that executes an SGD step.
-
-    """
+    """Create the SGD step function for BC training."""
     policy_loss = _make_loss_fn(bc_network, loss_type)
-    policy_update = networks.gradient_update_fn(policy_loss, bc_network.optimizer, pmap_axis_name="batch")
-
-    def sgd_step(
-        carry: tuple[BCTrainingState, jax.Array],
-        transitions: datatypes.RLTransition,
-    ) -> tuple[tuple[BCTrainingState, jax.Array], datatypes.Metrics]:
-        training_state, _key = carry
-
-        policy_loss, policy_params, optimizer_state = policy_update(
-            training_state.params.policy,
-            transitions,
-            optimizer_state=training_state.optimizer_state,
-        )
-
-        sgd_metrics = {"imitation_loss": policy_loss}
-
-        params = BCNetworkParams(policy=policy_params)
-
-        training_state = training_state.replace(
-            params=params,
-            optimizer_state=optimizer_state,
-            il_gradient_steps=training_state.il_gradient_steps + 1,
-        )
-
-        return (training_state, _key), sgd_metrics
-
-    return sgd_step
+    return make_il_sgd_step(policy_loss, bc_network.optimizer, "optimizer_state", loss_has_key=False)
 
 
 def _make_loss_fn(bc_network: BCNetwork, loss_type: str):
-    """Generate the loss function for BC training.
-
-    Args:
-        bc_network: Instance of BCNetwork.
-        loss_type: Identifier for the loss type.
-
-    Returns:
-        A function that computes the loss given network parameters and transitions.
-
-    """
+    """Generate the loss function for BC training."""
     policy_network = bc_network.policy_network
 
     def compute_policy_loss(policy_params: datatypes.Params, transitions: datatypes.RLTransition) -> jax.Array:
         action = policy_network.apply(policy_params, transitions.observation)
-
-        if loss_type == "mse":
-            policy_loss = ((action - transitions.action) ** 2).mean()
-        elif loss_type == "mae":
-            policy_loss = (abs(action - transitions.action)).mean()
-        else:
-            raise ValueError(f"Loss type {loss_type} not supported.")
-
-        return jnp.mean(policy_loss)
+        return compute_imitation_action_loss(action, transitions.action, loss_type)
 
     return compute_policy_loss

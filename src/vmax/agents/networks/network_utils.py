@@ -54,6 +54,8 @@ def get_activation_fn(activation_type: str | None) -> nn.activation:
     """
     activation_map = {
         "relu": nn.relu,
+        "gelu": nn.gelu,
+        "selu": nn.selu,
         "tanh": nn.tanh,
         "sigmoid": nn.sigmoid,
         "leaky_relu": nn.leaky_relu,

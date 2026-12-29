@@ -4,6 +4,7 @@
 """Base class for Waymax environment wrappers."""
 
 import jax
+import jax.numpy as jnp
 from dm_env import specs
 from waymax import datatypes
 from waymax import env as waymax_env
@@ -23,6 +24,24 @@ class Wrapper(waymax_env.PlanningAgentEnvironment):
         return self.env.reset(state, rng)
 
     def observe(self, state: datatypes.SimulatorState) -> types.Observation:
+        return self.env.observe(state)
+
+    def _observe_with_max_rg_sq(self, state: datatypes.SimulatorState) -> tuple[types.Observation, jax.Array]:
+        if type(self).observe is not Wrapper.observe:
+            return self.observe(state), jnp.float32(jnp.inf)
+        if hasattr(self.env, "_observe_with_max_rg_sq"):
+            return self.env._observe_with_max_rg_sq(state)
+        return self.env.observe(state), jnp.float32(jnp.inf)
+
+    def _observe_with_grid_cache(
+        self,
+        state: datatypes.SimulatorState,
+        grid_cache: tuple[jax.Array, ...] | None,
+    ) -> types.Observation:
+        if grid_cache is None or type(self).observe is not Wrapper.observe:
+            return self.observe(state)
+        if hasattr(self.env, "_observe_with_grid_cache"):
+            return self.env._observe_with_grid_cache(state, grid_cache)
         return self.env.observe(state)
 
     def step(self, state: datatypes.SimulatorState, action: datatypes.Action):

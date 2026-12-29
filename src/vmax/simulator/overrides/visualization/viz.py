@@ -292,7 +292,8 @@ def plot_simulator_state(
         if viz_config.center_agent_idx == -1
         else current_xy[viz_config.center_agent_idx]
     )
-    origin_x, origin_y = xy[0, :2]
+    xy_2d = np.reshape(np.asarray(xy), (-1, 2))
+    origin_x, origin_y = (float(xy_2d[0, 0]), float(xy_2d[0, 1])) if xy_2d.shape[0] > 0 else (0.0, 0.0)
     ax.axis(
         (
             origin_x - viz_config.back_x,
@@ -392,7 +393,8 @@ def plot_observation(
         if viz_config.center_agent_idx == -1
         else current_xy[viz_config.center_agent_idx]
     )
-    origin_x, origin_y = xy[0, :2]
+    xy_2d = np.reshape(np.asarray(xy), (-1, 2))
+    origin_x, origin_y = (float(xy_2d[0, 0]), float(xy_2d[0, 1])) if xy_2d.shape[0] > 0 else (0.0, 0.0)
     ax.axis(
         (
             origin_x - viz_config.back_x,

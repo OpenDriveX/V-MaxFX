@@ -6,6 +6,8 @@
 import jax
 import jax.numpy as jnp
 
+from vmax import mode as _mode
+
 
 MAX_METERS = 50  # m
 MAX_SPEED = 30  # m/s
@@ -33,6 +35,9 @@ MAX_SPEED = 30  # m/s
 # SPEED_BUMP = 19 -> 8
 # UNKNOWN = -1 -> 0
 RG_MAPPING = (0, 1, 2, 3, 0, 4, 4, 4, 4, 4, 4, 4, 4, 0, 5, 5, 6, 7, 8, 0)
+# Exact Waymax MapElementIds mapping for math_exact (index 5 = ROAD_LINE_UNKNOWN -> 0,
+# 6..13 -> 4, 14 -> 0, 15..16 -> 5, 17 -> 6, 18 -> 7, 19 -> 8, trailing 0 for -1 wrap).
+RG_MAPPING_MATH_EXACT = (0, 1, 2, 3, 0, 0, 4, 4, 4, 4, 4, 4, 4, 4, 0, 5, 5, 6, 7, 8, 0)
 
 # UNKNOWN = 0
 # ARROW_STOP = 1
@@ -111,11 +116,15 @@ def normalize_by_feature(data: jax.Array, feature_key: str, meters: int, dict_ma
     elif feature_key == "state":  # trafficlight
         data = onehot_encoder(data, dict_mapping["state"])
     elif feature_key == "types":  # roadgraph
-        data = onehot_encoder(data, dict_mapping["types"])
+        mapping = dict_mapping["types"]
+        if _mode.is_math_exact() and tuple(mapping) == RG_MAPPING:
+            mapping = RG_MAPPING_MATH_EXACT
+        data = onehot_encoder(data, mapping)
     elif feature_key == "object_types":  # objects
         data = onehot_encoder(data, dict_mapping["object_types"])
     elif feature_key == "vel_xy":
-        data = jnp.clip(data, min=0, max=MAX_SPEED)
+        min_v = -MAX_SPEED if _mode.is_math_exact() else 0
+        data = jnp.clip(data, min=min_v, max=MAX_SPEED)
         data = data / MAX_SPEED  # m/s
     elif feature_key in ["length", "width", "height"]:
         data = data / meters  # m

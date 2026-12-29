@@ -30,7 +30,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    "waymaxFX>=0.2.0",
+    "waymaxFX>=0.3.0",
     "jax>=0.12.1",
     "flax>=0.12.12",
     "optax>=0.2.9",
@@ -46,6 +46,7 @@ dependencies = [
     "av>=14.0",
     "pandas>=2.2",
     "psutil>=6.0",
+    "safetensors>=0.8.0",
     "tqdm>=4.66",
     "trackio>=0.46.0",
 ]
@@ -68,7 +69,7 @@ where = ["src"]
 include = ["vmax*"]
 
 [tool.setuptools.package-data]
-vmax = ["py.typed", "config/**/*.yaml"]
+vmax = ["py.typed", "config/**/*.yaml", "_cuda_kernels.cu", "_cuda_r15_episode.cuh"]
 
 [tool.pytest.ini_options]
 python_files = ["*_test.py", "test_*.py"]
@@ -76,6 +77,22 @@ testpaths = ["tests"]
 
 [tool.uv]
 constraint-dependencies = ["nvidia-cuda-runtime<13.3"]
+
+[tool.cibuildwheel]
+build-frontend = "build[uv]"
+build = "cp312-* cp313-*"
+skip = "*-musllinux_* *-win32 *-macosx_x86_64"
+build-verbosity = 1
+environment = { JAX_PLATFORMS = "cpu", TRACKIO_LOGBOOK_AUTONOTE = "0" }
+test-requires = ["pytest>=8.0"]
+test-command = "pytest -q {project}/tests/test_hardware.py {project}/tests/test_dual_mode.py"
+
+[tool.cibuildwheel.linux]
+manylinux-x86_64-image = "manylinux_2_28"
+manylinux-aarch64-image = "manylinux_2_28"
+
+[tool.cibuildwheel.macos]
+environment = { MACOSX_DEPLOYMENT_TARGET = "13.3", JAX_PLATFORMS = "cpu", TRACKIO_LOGBOOK_AUTONOTE = "0" }
 
 [tool.ruff]
 line-length = 120

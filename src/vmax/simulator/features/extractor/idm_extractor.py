@@ -62,9 +62,10 @@ class IDMFeaturesExtractor(extractor.VecFeaturesExtractor):
         """
         sdc_observation = self._get_sdc_observation(state, key)
 
-        # Extract target path
-        target = sdc_observation.sdc_paths.xy[0]
-        target_valid = sdc_observation.sdc_paths.valid[0]
+        # Extract target path (longest on-route valid path)
+        path_idx = operations.select_longest_sdc_path_id(sdc_observation.sdc_paths)
+        target = sdc_observation.sdc_paths.xy[path_idx]
+        target_valid = sdc_observation.sdc_paths.valid[path_idx]
 
         # Extract SDC and other agents' information
         sdc_index = operations.get_index(state.object_metadata.is_sdc, squeeze=False)
@@ -196,7 +197,13 @@ class IDMFeaturesExtractor(extractor.VecFeaturesExtractor):
             The position of the red light.
         """
         idx_xy_red_light = red_light.get_id_red_for_sdc(sdc_obs)
-        red_light_for_sdc_xy = sdc_obs.traffic_lights.xy[idx_xy_red_light][0]
+        has_red = idx_xy_red_light >= 0
+        safe_idx = jnp.maximum(idx_xy_red_light, 0)
+        red_light_for_sdc_xy = jnp.where(
+            has_red,
+            sdc_obs.traffic_lights.xy[safe_idx][0],
+            jnp.array([jnp.inf, jnp.inf], dtype=sdc_obs.traffic_lights.xy.dtype),
+        )
         return red_light_for_sdc_xy
 
     def _closed_line_time_t(self, state: datatypes.SimulatorState) -> jax.Array:

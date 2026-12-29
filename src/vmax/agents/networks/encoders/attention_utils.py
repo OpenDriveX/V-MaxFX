@@ -39,7 +39,8 @@ class FeedForward(nn.Module):
 
         x = nn.Dense(features * self.mult, dtype=compute_dtype, param_dtype=jnp.float32)(x)
         x = nn.gelu(x)
-        x = nn.Dropout(self.dropout)(x, deterministic=deterministic)
+        use_deterministic = deterministic or (self.dropout <= 0.0) or (not self.has_rng("dropout"))
+        x = nn.Dropout(self.dropout)(x, deterministic=use_deterministic)
         x = nn.Dense(features, dtype=compute_dtype, param_dtype=jnp.float32)(x)
 
         return x
@@ -135,27 +136,31 @@ class AttentionLayer(nn.Module):
         v = nn.Dense(dim, use_bias=False, dtype=compute_dtype, param_dtype=jnp.float32)(ctx)
 
         q, k, v = (arr.reshape(arr.shape[0], arr.shape[1], h, self.head_features) for arr in (q, k, v))
-        # Layout (b, h, i, j) places the key reduction axis last so GPU softmax
-        # runs as a contiguous warp reduction instead of striding across heads.
-        sim = (
-            jnp.einsum("b i h d, b j h d -> b h i j", q, k) * jnp.asarray(self.head_features**-0.5, compute_dtype)
-        ).astype(jnp.float32)
-
-        if mask_k is not None:
+        if not _mode.is_math_exact() and mask_q is None:
+            attn_mask = mask_k[:, None, None, :].astype(jnp.bool_) if mask_k is not None else None
+            out = jax.nn.dot_product_attention(q, k, v, mask=attn_mask)
+        else:
+            # Layout (b, h, i, j) places the key reduction axis last for contiguous warp softmax.
+            sim = (
+                jnp.einsum("b i h d, b j h d -> b h i j", q, k) * jnp.asarray(self.head_features**-0.5, compute_dtype)
+            ).astype(jnp.float32)
             big_neg = jnp.finfo(jnp.float32).min
-            sim = jnp.where(mask_k[:, None, None, :], sim, big_neg)
-        if mask_q is not None:
-            big_neg = jnp.finfo(jnp.float32).min
-            sim = jnp.where(mask_q[:, None, :, None], sim, big_neg)
+            if mask_k is not None:
+                sim = jnp.where(mask_k[:, None, None, :], sim, big_neg)
+            if mask_q is not None and not _mode.is_math_exact():
+                sim = jnp.where(mask_q[:, None, :, None], sim, big_neg)
+            attn = nn.softmax(sim, axis=-1).astype(compute_dtype)
+            if _mode.is_math_exact():
+                if mask_k is not None:
+                    attn = jnp.where(mask_k[:, None, None, :], attn, jnp.asarray(0.0, compute_dtype))
+                if mask_q is not None:
+                    attn = jnp.where(mask_q[:, None, :, None], attn, jnp.asarray(0.0, compute_dtype))
+            out = jnp.einsum("b h i j, b j h d -> b i h d", attn, v)
 
-        attn = nn.softmax(sim, axis=-1).astype(compute_dtype)
-        out = jnp.einsum("b h i j, b j h d -> b i h d", attn, v)
         out = out.reshape(out.shape[0], out.shape[1], h * self.head_features)
-
         out = nn.Dense(x.shape[-1], dtype=compute_dtype, param_dtype=jnp.float32)(out)
-        out = nn.Dropout(self.dropout)(out, deterministic=deterministic)
-
-        return out
+        use_deterministic = deterministic or (self.dropout <= 0.0) or (not self.has_rng("dropout"))
+        return nn.Dropout(self.dropout)(out, deterministic=use_deterministic)
 
 
 class LocalAttentionLayer(nn.Module):
@@ -230,6 +235,7 @@ class LocalAttentionLayer(nn.Module):
         out = out.reshape(bs, nq, h * self.head_features)  # [B,Nq,d]
 
         out = nn.Dense(x.shape[-1], dtype=compute_dtype, param_dtype=jnp.float32)(out)
-        out = nn.Dropout(self.dropout)(out, deterministic=deterministic)
+        use_deterministic = deterministic or (self.dropout <= 0.0) or (not self.has_rng("dropout"))
+        out = nn.Dropout(self.dropout)(out, deterministic=use_deterministic)
 
         return out

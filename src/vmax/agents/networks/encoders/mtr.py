@@ -9,13 +9,12 @@ Paper: https://arxiv.org/abs/2209.13508
 from functools import partial
 
 import jax
-import jax.nn.initializers as init
 import jax.numpy as jnp
 from flax import linen as nn
 
-from vmax import mode as _mode
 from vmax.agents import datatypes
 from vmax.agents.networks import encoders
+from vmax.agents.networks.encoders.embedding_utils import encode_five_modalities
 
 
 class MTRAttention(nn.Module):
@@ -118,130 +117,17 @@ class MTREncoder(nn.Module):
 
     @nn.compact
     def __call__(self, obs: jax.Array) -> jax.Array:
-        """Forward pass of the MTR encoder.
-
-        Args:
-            obs: Input observation tensor.
-
-        Returns:
-            Encoded output tensor.
-
-        """
-        features, masks = self.unflatten_fn(obs)
-
-        sdc_traj_features, other_traj_features, rg_features, tl_features, gps_path_features = features
-        sdc_traj_valid_mask, other_traj_valid_mask, rg_valid_mask, tl_valid_mask = masks
-
-        num_objects = other_traj_features.shape[-3]
-        num_roadgraph = rg_features.shape[-2]
-        target_len = gps_path_features.shape[-2]
-        num_light = tl_features.shape[-3]
-
-        # Latent encoding
-        sdc_traj_encoding = encoders.build_mlp_embedding(
-            sdc_traj_features,
+        """Forward pass of the MTR encoder."""
+        encs, masks = encode_five_modalities(
+            self,
+            obs,
+            self.unflatten_fn,
             self.dk,
             self.embedding_layer_sizes,
             self.embedding_activation,
-            "sdc_traj_enc",
+            temporal_pool=True,
+            tl_pe_name="tl_pe",
         )
-        other_traj_encoding = encoders.build_mlp_embedding(
-            other_traj_features,
-            self.dk,
-            self.embedding_layer_sizes,
-            self.embedding_activation,
-            "other_traj_enc",
-        )
-        rg_encoding = encoders.build_mlp_embedding(
-            rg_features,
-            self.dk,
-            self.embedding_layer_sizes,
-            self.embedding_activation,
-            "rg_enc",
-        )
-        tl_encoding = encoders.build_mlp_embedding(
-            tl_features,
-            self.dk,
-            self.embedding_layer_sizes,
-            self.embedding_activation,
-            "tl_enc",
-        )
-        gps_path_encoding = encoders.build_mlp_embedding(
-            gps_path_features,
-            self.dk,
-            self.embedding_layer_sizes,
-            self.embedding_activation,
-            "gps_path_enc",
-        )
-
-        # Max pooling - https://arxiv.org/pdf/2209.13508 - P4 for input representation
-        # only keep max feature over the temporal sequence
-        sdc_traj_encoding = nn.max_pool(
-            sdc_traj_encoding - jnp.inf * ~jnp.expand_dims(sdc_traj_valid_mask, -1),
-            (1, 1, sdc_traj_encoding.shape[2]),
-        ).squeeze(2)  # [B,N,D]
-        sdc_traj_encoding = jnp.where(sdc_traj_encoding == -jnp.inf, 0, sdc_traj_encoding)
-        sdc_traj_valid_mask = jnp.max(sdc_traj_valid_mask, axis=-1)  # [B,N]
-
-        other_traj_encoding = nn.max_pool(
-            other_traj_encoding - jnp.inf * ~jnp.expand_dims(other_traj_valid_mask, -1),
-            (1, 1, other_traj_encoding.shape[2]),
-        ).squeeze(2)  # [B,N,D]
-        other_traj_encoding = jnp.where(other_traj_encoding == -jnp.inf, 0, other_traj_encoding)
-        other_traj_valid_mask = jnp.max(other_traj_valid_mask, axis=-1)  # [B,N]
-
-        # Similarly for traffic lights - only keep max feature over the temporal sequence
-        # For roadgraph points: only keep max feature over the number of road lanes sequence - closest lanes
-        # NotImplemented for RG points
-        tl_encoding = nn.max_pool(
-            tl_encoding - jnp.inf * ~jnp.expand_dims(tl_valid_mask, -1),
-            (1, 1, tl_encoding.shape[2]),
-        ).squeeze(2)  # [B,N,D]
-        tl_encoding = jnp.where(tl_encoding == -jnp.inf, 0, tl_encoding)
-        tl_valid_mask = jnp.max(tl_valid_mask, axis=-1)  # [B,N]
-
-        # Positional Encoding
-        compute_dtype = _mode.get_compute_dtype()
-        sdc_traj_encoding += jnp.expand_dims(
-            self.param("sdc_traj_pe", init.normal(), (1, self.dk)).astype(compute_dtype),
-            0,
-        )
-        other_traj_encoding += jnp.expand_dims(
-            self.param("other_traj_pe", init.normal(), (num_objects, self.dk)).astype(compute_dtype),
-            0,
-        )
-        rg_encoding += jnp.expand_dims(
-            self.param("rg_pe", init.normal(), (num_roadgraph, self.dk)).astype(compute_dtype),
-            0,
-        )
-        tl_encoding += jnp.expand_dims(
-            self.param("tl_pe", init.normal(), (num_light, self.dk)).astype(compute_dtype),
-            0,
-        )
-        gps_path_encoding += jnp.expand_dims(
-            self.param("gps_path_pe", init.normal(), (target_len, self.dk)).astype(compute_dtype),
-            0,
-        )
-
-        # Mask for gps path target
-        gps_path_valid_mask = jnp.ones(gps_path_encoding.shape[:-1]).astype(bool)
-
-        input = jnp.concatenate(
-            [sdc_traj_encoding, other_traj_encoding, rg_encoding, tl_encoding, gps_path_encoding],
-            axis=1,
-        )
-        input_mask = jnp.concatenate(
-            [
-                sdc_traj_valid_mask,
-                other_traj_valid_mask,
-                rg_valid_mask,
-                tl_valid_mask,
-                gps_path_valid_mask,
-            ],
-            axis=1,
-        )
-
-        # MTR attention between objects history and global input
         output = MTRAttention(
             depth=self.encoder_depth,
             num_heads=self.latent_num_heads,
@@ -251,8 +137,5 @@ class MTREncoder(nn.Module):
             ff_dropout=self.ff_dropout,
             k=self.k,
             name="mtr_attention",
-        )(input, other_traj_encoding, mask_latent=input_mask, mask_x=other_traj_valid_mask)
-
-        output = output.mean(axis=1)
-
-        return output
+        )(jnp.concatenate(encs, axis=1), encs[1], mask_latent=jnp.concatenate(masks, axis=1), mask_x=masks[1])
+        return output.mean(axis=1)

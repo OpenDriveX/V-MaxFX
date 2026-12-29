@@ -41,12 +41,9 @@ def select_longest_sdc_path_id(sdc_paths: route.Paths) -> int:
         Index of the longest SDC path.
 
     """
-    # (1, num_paths, 1)
-    on_route = sdc_paths.on_route
-    # (1, num_paths, num_points_per_path)
-    on_route = jnp.repeat(on_route, sdc_paths.num_points_per_path, axis=-1)
-    # (1, num_paths, num_points_per_path)
-    mask = jnp.logical_and(on_route, sdc_paths.valid)
-    longest_path_idx = jnp.argmax(jnp.sum(mask, axis=-1))
+    # Broadcast (..., num_paths, 1) against (..., num_paths, num_points_per_path)
+    # without materializing a repeated on_route buffer.
+    mask = jnp.logical_and(sdc_paths.on_route, sdc_paths.valid)
+    longest_path_idx = jnp.argmax(jnp.sum(mask, axis=-1), axis=-1)
 
     return longest_path_idx

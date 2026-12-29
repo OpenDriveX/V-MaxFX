@@ -15,6 +15,7 @@ from flax import linen as nn
 from vmax import mode as _mode
 from vmax.agents import datatypes
 from vmax.agents.networks import encoders
+from vmax.agents.networks.encoders.embedding_utils import encode_five_modalities
 
 
 class LQHAttention(nn.Module):
@@ -117,102 +118,15 @@ class LQHEncoder(nn.Module):
 
     @nn.compact
     def __call__(self, obs: jax.Array) -> jax.Array:
-        """Perform the forward pass of the latent-query hierarchical encoder.
-
-        Args:
-            obs: Input observation tensor.
-
-        Returns:
-            Encoded output tensor.
-
-        """
-        features, masks = self.unflatten_fn(obs)
-
-        sdc_traj_features, other_traj_features, rg_features, tl_features, gps_path_features = features
-        sdc_traj_valid_mask, other_traj_valid_mask, rg_valid_mask, tl_valid_mask = masks
-
-        num_objects, timestep_agents = other_traj_features.shape[-3:-1]
-        num_roadgraph = rg_features.shape[-2]
-        target_len = gps_path_features.shape[-2]
-        num_light, timestep_tl = tl_features.shape[-3:-1]
-
-        # Latent encoding
-        sdc_traj_encoding = encoders.build_mlp_embedding(
-            sdc_traj_features,
+        """Perform the forward pass of the latent-query hierarchical encoder."""
+        encs, masks = encode_five_modalities(
+            self,
+            obs,
+            self.unflatten_fn,
             self.dk,
             self.embedding_layer_sizes,
             self.embedding_activation,
-            "sdc_traj_enc",
         )
-        other_traj_encoding = encoders.build_mlp_embedding(
-            other_traj_features,
-            self.dk,
-            self.embedding_layer_sizes,
-            self.embedding_activation,
-            "other_traj_enc",
-        )
-        rg_encoding = encoders.build_mlp_embedding(
-            rg_features,
-            self.dk,
-            self.embedding_layer_sizes,
-            self.embedding_activation,
-            "rg_enc",
-        )
-        tl_encoding = encoders.build_mlp_embedding(
-            tl_features,
-            self.dk,
-            self.embedding_layer_sizes,
-            self.embedding_activation,
-            "tl_enc",
-        )
-        gps_path_encoding = encoders.build_mlp_embedding(
-            gps_path_features,
-            self.dk,
-            self.embedding_layer_sizes,
-            self.embedding_activation,
-            "gps_path_enc",
-        )
-
-        # Positional Encoding
-        compute_dtype = _mode.get_compute_dtype()
-        sdc_traj_encoding += jnp.expand_dims(
-            self.param("sdc_traj_pe", init.normal(), (1, timestep_agents, self.dk)).astype(compute_dtype),
-            0,
-        )
-        other_traj_encoding += jnp.expand_dims(
-            self.param("other_traj_pe", init.normal(), (num_objects, timestep_agents, self.dk)).astype(compute_dtype),
-            0,
-        )
-        rg_encoding += jnp.expand_dims(
-            self.param("rg_pe", init.normal(), (num_roadgraph, self.dk)).astype(compute_dtype),
-            0,
-        )
-        tl_encoding += jnp.expand_dims(
-            self.param("tj_pe", init.normal(), (num_light, timestep_tl, self.dk)).astype(compute_dtype),
-            0,
-        )
-        gps_path_encoding += jnp.expand_dims(
-            self.param("gps_path_pe", init.normal(), (target_len, self.dk)).astype(compute_dtype),
-            0,
-        )
-
-        # Flatten by NumAgent NumObsTS , Feature_dim
-        sdc_traj_encoding = sdc_traj_encoding.reshape(sdc_traj_encoding.shape[0], -1, sdc_traj_encoding.shape[-1])
-        other_traj_encoding = other_traj_encoding.reshape(
-            other_traj_encoding.shape[0],
-            -1,
-            other_traj_encoding.shape[-1],
-        )
-        tl_encoding = tl_encoding.reshape(tl_encoding.shape[0], -1, tl_encoding.shape[-1])
-
-        # Mask
-        sdc_traj_valid_mask = sdc_traj_valid_mask.reshape(sdc_traj_valid_mask.shape[0], -1)
-        other_traj_valid_mask = other_traj_valid_mask.reshape(other_traj_valid_mask.shape[0], -1)
-        tl_valid_mask = tl_valid_mask.reshape(tl_valid_mask.shape[0], -1)
-
-        inputs = [sdc_traj_encoding, other_traj_encoding, rg_encoding, tl_encoding, gps_path_encoding]
-        masks = [sdc_traj_valid_mask, other_traj_valid_mask, rg_valid_mask, tl_valid_mask, None]
-
         output = LQHAttention(
             num_latents=self.num_latents,
             num_heads=self.latent_num_heads,
@@ -222,8 +136,5 @@ class LQHEncoder(nn.Module):
             ff_dropout=self.ff_dropout,
             use_self_attention=self.use_self_attention,
             name="lq_attention",
-        )(inputs, masks)
-
-        output = output.mean(axis=1)
-
-        return output
+        )(list(encs), [*masks[:4], None])
+        return output.mean(axis=1)

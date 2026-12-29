@@ -1,5 +1,6 @@
 # Build
 *.pyc
+*.so
 *.egg-info
 build/
 dist/

@@ -117,7 +117,7 @@ def generate_unrolls(observation: jax.Array, time_horizon: float = 8.0):
     )
 
     speed_scores = (new_speeds - jnp.min(new_speeds)) / (jnp.max(new_speeds) - jnp.min(new_speeds) + 1e-6)
-    speed_scores == speed_scores**2
+    speed_scores = speed_scores**2
 
     center_bonus = jnp.where(jnp.arange(num_speeds * num_paths) < num_speeds, 1, 0)
 
@@ -145,7 +145,7 @@ def generate_unrolls(observation: jax.Array, time_horizon: float = 8.0):
     overlap_ttc_scores = other_agents_ttc / time_horizon
     overlap_penalty = (other_agents_ttc < 2.0).astype(float)
 
-    safe_speed_scores = jnp.where(other_agents_ttc <= 5.0, 0, speed_scores)
+    safe_speed_scores = jnp.where(other_agents_ttc < time_horizon, 0.0, speed_scores)
 
     offroad_ttc_scores = compute_offroad_score(simulated_trajectories, sim_yaws, sdc_features, roadgraph_points)
     offroad_ttc_scores = jnp.clip(offroad_ttc_scores, 0, 4.0)
@@ -205,7 +205,9 @@ def simulate_trajectory_bicycle(trajectory, new_speed, sdc_vel_x, sdc_vel_y):
 
         target_yaw = jnp.arctan2(target_y - y, target_x - x)
         delta_yaw = geometry.wrap_yaws(target_yaw - yaw)
-        steering = delta_yaw / (speed * t + 0.5 * accel * t**2)
+        disp = speed * t + 0.5 * accel * t**2
+        safe_disp = jnp.where(jnp.abs(disp) > 1e-6, disp, 1.0)
+        steering = jnp.where(jnp.abs(disp) > 1e-6, delta_yaw / safe_disp, 0.0)
 
         accel = jnp.clip(accel, -constants.MAX_ACCEL_BICYCLE, constants.MAX_ACCEL_BICYCLE)
         steering = jnp.clip(steering, -constants.MAX_STEERING, constants.MAX_STEERING)
@@ -427,13 +429,11 @@ def generate_offset_path(target_path: jax.Array, offset: float = 1.0):
     path_directions = jnp.diff(target_path, axis=0)
     path_directions = jnp.vstack([path_directions, path_directions[-1]])
 
-    path_directions = jnp.where(
-        path_directions == jnp.zeros_like(path_directions),
-        jnp.array([0, 1]),
-        path_directions,
-    )
-
-    path_directions /= jnp.linalg.vector_norm(path_directions, axis=1)[:, None]
+    norms = jnp.linalg.vector_norm(path_directions, axis=1, keepdims=True)
+    is_zero = norms < 1e-8
+    path_directions = jnp.where(is_zero, jnp.array([[1.0, 0.0]], dtype=path_directions.dtype), path_directions)
+    safe_norms = jnp.where(is_zero, 1.0, norms)
+    path_directions = path_directions / safe_norms
 
     rot_matrix = jnp.array([[0, 1], [-1, 0]])
 

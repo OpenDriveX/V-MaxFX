@@ -16,9 +16,157 @@
 """Brax training gradient utility functions."""
 
 from collections.abc import Callable
+from typing import Any
 
+import flax
 import jax
+import jax.numpy as jnp
 import optax
+from jax import flatten_util
+
+
+@flax.struct.dataclass
+class FlatAdamState:
+    """Contiguous 1D Adam optimizer state eliminating per-leaf CUDA kernel launches."""
+
+    count: jax.Array
+    mu: jax.Array
+    nu: jax.Array
+
+
+def flat_pmean(flat_grad: jax.Array, pmap_axis_name: str | None) -> jax.Array:
+    """Average a contiguous 1D gradient vector across ``pmap_axis_name`` when multi-device."""
+    if pmap_axis_name is None:
+        return flat_grad
+    from vmax.agents.pipeline import pmap as _pmap
+
+    if jax.device_count() == 1 or _pmap.is_single_device_bypass_axis(pmap_axis_name):
+        return flat_grad
+    if jax.lax.axis_size(pmap_axis_name) == 1:
+        return flat_grad
+    return jax.lax.pmean(flat_grad, axis_name=pmap_axis_name)
+
+
+def _flat_adam_update(
+    flat_g: jax.Array,
+    opt_state: FlatAdamState,
+    learning_rate: float | Callable[[jax.Array], jax.Array],
+    b1: float,
+    b2: float,
+    eps: float,
+    *,
+    acc_dtype: Any = None,
+) -> tuple[jax.Array, FlatAdamState]:
+    dtype = jnp.result_type(opt_state.mu.dtype, flat_g.dtype, jnp.float32) if acc_dtype is None else acc_dtype
+    g = flat_g.astype(dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+    b1_a = jnp.asarray(b1, dtype=dtype)
+    b2_a = jnp.asarray(b2, dtype=dtype)
+    eps_a = jnp.asarray(eps, dtype=dtype)
+    step_lr = learning_rate(opt_state.count) if callable(learning_rate) else learning_rate
+    lr_a = jnp.asarray(step_lr, dtype=dtype)
+    max_i32 = jnp.int32(jnp.iinfo(jnp.int32).max)
+    count = jnp.where(opt_state.count < max_i32, opt_state.count + jnp.int32(1), opt_state.count)
+    mu = b1_a * opt_state.mu.astype(dtype) + (one - b1_a) * g
+    nu = b2_a * opt_state.nu.astype(dtype) + (one - b2_a) * (g * g)
+    m_hat = mu / (one - b1_a**count)
+    v_hat = nu / (one - b2_a**count)
+    updates = (-lr_a) * (m_hat / (jnp.sqrt(v_hat) + eps_a))
+    return updates, FlatAdamState(
+        count=count,
+        mu=mu.astype(opt_state.mu.dtype),
+        nu=nu.astype(opt_state.nu.dtype),
+    )
+
+
+def flat_adam_step(
+    flat_params: jax.Array,
+    flat_grads: jax.Array,
+    opt_state: FlatAdamState,
+    learning_rate: float | Callable[[jax.Array], jax.Array],
+    b1: float = 0.9,
+    b2: float = 0.999,
+    eps: float = 1e-8,
+    *,
+    target_flat_params: jax.Array | None = None,
+    tau: float | None = None,
+):
+    """Fused single-kernel Adam update + parameter apply (+ optional target EMA)."""
+    acc_dtype = jnp.result_type(flat_params.dtype, opt_state.mu.dtype, jnp.float32)
+    updates, new_state = _flat_adam_update(
+        flat_grads,
+        opt_state,
+        learning_rate,
+        b1,
+        b2,
+        eps,
+        acc_dtype=acc_dtype,
+    )
+    new_params = flat_params + updates.astype(flat_params.dtype)
+    if target_flat_params is not None and tau is not None:
+        dtype = flat_params.dtype
+        tau_a = jnp.asarray(tau, dtype=dtype)
+        new_target = tau_a * new_params + (jnp.asarray(1.0, dtype=dtype) - tau_a) * target_flat_params
+        return new_params, new_target, new_state
+    return new_params, new_state
+
+
+class FlatAdamOptimizer:
+    """Optax-compatible Adam optimizer storing moments in contiguous 1D FP32 arrays."""
+
+    _is_flat_adam = True
+
+    def __init__(
+        self,
+        learning_rate: float | Callable[[jax.Array], jax.Array],
+        b1: float = 0.9,
+        b2: float = 0.999,
+        eps: float = 1e-8,
+    ) -> None:
+        self.learning_rate = learning_rate
+        self.b1 = b1
+        self.b2 = b2
+        self.eps = eps
+
+    def init(self, params: Any) -> FlatAdamState:
+        flat_p, _ = flatten_util.ravel_pytree(params)
+        zeros = jnp.zeros_like(flat_p)
+        return FlatAdamState(count=jnp.zeros((), dtype=jnp.int32), mu=zeros, nu=zeros)
+
+    def update(self, updates: Any, state: Any, params: Any = None) -> tuple[Any, Any]:
+        if not isinstance(state, FlatAdamState):
+            fallback = optax.adam(self.learning_rate, b1=self.b1, b2=self.b2, eps=self.eps)
+            return fallback.update(updates, state, params)
+        del params
+        flat_g, unravel = flatten_util.ravel_pytree(updates)
+        flat_step, new_state = _flat_adam_update(
+            flat_g,
+            state,
+            self.learning_rate,
+            self.b1,
+            self.b2,
+            self.eps,
+        )
+        out_dtype = jnp.result_type(state.mu.dtype, flat_g.dtype)
+        return unravel(flat_step.astype(out_dtype)), new_state
+
+
+def flat_adam(
+    learning_rate: float | Callable[[jax.Array], jax.Array],
+    b1: float = 0.9,
+    b2: float = 0.999,
+    eps: float = 1e-8,
+) -> FlatAdamOptimizer:
+    """Create a contiguous flat-vector Adam optimizer matching ``optax.adam`` to ~1 ULP."""
+    return FlatAdamOptimizer(learning_rate=learning_rate, b1=b1, b2=b2, eps=eps)
+
+
+def can_use_flat_adam(optimizer: Any, opt_state: Any, params: Any) -> bool:
+    """Return True if ``(optimizer, opt_state, params)`` can execute the fused flat Adam path."""
+    if not (getattr(optimizer, "_is_flat_adam", False) and isinstance(opt_state, FlatAdamState)):
+        return False
+    leaves = jax.tree.leaves(params)
+    return bool(leaves) and all(jnp.asarray(x).dtype == jnp.float32 for x in leaves)
 
 
 def loss_and_pgrad(loss_fn: Callable[..., float], pmap_axis_name: str | None, has_aux: bool = False):

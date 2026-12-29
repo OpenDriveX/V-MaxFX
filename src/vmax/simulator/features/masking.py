@@ -117,23 +117,22 @@ def apply_obstruction(sdc_observation: datatypes.Observation) -> datatypes.Traje
     vmap_on_objects = jax.vmap(_is_vector_intersect_polygon, in_axes=(0, None))
     vmap_on_history = jax.vmap(vmap_on_objects, in_axes=(0, 0))
 
-    def compute_line_of_sight(idx):
+    def compute_line_of_sight(pos, idx):
         # (obs_past_num_steps, 2)
         vector = trajectory.xy[idx]
         # (obs_past_num_steps, num_objects - 1)
         intersects = vmap_on_history(bbox_corners, vector)
         # (num_objects - 1, obs_past_num_steps)
         intersects = jnp.swapaxes(intersects, 0, 1)
-        # Set False at the object index
-        intersects = intersects.at[idx - 1].set(False)
+        # Exclude self-intersection at this object's slot in bbox_corners
+        intersects = intersects.at[pos].set(False)
 
         return ~jnp.any(intersects, axis=0)
 
-    valid_line_of_sight = jax.vmap(compute_line_of_sight)(object_idx)
+    valid_line_of_sight = jax.vmap(compute_line_of_sight)(jnp.arange(object_idx.shape[0]), object_idx)
 
-    sdc_valid = trajectory.valid[0][None, ...]
-    others_valid = jnp.logical_and(trajectory.valid[1:], valid_line_of_sight)
-    valid = jnp.concatenate([sdc_valid, others_valid], axis=0)
+    others_valid = jnp.logical_and(trajectory.valid[object_idx], valid_line_of_sight)
+    valid = trajectory.valid.at[object_idx].set(others_valid)
 
     trajectory = trajectory.replace(valid=valid)
 
