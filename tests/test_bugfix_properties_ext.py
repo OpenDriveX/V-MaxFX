@@ -2440,7 +2440,9 @@ def test_bug_136_cpu_ai_runner_det_and_stochastic_parity(tmp_path: Path, seed: i
         with vmax.precision_mode(g_pm):
             spec_ffi = cpu_ep._resolve_cpu_episode_spec(env_pm_check, sc91)
             spec_ext = ext_mod._resolve_ext_cpu_spec(env_pm_check.env, sc91)
-            assert spec_ffi is not None and spec_ffi.math_exact is (e_pm == "math_exact")
+            assert (not _cpuk.can_use_cpu_ffi()) or (
+                spec_ffi is not None and spec_ffi.math_exact is (e_pm == "math_exact")
+            )
             assert spec_ext is not None and spec_ext.math_exact is (e_pm == "math_exact")
 
 
@@ -3114,7 +3116,7 @@ def _run_bug_131_batch(actor: str, env, step_fn, j_ref, batch_size: int, seed: i
             sess.close()
 
 
-@pytest.mark.skipif(not _cpuk.is_available(), reason="Native CPU engine not active")
+@pytest.mark.skipif(not _cpuk.can_use_cpu_ffi(), reason="Native CPU XLA FFI not compiled")
 @pt.forall(
     trials=2,
     seed=pt.integers(0, 100),
@@ -3336,29 +3338,30 @@ def test_bug_135_math_exact_fp64_ode_lower_error_than_fp32_jax(
         assert err_cpu < err_jax, f"norm_act={norm_act}: expected FP64 CPU err ({err_cpu}) < FP32 JAX err ({err_jax})"
 
     # 2. vmax_expert_episode_cpu FFI: dt=0.1 FP64 snapping & persistent FP64 ODE beat FP32 JAX over 80 steps.
-    _, _, _, j_ffi_cpu, j_ffi_jax = _BUG135_SESSIONS[False]
-    vx0 = float(np.float32(v_const * math.cos(yaw_const)))
-    vy0 = float(np.float32(v_const * math.sin(yaw_const)))
-    yaw_f = float(np.float32(math.atan2(vy0, vx0)))
-    tau = np.maximum(0.0, np.arange(91, dtype=np.float64) * 0.1 - 1.0)
-    lt_line = lt0.replace(
-        x=lt0.x.at[0].set(jnp.asarray(vx0 * tau, jnp.float32)),
-        y=lt0.y.at[0].set(jnp.asarray(vy0 * tau, jnp.float32)),
-        vel_x=lt0.vel_x.at[0].set(jnp.float32(vx0)),
-        vel_y=lt0.vel_y.at[0].set(jnp.float32(vy0)),
-        yaw=lt0.yaw.at[0].set(jnp.float32(yaw_f)),
-    )
-    sc_line_b = _stack_sc([sc_base.replace(log_trajectory=lt_line, sim_trajectory=lt_line)])
-    rk = jax.random.split(jax.random.PRNGKey(0), 1)
-    with vmax.precision_mode("math_exact"):
-        ep_ffi_cpu, st_ffi_cpu = j_ffi_cpu(sc_line_b, rk)  # type: ignore[operator]
-        with _disable_cpu_kernels():
-            ep_ffi_jax, st_ffi_jax = j_ffi_jax(sc_line_b, rk)  # type: ignore[operator]
-    assert int(st_ffi_cpu[0, 0]) == 80 and int(st_ffi_jax[0, 0]) == 80
-    ffi_err_cpu = float(ep_ffi_cpu["log_divergence"][0, 79])
-    ffi_err_jax = float(ep_ffi_jax["log_divergence"][0, 79])
-    assert ffi_err_cpu < 1e-5
-    assert ffi_err_cpu < ffi_err_jax, f"vmax_expert_episode_cpu err ({ffi_err_cpu}) >= FP32 JAX err ({ffi_err_jax})"
+    if _cpuk.can_use_cpu_ffi():
+        _, _, _, j_ffi_cpu, j_ffi_jax = _BUG135_SESSIONS[False]
+        vx0 = float(np.float32(v_const * math.cos(yaw_const)))
+        vy0 = float(np.float32(v_const * math.sin(yaw_const)))
+        yaw_f = float(np.float32(math.atan2(vy0, vx0)))
+        tau = np.maximum(0.0, np.arange(91, dtype=np.float64) * 0.1 - 1.0)
+        lt_line = lt0.replace(
+            x=lt0.x.at[0].set(jnp.asarray(vx0 * tau, jnp.float32)),
+            y=lt0.y.at[0].set(jnp.asarray(vy0 * tau, jnp.float32)),
+            vel_x=lt0.vel_x.at[0].set(jnp.float32(vx0)),
+            vel_y=lt0.vel_y.at[0].set(jnp.float32(vy0)),
+            yaw=lt0.yaw.at[0].set(jnp.float32(yaw_f)),
+        )
+        sc_line_b = _stack_sc([sc_base.replace(log_trajectory=lt_line, sim_trajectory=lt_line)])
+        rk = jax.random.split(jax.random.PRNGKey(0), 1)
+        with vmax.precision_mode("math_exact"):
+            ep_ffi_cpu, st_ffi_cpu = j_ffi_cpu(sc_line_b, rk)  # type: ignore[operator]
+            with _disable_cpu_kernels():
+                ep_ffi_jax, st_ffi_jax = j_ffi_jax(sc_line_b, rk)  # type: ignore[operator]
+        assert int(st_ffi_cpu[0, 0]) == 80 and int(st_ffi_jax[0, 0]) == 80
+        ffi_err_cpu = float(ep_ffi_cpu["log_divergence"][0, 79])
+        ffi_err_jax = float(ep_ffi_jax["log_divergence"][0, 79])
+        assert ffi_err_cpu < 1e-5
+        assert ffi_err_cpu < ffi_err_jax, f"vmax_expert_episode_cpu err ({ffi_err_cpu}) >= FP32 JAX err ({ffi_err_jax})"
 
 
 # ===========================================================================
