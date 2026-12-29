@@ -5473,19 +5473,25 @@ static std::once_flag g_vmax_atfork_once;
 // Acquire in strict runtime lock order:
 // g_vmax_ffi_scratch.mu -> g_pool (call_mu -> mu) -> g_slab_mu.
 static void vmax_atfork_prepare(void) {
+#ifdef VMAX_HAVE_XLA_FFI
   pthread_mutex_lock(&g_vmax_ffi_scratch.mu);
+#endif
   g_pool.atfork_prepare();
   pthread_mutex_lock(&g_slab_mu);
 }
 static void vmax_atfork_parent(void) {
   pthread_mutex_unlock(&g_slab_mu);
   g_pool.atfork_parent();
+#ifdef VMAX_HAVE_XLA_FFI
   pthread_mutex_unlock(&g_vmax_ffi_scratch.mu);
+#endif
 }
 static void vmax_atfork_child(void) {
   pthread_mutex_init(&g_slab_mu, nullptr);
   g_pool.atfork_child();
+#ifdef VMAX_HAVE_XLA_FFI
   pthread_mutex_init(&g_vmax_ffi_scratch.mu, nullptr);
+#endif
 }
 #endif
 

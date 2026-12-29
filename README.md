@@ -14,16 +14,17 @@
 </p>
 
 <p align="center">
-  <img alt="V-MaxFX WOMD validation speed comparison" src="docs/assets/benchmark.png" width="680">
+  <img alt="V-MaxFX WOMD validation speed comparison" src="docs/assets/benchmark.png" width="680"><br>
+  <sub>Full WOMD validation (44,097 scenarios, 27 metrics, exclusive RTX 4090 · 0.000000 offroad diff, &Delta;score &le; 5.5e-5) · <a href="benchmarks/README.md">Full methodology, tuned baselines, external models &amp; parity &rarr; benchmarks/README.md</a></sub>
 </p>
 
 ## V-MaxFX: Accelerated RL and IL Framework for Autonomous Driving
 
 `V-MaxFX` is a drop-in fork of [`valeoai/V-Max`](https://github.com/valeoai/V-Max) built on `waymaxFX` and JAX. Train and evaluate driving policies with existing `vmax` Hydra configs and algorithms.
 
-- **Fast**: [47.8x faster end-to-end evaluation](benchmarks/README.md) (`188.7x` faster GPU compute) and `10.4-11.8x` faster SAC + Wayformer training steps
+- **Fast**: [up to 683x faster end-to-end evaluation](benchmarks/README.md) (`155x` with official Wayformer) and `10.4-11.8x` faster SAC + Wayformer training steps
 - **Drop-in compatible**: preserves `import vmax`, Hydra configurations, observation extractors, rewards, and evaluation scripts
-- **Dual numerical modes**: matches upstream across all 27 metrics in `algo_exact`, or enables exact body-frame comfort kinematics in `math_exact`
+- **Dual numerical modes**: matches upstream across all 27 metrics (`0.000000` offroad diff, `Δscore ≤ 5.5e-5`) in `algo_exact`, or enables exact body-frame comfort kinematics in `math_exact`
 
 See [configuration](docs/1_config.md), the [training pipeline](docs/2_training_pipeline.md), and [evaluation](docs/6_evaluation.md) for usage details.
 

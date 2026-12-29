@@ -145,6 +145,8 @@ if sys.platform != "win32":
     ]
     _cpu_libraries = ["m"]
     _cpu_link_args = ["-Wl,-s", "-pthread"] if sys.platform.startswith("linux") else ["-pthread"]
+else:
+    _cpu_compile_args = ["/std:c++17", "/O2", "/fp:precise"]
 
 _FFI_INC = _find_jax_ffi_include_dir()
 if _FFI_INC:
